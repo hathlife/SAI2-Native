@@ -1,3 +1,4 @@
+#include "crash_reporter.hpp"
 #include "guest_unwind.hpp"
 
 #include <atomic>
@@ -25,15 +26,17 @@ std::atomic<bool> g_fault_handlers_installed{false};
 alignas(16) uint8_t g_alt_sig_stack[65536];
 
 #if defined(__linux__) || defined(__ANDROID__)
-void hardware_fault_signal_handler(int sig, siginfo_t* info, void* /*uctx*/) noexcept {
+void hardware_fault_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
     FaultProbeFrame* probe = t_active_fault_probe;
-    if (probe != nullptr) {
+    if (probe != nullptr && (sig == SIGSEGV || sig == SIGBUS)) {
         probe->fault_sig = sig;
         probe->fault_addr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0ULL;
         // Return synchronously out of signal context before constructing SEH / throwing C++ unwind.
         siglongjmp(probe->jmp_buf, 1);
     }
-    // Unprotected fault: restore default signal action and re-raise for clean Tombstone capture.
+    // Unprotected fault: emit async-signal-safe Dual-Stack Crash Report on sigaltstack (WP4.5),
+    // then restore default signal action and re-raise for Android Tombstone capture.
+    recomp::diag::dump_dual_stack_crash_report(sig, info, uctx);
     struct sigaction sa{};
     sa.sa_handler = SIG_DFL;
     sigemptyset(&sa.sa_mask);
@@ -162,7 +165,8 @@ bool install_hardware_fault_handlers() noexcept {
     sa.sa_sigaction = hardware_fault_signal_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    if (sigaction(SIGSEGV, &sa, nullptr) != 0 || sigaction(SIGBUS, &sa, nullptr) != 0) {
+    if (sigaction(SIGSEGV, &sa, nullptr) != 0 || sigaction(SIGBUS, &sa, nullptr) != 0 ||
+        sigaction(SIGILL, &sa, nullptr) != 0 || sigaction(SIGABRT, &sa, nullptr) != 0) {
         g_fault_handlers_installed.store(false, std::memory_order_release);
         return false;
     }

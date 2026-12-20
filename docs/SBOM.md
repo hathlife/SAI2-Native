@@ -1,8 +1,8 @@
 # Software Bill of Materials (SBOM) & License Compliance Matrix
 
 - **Project**: `SAI2-Native` (`feature/x64-base`)
-- **Last Updated**: 2026-12-20 (WP0.3 P0 Closure)
-- **Related ADR**: `docs/adr/WP0.3-decisions.md`
+- **Last Updated**: 2026-12-20 (WP4.6 P4 Productization Closure)
+- **Related ADRs**: `docs/adr/WP0.3-decisions.md`, `docs/adr/WP4.6-p4-decisions-and-release-checklist.md`
 
 ---
 
@@ -10,36 +10,35 @@
 
 | Component | Version / Pinned Ref | License | Ships in APK | Compliance Obligations & Architectural Isolation |
 | :--- | :--- | :--- | :--- | :--- |
-| **Wine Pure-PE System DLLs** (`ucrtbase`, `shlwapi`, `shcore`, `comctl32`, `usp10`, `shell32`, `ole32`, `combase`, `oleaut32`, `rpcrt4`; optional `uxtheme`, `version`, `propsys`, `msvcrt`, `vcruntime140`) | Tag `wine-12.0-rc3` / Commit `c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32` (`https://github.com/wine-mirror/wine.git`) | **LGPL-2.1-or-later** | Yes (independent `.so`) | 1) Each DLL is compiled from pinned Wine source via reproducible controlled-LLVM scripts (`Corresponding Source` archive).<br>2) Strictly linked and loaded as independent `librecomp_<name>.so` via `dlopen` so users can relink/replace LGPL modules without altering proprietary or Apache/MIT host code.<br>3) Zero `unixlib` dependencies verified across all 15 DLL directories in `wine-12.0-rc3`. |
-| **mimalloc** | v2.x (WP1.2 pin) | **MIT** | Yes | Include MIT copyright notice in APK `NOTICE`; forced `mi_option_disallow_os_alloc=1` bound to low-39-bit Guest VMA. |
-| **Skia** | Prebuilt CPU Raster (WP2.2 pin) | **BSD-3-Clause** | Yes | Include BSD-3-Clause notice in APK `NOTICE`. |
-| **FreeType** | Paired with Skia (WP2.2 pin) | **FTL** (dual FTL / GPLv2) | Yes | Explicitly elect **FreeType License (FTL)** and include credit notice in APK `NOTICE`. |
-| **HarfBuzz** | Paired with Skia (WP2.2 pin) | **MIT (Old MIT)** | Yes | Include MIT copyright notice in APK `NOTICE`. |
-| **Android Game Development Kit (`GameActivity`)** | AndroidX Prefab AAR (WP2.5 pin, `D-01` Route B) | **Apache-2.0** | Yes | Retain Apache-2.0 `NOTICE`; document any subclass overrides / patches per R-12. |
-| **Localization Dictionaries (`.lpk`)** | Build-time extracted from local `userenv.dll` (**testing only**) | **Internal test only — NOT cleared for public redistribution** | Local dev/test builds only | **Release Gate (R-17)**: Never commit `userenv.dll` or extracted `.lpk` files to Git; replace with clean-room authored or explicitly licensed translations (or omit bundled third-party dictionaries) before any public release. |
+| **SAI2-Native Core Runtime (`librecomp_runtime_core.so`)** (`ntdll`/`KernelCore`/`advapi32`/`userenv`, clean-room line-preserving INI HLE, Win32 User32/GDI/IMM32/WinTab HLE, SAF/COM dialogs, D3D11/WGL/Hybrid HLE proxies, Dual-Stack Crash Reporter) | Workspace clean-room C++20 | Project license (clean-room, zero GPL/LGPL linkage) | Yes (stripped; unstripped archived) | Strictly zero third-party INI libraries, zero Wine C/Unixlib source, and zero GPL dependencies linked into `librecomp_runtime_core.so`. |
+| **Wine Pure-PE System DLLs** (`ucrtbase`, `shlwapi`, `shcore`, `comctl32`, `usp10`, `shell32`, `ole32`, `combase`, `oleaut32`, `rpcrt4`; optional `uxtheme`, `version`, `propsys`, `msvcrt`, `vcruntime140`) | Tag `wine-12.0-rc3` / Commit `c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32` (`https://github.com/wine-mirror/wine.git`) | **LGPL-2.1-or-later** | Yes (independent `.so`) | 1) Compiled from pinned Wine source via reproducible controlled-LLVM scripts (`tools/build_wine_pe.py` + `Corresponding Source` archive).<br>2) Strictly isolated as independent `-fvisibility=hidden` `librecomp_<name>.so` modules loaded via `dlopen` so users can relink/replace LGPL modules without modifying host code.<br>3) Zero `unixlib` dependencies verified across all 15 DLL directories in `wine-12.0-rc3`. |
+| **Android System Native Libraries** (`libvulkan.so`, `libEGL.so`, `libGLESv3.so`, `libandroid.so`, `liblog.so`) | Android API 29+ (`D-02`, verified API 36) | Android Platform System Library (OS-provided) | **No** (dynamically loaded via `dlopen` / NDK stubs) | Dynamically opened on demand by WP4.1–WP4.3 HLE proxies; zero static link overhead for CPU GDI apps such as SAI 2. |
+| **mimalloc** | v2.x (optional `third_party/mimalloc`) | **MIT** | Optional | Include MIT copyright notice in APK `NOTICE` when enabled; forced `mi_option_disallow_os_alloc=1` bound to low-39-bit Guest VMA. |
+| **Skia / FreeType / HarfBuzz** | Optional prebuilt CPU Raster (`third_party/skia`) | **BSD-3-Clause** / **FTL** / **MIT** | Optional | Elect **FreeType License (FTL)** (never GPLv2) and include BSD-3/FTL/MIT notices in APK `NOTICE` when prebuilts are linked. |
+| **Android Game Development Kit (`GameActivity`)** | AndroidX Prefab AAR (`D-01` Route B) | **Apache-2.0** | Yes | Retain Apache-2.0 `NOTICE`; keep subclass overrides bounded and regression-tested. |
+| **Localization Dictionaries (`.lpk`)** | Build-time extracted from local `userenv.dll` (**internal testing only**) | **NOT cleared for public redistribution** | Internal dev/test only | **Mandatory Release Gate (R-17)**: Never commit `userenv.dll` or extracted `.lpk` payloads to Git; replace with clean-room authored or explicitly licensed translation packs (or omit third-party dictionaries, falling back to native `en`/`ja`) prior to any public release. |
 
 ---
 
-## 2. Host-Only Offline Toolchain (Never Bundled in APK)
+## 2. Optional Phase-4 Third-Party 3D Backends (Per-App Manifest Opt-In)
+
+| Component | License | Decision (`WP4.6`) | Ships in SAI 2 APK | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **DXVK Native** (optional shader/full-D3D11 backend behind `d3d11_dxvk_proxy.cpp`) | zlib/libpng | `D-04` (Shared `VkDevice` + `AHardwareBuffer`) | **No** | SAI 2 uses `PresentMode::CpuGdiOnly`; D3D11 apps opt in via `apps/<app>/manifest.json`. |
+| **ANGLE (Vulkan Backend)** | BSD-3-Clause | `D-05` (Default OpenGL backend) | **No** | Default WGL/OpenGL Core backend on Android Vulkan; include BSD-3 notice when bundled. |
+| **gl4es** | MIT | `D-05` (Opt-in only for OpenGL 1.x/2.x) | **No** | Strictly excluded unless a target app manifest explicitly requests fixed-pipeline OpenGL 1.x/2.x. |
+
+---
+
+## 3. Host-Only Offline Toolchain (Never Bundled in APK)
 
 | Component | Version / Pinned Ref | License | Ships in APK | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **LLVM-MinGW (UCRT)** (`D-07`) | `23.1.8-20261215` (Clang `23.1.8`, LLVM `8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3`) | Apache-2.0 with LLVM-exception / ISC | **No** | Primary Windows x64 reference compiler & controlled-LLVM Wine PE builder. |
-| **Android NDK / Clang** | `28.2.13676358` (Clang `19.0.1`) | Apache-2.0 with LLVM-exception | `libc++_shared.so` only | ARM64 cross-compilation (`aarch64-linux-android34`) + `llvm-objdump`/`llvm-strip`/`llvm-symbolizer`. |
-| **Capstone** | `5.0.9` | **BSD-3-Clause** | **No** | Offline x86_64 disassembly in `tools/lifter_x64.py` & `tools/reg_promote_pass.py`. |
-| **Unicorn Engine** | Optional host install | **GPL-2.0** | **No** | **Strict Isolation**: Used exclusively in offline `tools/diff_oracle.py`; never linked into Android runtime or packaged into APK. |
-| **pefile** | Optional host install | **MIT** | **No** | Optional offline helper for `tools/symbolize_crash.py`; `tools/pe_version.py` and `lifter_x64.py --inspect-only` use Python stdlib. |
-| **CMake / Ninja / ccache / Gradle** | CMake `3.31.6`, Ninja `1.13.2`, ccache `4.14.4`, Gradle `8.13` | BSD-3 / Apache-2.0 / GPL-3.0 (build tools) | **No** | Build orchestration only. |
-
----
-
-## 3. Deferred Optional Phase-4 Graphics Libraries (Not Used by SAI 2)
-
-| Component | License | Status |
-| :--- | :--- | :--- |
-| **DXVK Native** | zlib/libpng | Deferred (`D-04`, Phase 4) |
-| **ANGLE** | BSD-3-Clause | Deferred (`D-05`, Phase 4) |
-| **gl4es** | MIT | Deferred (`D-05`, Phase 4, opt-in only) |
+| **LLVM-MinGW (UCRT)** (`D-07`) | `23.1.8-20261215` (Clang `23.1.8`) | Apache-2.0 with LLVM-exception / ISC | **No** | Sole primary Windows x64 reference compiler & controlled-LLVM Wine PE builder. |
+| **Android NDK / Clang** | `28.2.13676358` (Clang `19.0.1`) | Apache-2.0 with LLVM-exception | `libc++_shared.so` only | ARM64 cross-compilation (`aarch64-linux-android34`), `llvm-objdump.exe`, `llvm-strip.exe`, `llvm-symbolizer.exe`. |
+| **Capstone** | `5.0.9` | **BSD-3-Clause** | **No** | Offline x86_64 disassembly in `tools/lifter_x64.py`, `tools/reg_promote_pass.py`, and `tools/symbolize_crash.py`. |
+| **Unicorn Engine** | Optional host install | **GPL-2.0** | **No** | **Strict Isolation**: Offline `tools/diff_oracle.py` only; never linked into Android runtime or packaged in APK. |
+| **CMake / Ninja / ccache / Gradle** | CMake `3.31.6`, Ninja `1.13.2`, ccache `4.14.4`, Gradle `8.13` | BSD-3 / Apache-2.0 / GPL-3.0 (build tools) | **No** | Native Windows x64 build orchestration only (zero Wine host dependency). |
 
 ---
 

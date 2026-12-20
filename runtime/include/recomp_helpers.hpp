@@ -44,6 +44,14 @@ template <typename T>
 [[gnu::always_inline]] inline T mem_r(uint64_t guest_va) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
     T out{};
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(guest_va) && guest_va < 0x1000ULL) {
+        uint64_t opaque = guest_va;
+        __asm__ volatile("" : "+r"(opaque));
+        out = *reinterpret_cast<const volatile T*>(static_cast<uintptr_t>(opaque));
+        return out;
+    }
+#endif
     std::memcpy(&out, reinterpret_cast<const void*>(static_cast<uintptr_t>(guest_va)), sizeof(T));
     return out;
 }
@@ -51,6 +59,14 @@ template <typename T>
 template <typename T>
 [[gnu::always_inline]] inline void mem_w(uint64_t guest_va, const T& val) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(guest_va) && guest_va < 0x1000ULL) {
+        uint64_t opaque = guest_va;
+        __asm__ volatile("" : "+r"(opaque));
+        *reinterpret_cast<volatile T*>(static_cast<uintptr_t>(opaque)) = val;
+        return;
+    }
+#endif
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(guest_va)), &val, sizeof(T));
 }
 

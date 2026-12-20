@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "host_profile": "android-arm64",
+  "generated_utc": "2026-12-20T07:17:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "4f51529",
+  "target_platform": {
+    "android_release": "16",
+    "api_level": 36,
+    "abi": "arm64-v8a",
+    "soc_model": "SM8750P",
+    "device_model": "OPD2413",
+    "gpu_renderer": "Adreno (TM) 830",
+    "vulkan_api_version": "0x40311c"
+  },
+  "p4_gfx_diag_suite": {
+    "exit_code": 0,
+    "fail_mask": "0x0",
+    "gate1_d3d11_vulkan": {
+      "vulkan_hw_active": true,
+      "gpu_name": "Adreno (TM) 830",
+      "sustained_fps": 3408.6,
+      "target_fps_min": 60.0,
+      "map_calls": 4,
+      "map_low39_all_ok": true,
+      "map_shadow_guard_hits": 3,
+      "unmap_shadow_writebacks": 2,
+      "pipeline_cache_saved": true,
+      "pipeline_cache_bytes": 32,
+      "live_proxies_after_release": 0,
+      "lifted_x64_com_guest_result": "0x0000b000778899aa",
+      "ok": true
+    },
+    "gate2_wgl_opengl": {
+      "backend_default": "AngleVulkan",
+      "egl_hw_active": true,
+      "gl_renderer": "Adreno (TM) 830",
+      "sustained_fps": 4253.1,
+      "target_fps_min": 60.0,
+      "dynamic_wgl_proc_stubs_low39": 4,
+      "buffers_uploaded_64bit": 2,
+      "gl4es_fixed_fn_vertices": 3,
+      "lifted_x64_gl_guest_result": "0x0000000133445566",
+      "ok": true
+    },
+    "gate3_hybrid_gdi_3d": {
+      "decision_d04_mode": "HybridVulkanSharedDevice",
+      "shared_vk_device_bound": true,
+      "ahardwarebuffer_zero_copy_active": true,
+      "rejected_dual_owner_attempts": 2,
+      "mode_switches": 1,
+      "gdi_toolbar_pixel_exact": true,
+      "vulkan_3d_viewport_pixel_exact": true,
+      "ok": true
+    },
+    "gate4_dual_stack_sigsegv_and_symbolize": {
+      "device_so_stripped": true,
+      "signal": 11,
+      "fault_addr": "0x0000000000000000",
+      "dual_stack_log_bytes": 1599,
+      "host_arm64_frame0_offset": "0x00000000000048ac",
+      "guest_x64_frames_unwound": [
+        "crash_carrier.dll!0x00001000",
+        "crash_carrier.dll!0x0000104e",
+        "crash_carrier.dll!0x0000107f"
+      ],
+      "symbolized_fault_module": "crash_carrier.dll",
+      "symbolized_fault_rva": "0x0000101c",
+      "symbolized_fault_insn": "mov dword ptr [rax], 0xdeadbeef",
+      "symbolized_inlined_caller_rva": "0x00001049",
+      "symbolized_outer_caller_rva": "0x0000107a",
+      "rva_drift_bytes": 0,
+      "wine_version_symbolized": [
+        "version.dll!VerInstallFileA @ version.c:113 [rva=0x00001060]",
+        "version.dll!VerInstallFileW @ version.c:277 [rva=0x0000160f]"
+      ],
+      "ok": true
+    }
+  },
+  "hotspot_codegen_regression": {
+    "symbol": "recomp::gen::f_00001310",
+    "inner_loop_x0_mem_ops": 0,
+    "vector_stack_spills": 0,
+    "ok": true
+  },
+  "android_kotlin_shell": {
+    "target_app_sai2_offline_compile_ok": true,
+    "main_activity_jni_5_signatures_ok": true
+  },
+  "regressions": {
+    "p1_eh_tests_exit_code": 0,
+    "p2a_gui_tests_exit_code": 0,
+    "p2b_wintab_tests_exit_code": 0,
+    "p3_multimod_saf_tests_exit_code": 0
+  }
+}

@@ -23,7 +23,10 @@ param(
     [string]$Symbol = '',
     [string]$LogFile = '',
     [string]$SymDir = '',
-    [string]$PeDir = ''
+    [string]$PeDir = '',
+    [string]$MetaDir = '',
+    [string]$PdbDir = '',
+    [string]$JsonOut = ''
 )
 
 Set-StrictMode -Version Latest
@@ -387,9 +390,14 @@ function Invoke-Symbolize {
         throw 'Specify -LogFile <path> -SymDir <unstripped_so_dir> -PeDir <pe_dir>.'
     }
     $script = Join-Path $tc.RepoRoot 'tools\symbolize_crash.py'
-    Invoke-Checked -FilePath $tc.PythonExe -Arguments @(
-        $script, '--log', $LogFile, '--sym-dir', $SymDir, '--pe-dir', $PeDir, '--llvm-symbolizer', $tc.LlvmSymbolizer
-    ) -Label 'Symbolize ARM64 crash log to x64 RVA / Wine source'
+    $symArgs = @(
+        $script, '--log', $LogFile, '--sym-dir', $SymDir, '--pe-dir', $PeDir,
+        '--meta-dir', $(if (-not [string]::IsNullOrWhiteSpace($MetaDir)) { $MetaDir } else { $PeDir }),
+        '--llvm-symbolizer', $tc.LlvmSymbolizer
+    )
+    if (-not [string]::IsNullOrWhiteSpace($PdbDir)) { $symArgs += @('--pdb-dir', $PdbDir) }
+    if (-not [string]::IsNullOrWhiteSpace($JsonOut)) { $symArgs += @('--json-out', $JsonOut) }
+    Invoke-Checked -FilePath $tc.PythonExe -Arguments $symArgs -Label 'Symbolize ARM64 crash log to x64 RVA / Wine source'
 }
 
 switch ($Action) {

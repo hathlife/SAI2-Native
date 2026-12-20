@@ -26,6 +26,7 @@ import argparse
 from collections import OrderedDict
 import json
 import os
+import re
 import struct
 import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -1026,6 +1027,7 @@ def _emit_insn_cpp(
             fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
             out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=inner))
         if direct_target_rva is not None:
+            out.append(f"{inner}ctx->rip = g_this_mod_base + 0x{direct_target_rva:08x}ULL;")
             out.append(f"{inner}f_{direct_target_rva:08x}(ctx);")
         else:
             out.append(f"{inner}recomp::dispatch_indirect(ctx, _tgt);")
@@ -1060,6 +1062,7 @@ def _emit_insn_cpp(
                 fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
                 out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent))
             if tgt_rva in known_fn_rvas:
+                out.append(f"{indent}ctx->rip = g_this_mod_base + 0x{tgt_rva:08x}ULL;")
                 out.append(f"{indent}f_{tgt_rva:08x}(ctx); return;")
             else:
                 out.append(f"{indent}recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva:08x}ULL); return;")
@@ -1313,6 +1316,42 @@ def _emit_insn_cpp(
                 out.append(f"{indent}recomp::mem_w<uint32_t>({ea}, {val32});")
         return out, known_zero_mask
 
+    if mnem == "movss":
+        if ops[0].type == X86_OP_REG:
+            _, didx, _ = op_reg_info(ops[0])
+            if ops[1].type == X86_OP_MEM:
+                ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+                out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::movd_from_u32(recomp::mem_r<uint32_t>({ea}))')}")
+            else:
+                _, sidx, _ = op_reg_info(ops[1])
+                out.append(
+                    f"{indent}{re.wr_xmm(didx, f'vreinterpretq_u8_u32(vsetq_lane_u32(recomp::simd::movd_to_u32({re.rd_xmm(sidx)}), vreinterpretq_u32_u8({re.rd_xmm(didx)}), 0))')}"
+                )
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint32_t>({ea}, recomp::simd::movd_to_u32({re.rd_xmm(sidx)}));")
+        return out, known_zero_mask
+
+    if mnem == "movsd" and len(ops) == 2:
+        if ops[0].type == X86_OP_REG:
+            _, didx, _ = op_reg_info(ops[0])
+            if ops[1].type == X86_OP_MEM:
+                ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+                out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::movq_from_u64(recomp::mem_r<uint64_t>({ea}))')}")
+            else:
+                _, sidx, _ = op_reg_info(ops[1])
+                out.append(
+                    f"{indent}{re.wr_xmm(didx, f'vreinterpretq_u8_u64(vsetq_lane_u64(recomp::simd::movq_to_u64({re.rd_xmm(sidx)}), vreinterpretq_u64_u8({re.rd_xmm(didx)}), 0))')}"
+                )
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint64_t>({ea}, recomp::simd::movq_to_u64({re.rd_xmm(sidx)}));")
+        return out, known_zero_mask
+
     if mnem == "movq":
         if ops[0].type == X86_OP_REG and op_reg_info(ops[0])[0] == "xmm":
             _, didx, _ = op_reg_info(ops[0])
@@ -1529,20 +1568,14 @@ def _emit_function_cpp(
         body_indent = "            "
 
     needed_labels = set(cfg.branch_targets) | set(landing_rvas)
+    last_line_tag: Optional[Tuple[str, int]] = (
+        (meta_src, meta_line) if (emit_lines and meta_src and meta_line > 0)
+        else ((f"{pe_name}.x64", begin_rva) if emit_lines else None)
+    )
 
     for bb_rva, bb in cfg.blocks.items():
         if bb_rva in needed_labels:
-            if emit_lines:
-                if bb_rva in meta_lmap:
-                    out.append(f'#line {meta_lmap[bb_rva][1]} "{meta_lmap[bb_rva][0]}"')
-                else:
-                    out.append(f'#line {bb_rva} "{pe_name}.x64"')
             out.append(f"{body_indent[:-4] if len(body_indent) >= 4 else ''}L_{bb_rva:08x}:")
-        elif emit_lines and bb_rva != begin_rva:
-            if bb_rva in meta_lmap:
-                out.append(f'#line {meta_lmap[bb_rva][1]} "{meta_lmap[bb_rva][0]}"')
-            else:
-                out.append(f'#line {bb_rva} "{pe_name}.x64"')
 
         if trace_mode == "bb":
             out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
@@ -1552,7 +1585,15 @@ def _emit_function_cpp(
         for insn in bb["insns"]:
             irva = insn.address - cfg.image_base
             stats["lifted_insns"] += 1
+            line_tag: Optional[Tuple[str, int]] = None
+            if emit_lines:
+                if irva in meta_lmap:
+                    line_tag = (meta_lmap[irva][0], int(meta_lmap[irva][1]))
+                else:
+                    line_tag = (f"{pe_name}.x64", irva)
             if trace_mode == "insn":
+                if line_tag is not None:
+                    out.append(f'#line {line_tag[1]} "{line_tag[0]}"')
                 out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
             if opt_promote and ana is not None:
                 _, _, _, _, _, is_probe = ana.insn_rw[irva]
@@ -1573,7 +1614,15 @@ def _emit_function_cpp(
                 stats=stats,
                 indent=body_indent,
             )
-            out.extend(ilines)
+            if line_tag is not None and ilines:
+                # Re-anchor #line before every emitted C++ line of this x64 instruction so multi-line
+                # lowerings (call/push/ret) never drift by +N lines in DWARF .debug_line.
+                for il in ilines:
+                    out.append(f'#line {line_tag[1]} "{line_tag[0]}"')
+                    out.append(il)
+                last_line_tag = line_tag
+            else:
+                out.extend(ilines)
 
     if has_eh:
         out.append("            return;")
@@ -1598,6 +1647,7 @@ def emit_recompiled_module(
     opt_promote: bool = True,
     max_functions: int = 0,
     companion_meta: Optional[Dict[str, Any]] = None,
+    chunk_max_funcs: int = 200,
 ) -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     data = info["_data"]
@@ -1628,17 +1678,37 @@ def emit_recompiled_module(
     if max_functions > 0:
         funcs = funcs[:max_functions]
 
-    # Deduplicate by begin_rva and partition into fixed 64 KiB RVA buckets for incremental builds
+    # Deduplicate by begin_rva and partition deterministically for Ninja incremental builds:
+    # - Wine controlled-LLVM PEs bucket by source compilation unit (meta_source_file) so patching
+    #   a single .c file never causes cross-unit chunk drift.
+    # - Standard x64 PEs bucket by fixed 64 KiB RVA windows subdivided to at most chunk_max_funcs (default 200).
     seen_begin: Set[int] = set()
     ordered_funcs: List[Dict[str, Any]] = []
-    buckets: Dict[int, List[Dict[str, Any]]] = {}
+    raw_groups: Dict[str, List[Dict[str, Any]]] = {}
+    has_wine_src_groups = any(f.get("meta_source_file") for f in funcs)
     for f in funcs:
         rva = f["begin_rva"]
         if rva in seen_begin:
             continue
         seen_begin.add(rva)
         ordered_funcs.append(f)
-        buckets.setdefault(rva >> 16, []).append(f)
+        if has_wine_src_groups:
+            src_key = f.get("meta_source_file") or "runtime_stubs"
+            safe_key = re.sub(r"[^a-zA-Z0-9_]", "_", src_key).lower()
+            raw_groups.setdefault(f"src_{safe_key}", []).append(f)
+        else:
+            raw_groups.setdefault(f"rva_{rva >> 16:04x}", []).append(f)
+
+    max_per_chunk = max(1, int(chunk_max_funcs))
+    chunk_groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for gkey in sorted(raw_groups.keys()):
+        gfuncs = raw_groups[gkey]
+        if len(gfuncs) <= max_per_chunk:
+            chunk_groups.append((f"chunk_{gkey}.cpp", gfuncs))
+        else:
+            for sub_idx in range(0, len(gfuncs), max_per_chunk):
+                part = sub_idx // max_per_chunk
+                chunk_groups.append((f"chunk_{gkey}_p{part:02d}.cpp", gfuncs[sub_idx:sub_idx + max_per_chunk]))
 
     known_fn_rvas: Set[int] = set(seen_begin)
 
@@ -1675,8 +1745,7 @@ def emit_recompiled_module(
         "peephole_imm_shift": 0,
     }
 
-    for bucket_id in sorted(buckets.keys()):
-        b_funcs = buckets[bucket_id]
+    for chunk_name, b_funcs in chunk_groups:
         lines = [
             '#include "recomp_decls.hpp"',
             '#include "guest_unwind.hpp"',
@@ -1743,11 +1812,19 @@ def emit_recompiled_module(
         lines.append("} // namespace recomp::gen")
         lines.append("")
 
-        chunk_name = f"chunk_{bucket_id:04x}.cpp"
         chunk_path = os.path.join(out_dir, chunk_name)
         if _write_if_changed(chunk_path, "\n".join(lines)):
             written_chunks += 1
         chunk_files.append(chunk_path)
+
+    # Prune stale chunk_*.cpp files from previous runs if chunk topology shrank
+    active_chunk_names = {os.path.basename(p) for p in chunk_files}
+    for existing_name in os.listdir(out_dir):
+        if existing_name.startswith("chunk_") and existing_name.endswith(".cpp") and existing_name not in active_chunk_names:
+            try:
+                os.remove(os.path.join(out_dir, existing_name))
+            except OSError:
+                pass
 
     # Emit dispatch_table.cpp
     all_fn_rvas.sort()
@@ -1783,7 +1860,7 @@ def emit_recompiled_module(
         "};",
         "} // namespace",
         "",
-        'extern "C" const recomp::ldr::RecompModuleDesc* recomp_get_module_desc() noexcept {',
+        'extern "C" __attribute__((visibility("default"))) const recomp::ldr::RecompModuleDesc* recomp_get_module_desc() noexcept {',
         "    return &kModuleDesc;",
         "}",
         "",
@@ -1835,6 +1912,7 @@ def main() -> int:
     ap.add_argument("--emit-line-directives", action="store_true")
     ap.add_argument("--emit-cmake-manifest", default="")
     ap.add_argument("--metadata", default="", help="Optional companion JSON metadata from controlled LLVM Wine build")
+    ap.add_argument("--chunk-max-funcs", type=int, default=200, help="Max functions per generated C++ chunk (Appendix J.2.1)")
     ap.add_argument("--max-functions", type=int, default=0, help="Optional cap on emitted functions for smoke tests")
     ap.add_argument("--inspect-only", action="store_true", help="Inspect PE32+ headers/imports/.pdata/.xdata and exit")
     args = ap.parse_args()
@@ -1864,6 +1942,7 @@ def main() -> int:
         opt_promote=(args.opt_promote == "on"),
         max_functions=args.max_functions,
         companion_meta=companion_meta,
+        chunk_max_funcs=args.chunk_max_funcs,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

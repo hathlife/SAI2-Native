@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "host_profile": "windows-native",
+  "generated_utc": "2026-12-20T07:12:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "4f51529",
+  "toolchain": {
+    "x64_compiler": "LLVM-MinGW UCRT 23.1.8 (clang 23.1.8)",
+    "android_ndk": "28.2.13676358 (clang 19.0.1)",
+    "cmake": "3.31.6",
+    "ninja": "1.13.2",
+    "ccache": "4.14.4",
+    "wine_tag": "wine-12.0-rc3",
+    "wine_commit": "c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32"
+  },
+  "job_pools": {
+    "compile_pool": 16,
+    "link_pool": 2,
+    "pch_enabled": true,
+    "ccache_sloppiness": "pch_defines,time_macros,include_file_mtime,include_file_ctime",
+    "visibility_hidden": true
+  },
+  "multimodule_10mb_benchmark": {
+    "big10mb_pe_bytes": 10534912,
+    "big10mb_functions": 451,
+    "big10mb_lifted_x64_insns": 5400,
+    "big10mb_unsupported_insns": 0,
+    "big10mb_chunks": 3,
+    "write_if_changed_relift_written": 0,
+    "write_if_changed_mtime_changes": 0,
+    "cmake_configure_s": 12.02,
+    "cold_multimodule_build_s": 18.632,
+    "warm_ccache_clean_rebuild_s": 4.766,
+    "ccache_warm_hits": 46,
+    "ccache_warm_misses": 0,
+    "ninja_noop_s": 0.052,
+    "incremental_1chunk_rebuild_s": 1.617,
+    "incremental_1chunk_compile_units": 1,
+    "incremental_1hle_rebuild_s": 1.148,
+    "incremental_1hle_compile_units": 1,
+    "target_incremental_budget_s": 15.0,
+    "incremental_gate_pass": true
+  },
+  "wine_deterministic_cache": {
+    "dll": "version.dll",
+    "cold_build_s": 1.091,
+    "cache_hit_s": 0.39,
+    "cache_hit": true,
+    "mtime_preserved": true
+  },
+  "strip_and_archive_audit": [
+    {
+      "so_name": "librecomp_runtime_core.so",
+      "unstripped_bytes": 2407824,
+      "stripped_bytes": 674336,
+      "sym_has_debug_line": true,
+      "apk_debug_sections": 0
+    },
+    {
+      "so_name": "librecomp_crash_carrier.so",
+      "unstripped_bytes": 12808,
+      "stripped_bytes": 7296,
+      "sym_has_debug_line": true,
+      "apk_debug_sections": 0
+    },
+    {
+      "so_name": "librecomp_gfx_carrier.so",
+      "unstripped_bytes": 27776,
+      "stripped_bytes": 10632,
+      "sym_has_debug_line": true,
+      "apk_debug_sections": 0
+    },
+    {
+      "so_name": "librecomp_wine_version.so",
+      "unstripped_bytes": 47856,
+      "stripped_bytes": 16152,
+      "sym_has_debug_line": true,
+      "apk_debug_sections": 0
+    },
+    {
+      "so_name": "librecomp_big10mb.so",
+      "unstripped_bytes": 287024,
+      "stripped_bytes": 117032,
+      "sym_has_debug_line": true,
+      "apk_debug_sections": 0
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+#include "crash_reporter.hpp"
 #include "guest_path.hpp"
 #include "guest_unwind.hpp"
 #include "guest_vma.hpp"
@@ -275,6 +276,8 @@ void ModuleManager::register_module(LoadedModule* mod) {
             recomp::eh::register_module_pdata(
                 recomp::eh::ModulePdata{mod->base, mod->size_of_image, mod->pdata_rva, mod->pdata_size});
         }
+        recomp::diag::register_crash_module(
+            mod->base, mod->size_of_image, mod->pdata_rva, mod->pdata_size, mod->name_lower.c_str());
     }
 }
 
@@ -290,6 +293,7 @@ void ModuleManager::unregister_module(const char* name) {
                             sorted_code_mods_.end());
     if (mod) {
         recomp::eh::unregister_module_pdata(mod->base);
+        recomp::diag::unregister_crash_module(mod->base);
     }
 }
 
@@ -559,6 +563,8 @@ uint64_t ModuleManager::load_internal(const std::string& canonical_name, uint32_
                 recomp::eh::register_module_pdata(
                     recomp::eh::ModulePdata{mod->base, size_of_image, pdata_rva, pdata_sz});
             }
+            recomp::diag::register_crash_module(
+                mod->base, size_of_image, pdata_rva, pdata_sz, mod->name_lower.c_str());
         }
         patch_hook = pre_boot_patch_hook_;
     }
@@ -721,6 +727,7 @@ bool ModuleManager::free_library(uint64_t hmodule) {
                 sorted_code_mods_.end());
         }
         recomp::eh::unregister_module_pdata(to_unload->base);
+        recomp::diag::unregister_crash_module(to_unload->base);
         if (to_unload->owns_vma && to_unload->base != 0) {
             recomp::mem::GuestVmaManager::instance().virtual_free(
                 static_cast<uint64_t>(to_unload->base), 0, recomp::mem::kMemRelease);
@@ -845,6 +852,7 @@ void ModuleManager::reset_dynamic_modules_for_tests() {
     }
     for (auto& m : drop) {
         recomp::eh::unregister_module_pdata(m->base);
+        recomp::diag::unregister_crash_module(m->base);
         if (m->owns_vma && m->base != 0) {
             recomp::mem::GuestVmaManager::instance().virtual_free(
                 static_cast<uint64_t>(m->base), 0, recomp::mem::kMemRelease);

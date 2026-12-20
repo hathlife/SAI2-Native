@@ -15,6 +15,7 @@ Pipeline stages:
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -318,12 +319,40 @@ def _extract_companion_metadata(
     }
 
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_build_fingerprint(
+    wine_sha: str,
+    dll_name: str,
+    recipe: Dict[str, Any],
+    src_dir: str,
+    clang_ver: str,
+) -> str:
+    h = hashlib.sha256()
+    h.update(f"wine_commit={wine_sha}\ndll={dll_name}\nclang={clang_ver}\n".encode("utf-8"))
+    h.update(("cflags=" + " ".join(CONTROLLED_CFLAGS) + "\n").encode("utf-8"))
+    h.update(("recipe=" + json.dumps(recipe, sort_keys=True) + "\n").encode("utf-8"))
+    spec_path = os.path.join(src_dir, recipe["spec"])
+    h.update(f"spec={_sha256_file(spec_path)}\n".encode("utf-8"))
+    for src_rel in sorted(recipe["sources"]):
+        src_path = os.path.join(src_dir, src_rel)
+        h.update(f"src:{src_rel}={_sha256_file(src_path)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build pure-PE Wine DLL via controlled LLVM + companion metadata")
     ap.add_argument("--wine-src", required=True, help="Path to locked Wine git checkout (wine-12.0-rc3)")
     ap.add_argument("--dll", required=True, choices=sorted(WINE_DLL_RECIPES.keys()), help="Wine pure-PE DLL name")
     ap.add_argument("--out-dir", required=True, help="Output directory for unstripped PE, stripped PE, and .meta.json")
     ap.add_argument("--clang", default="", help="Optional path to x86_64-w64-mingw32-clang.exe")
+    ap.add_argument("--no-cache", action="store_true", help="Force clean rebuild even if deterministic fingerprint matches")
     args = ap.parse_args()
 
     recipe = WINE_DLL_RECIPES[args.dll]
@@ -337,6 +366,45 @@ def main() -> int:
     os.makedirs(args.out_dir, exist_ok=True)
     src_dir = os.path.join(args.wine_src, recipe["subdir"])
     wine_inc = os.path.join(args.wine_src, "include")
+
+    clang_ver = subprocess.check_output([clang, "--version"], text=True, errors="replace").splitlines()[0].strip()
+    fingerprint = _compute_build_fingerprint(wine_sha, args.dll, recipe, src_dir, clang_ver)
+    cache_path = os.path.join(args.out_dir, f".{args.dll}.build_cache.json")
+    unstripped_dll = os.path.join(args.out_dir, f"{args.dll}.unstripped.dll")
+    runtime_dll = os.path.join(args.out_dir, f"{args.dll}.dll")
+    meta_path = os.path.join(args.out_dir, f"{args.dll}.meta.json")
+
+    if (
+        not args.no_cache
+        and os.path.exists(cache_path)
+        and os.path.exists(unstripped_dll)
+        and os.path.exists(runtime_dll)
+        and os.path.exists(meta_path)
+    ):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as cfp:
+                cached = json.load(cfp)
+            if cached.get("fingerprint") == fingerprint:
+                with open(meta_path, "r", encoding="utf-8") as mfp:
+                    meta = json.load(mfp)
+                print(
+                    json.dumps(
+                        {
+                            "dll": f"{args.dll}.dll",
+                            "wine_tag": wine_tag,
+                            "wine_commit": wine_sha,
+                            "cache_hit": True,
+                            "fingerprint": fingerprint,
+                            "unstripped_bytes": os.path.getsize(unstripped_dll),
+                            "runtime_pe_bytes": os.path.getsize(runtime_dll),
+                            "audit": meta["audit"],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+        except Exception:
+            pass
 
     # 1. Compile each .c file with controlled LLVM flags
     obj_files: List[str] = []
@@ -386,8 +454,6 @@ def main() -> int:
         obj_files.append(stub_o)
 
     # 5. Link unstripped DWARF PE (.unstripped.dll) via lld
-    unstripped_dll = os.path.join(args.out_dir, f"{args.dll}.unstripped.dll")
-    runtime_dll = os.path.join(args.out_dir, f"{args.dll}.dll")
     map_path = os.path.join(args.out_dir, f"{args.dll}.map")
     link_cmd = [
         clang,
@@ -421,10 +487,24 @@ def main() -> int:
         export_count=export_count,
         forwarder_count=forwarder_count,
     )
-    meta_path = os.path.join(args.out_dir, f"{args.dll}.meta.json")
     with open(meta_path, "w", encoding="utf-8", newline="\n") as fp:
         json.dump(meta, fp, indent=2)
         fp.write("\n")
+
+    with open(cache_path, "w", encoding="utf-8", newline="\n") as cfp:
+        json.dump(
+            {
+                "schema_version": 1,
+                "dll": f"{args.dll}.dll",
+                "wine_tag": wine_tag,
+                "wine_commit": wine_sha,
+                "clang_version": clang_ver,
+                "fingerprint": fingerprint,
+            },
+            cfp,
+            indent=2,
+        )
+        cfp.write("\n")
 
     print(
         json.dumps(
@@ -432,6 +512,8 @@ def main() -> int:
                 "dll": f"{args.dll}.dll",
                 "wine_tag": wine_tag,
                 "wine_commit": wine_sha,
+                "cache_hit": False,
+                "fingerprint": fingerprint,
                 "unstripped_bytes": os.path.getsize(unstripped_dll),
                 "runtime_pe_bytes": os.path.getsize(runtime_dll),
                 "audit": meta["audit"],

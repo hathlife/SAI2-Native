@@ -14,7 +14,7 @@ if(NOT TARGET recomp_pch_base)
 endif()
 
 function(add_recompiled_pe_module)
-    cmake_parse_arguments(ARG "" "MOD_NAME;PE_FILE;TRACE_MODE;METADATA_FILE;OPT_PROMOTE;STRIP_APK_SO" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "MOD_NAME;PE_FILE;TRACE_MODE;METADATA_FILE;OPT_PROMOTE;STRIP_APK_SO;CHUNK_MAX_FUNCS" "" ${ARGN})
     if(NOT ARG_MOD_NAME OR NOT ARG_PE_FILE)
         message(FATAL_ERROR "add_recompiled_pe_module requires MOD_NAME and PE_FILE")
     endif()
@@ -25,7 +25,10 @@ function(add_recompiled_pe_module)
         set(ARG_OPT_PROMOTE "on")
     endif()
     if(NOT DEFINED ARG_STRIP_APK_SO)
-        set(ARG_STRIP_APK_SO OFF)
+        set(ARG_STRIP_APK_SO "${RECOMP_STRIP_APK_SO}")
+    endif()
+    if(NOT ARG_CHUNK_MAX_FUNCS)
+        set(ARG_CHUNK_MAX_FUNCS "200")
     endif()
 
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen_${ARG_MOD_NAME}")
@@ -37,6 +40,7 @@ function(add_recompiled_pe_module)
         --out-dir "${GEN_DIR}"
         --emit-trace-hooks "${ARG_TRACE_MODE}"
         --opt-promote "${ARG_OPT_PROMOTE}"
+        --chunk-max-funcs "${ARG_CHUNK_MAX_FUNCS}"
         --emit-line-directives
         --emit-cmake-manifest "${MANIFEST_FILE}"
     )
@@ -54,9 +58,13 @@ function(add_recompiled_pe_module)
     endif()
     include("${MANIFEST_FILE}")
 
-    # 2. Emit Android linker64-compatible librecomp_<mod>.so
+    # 2. Emit Android linker64-compatible librecomp_<mod>.so under Ninja link_pool
     set(TGT "recomp_${ARG_MOD_NAME}")
     add_library(${TGT} SHARED ${RECOMP_CHUNK_SRCS} "${GEN_DIR}/dispatch_table.cpp")
+    set_target_properties(${TGT} PROPERTIES
+        JOB_POOL_COMPILE compile_pool
+        JOB_POOL_LINK link_pool
+    )
     target_include_directories(${TGT} PRIVATE "${GEN_DIR}")
     target_link_libraries(${TGT} PRIVATE recomp_pch_base recomp_runtime_core)
 
@@ -68,7 +76,7 @@ function(add_recompiled_pe_module)
             "${CMAKE_SOURCE_DIR}/runtime/include/recomp_neon_fixed.hpp"
         )
     endif()
-    target_compile_options(${TGT} PRIVATE -gline-tables-only)
+    target_compile_options(${TGT} PRIVATE -fvisibility=hidden -gline-tables-only)
 
     # 4. Archive unstripped .so for offline symbolize_crash.py and optionally strip APK output
     recomp_archive_and_strip_so(${TGT} STRIP_IN_PLACE "${ARG_STRIP_APK_SO}")

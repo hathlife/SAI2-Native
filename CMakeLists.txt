@@ -11,7 +11,18 @@ option(RECOMP_BUILD_TESTS "Build native runtime unit/EH test harnesses" ON)
 option(RECOMP_ENABLE_TRACE "Enable FNV-1a BB/INSN trace hooks in runtime" OFF)
 option(RECOMP_FAST_PMULHRSW "Allow single-instruction SQRDMULH for Q15 pmulhrsw (non-negative pixel domain)" OFF)
 option(RECOMP_STRIP_APK_SO "Strip debug sections from .so after archiving unstripped symbols" OFF)
+option(RECOMP_USE_CCACHE "Use ccache compiler launcher when available" ON)
+set(RECOMP_EXTRA_PE_MODULES "" CACHE STRING "Optional semicolon-separated list of mod|pe_path|meta_path modules")
 set(TARGET_APP "sai2" CACHE STRING "Declarative target app directory under apps/<TARGET_APP>")
+
+if(RECOMP_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(RECOMP_CCACHE_BIN NAMES ccache ccache.exe)
+    if(RECOMP_CCACHE_BIN)
+        set(CMAKE_C_COMPILER_LAUNCHER "${RECOMP_CCACHE_BIN}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${RECOMP_CCACHE_BIN}")
+        message(STATUS "[SAI2-Native] ccache enabled: ${RECOMP_CCACHE_BIN}")
+    endif()
+endif()
 
 set(TARGET_APP_DIR "${CMAKE_SOURCE_DIR}/apps/${TARGET_APP}")
 set(TARGET_APP_MANIFEST "${TARGET_APP_DIR}/manifest.json")
@@ -35,6 +46,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/mem/guest_heap.cpp
     runtime/src/os/guest_thread.cpp
     runtime/src/os/guest_seh.cpp
+    runtime/src/os/crash_reporter.cpp
     runtime/src/os/ntdll_kernel_hle.cpp
     runtime/src/os/private_profile_ini.cpp
     runtime/src/os/ucrt_printf.cpp
@@ -47,6 +59,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/dialog/saf_lease_table.cpp
     runtime/src/gfx/d3d11_dxvk_proxy.cpp
     runtime/src/gfx/wgl_angle_proxy.cpp
+    runtime/src/gfx/hybrid_compositor.cpp
 )
 
 if(EXISTS "${TARGET_APP_DIR}/overrides.cpp")
@@ -127,4 +140,28 @@ if(RECOMP_BUILD_TESTS)
 
     add_executable(p3_multimod_saf_tests tests/p3_multimod_saf_tests.cpp)
     target_link_libraries(p3_multimod_saf_tests PRIVATE recomp_runtime_core)
+
+    add_executable(p4_gfx_diag_tests tests/p4_gfx_diag_tests.cpp)
+    target_link_libraries(p4_gfx_diag_tests PRIVATE recomp_runtime_core)
+endif()
+
+# Optional declarative recompiled PE32+ modules (WP4.4 multi-module incremental build)
+if(RECOMP_EXTRA_PE_MODULES)
+    foreach(_spec IN LISTS RECOMP_EXTRA_PE_MODULES)
+        string(REPLACE "|" ";" _parts "${_spec}")
+        list(LENGTH _parts _plen)
+        if(_plen GREATER_EQUAL 2)
+            list(GET _parts 0 _mname)
+            list(GET _parts 1 _mpe)
+            set(_mmeta "")
+            if(_plen GREATER_EQUAL 3)
+                list(GET _parts 2 _mmeta)
+            endif()
+            if(_mmeta)
+                add_recompiled_pe_module(MOD_NAME "${_mname}" PE_FILE "${_mpe}" METADATA_FILE "${_mmeta}" STRIP_APK_SO "${RECOMP_STRIP_APK_SO}")
+            else()
+                add_recompiled_pe_module(MOD_NAME "${_mname}" PE_FILE "${_mpe}" STRIP_APK_SO "${RECOMP_STRIP_APK_SO}")
+            endif()
+        endif()
+    endforeach()
 endif()
