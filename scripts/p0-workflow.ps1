@@ -207,6 +207,23 @@ function Invoke-VerifySimd {
     $outDir = Join-Path $tc.RepoRoot 'build\p0'
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
+    # 1. Compile and run Tier-1 Bits 0..7 semantics & SAI 2 16-bit fixed-point SIMD traps
+    $tier1Src = Join-Path $tc.RepoRoot 'tests\tier1_semantics.c'
+    $tier1Exe = Join-Path $outDir 'tier1_semantics.exe'
+    $tier1Flags = @(
+        '-O2', '-msse4.2', '-mno-avx', '-fno-builtin',
+        '-nostdlib', '-Wl,-e,tier1_entry', '-Wl,--image-base,0x140000000',
+        $tier1Src, '-lkernel32', '-o', $tier1Exe
+    )
+    Invoke-Checked -FilePath $tc.X64Clang -Arguments $tier1Flags -Label 'Compile x64 tier1_semantics.exe (LLVM-MinGW UCRT)'
+
+    Write-Host "[RUN ] Execute native Windows x64 tier1_semantics.exe (Bits 0..7 gate)" -ForegroundColor Cyan
+    & $tier1Exe
+    $tier1Exit = $LASTEXITCODE
+    if ($tier1Exit -ne 0) { throw "tier1_semantics.exe failed with fail_mask=0x$($tier1Exit.ToString('X'))" }
+    Write-Host "[OK  ] tier1_semantics.exe exited 0 (Bits 0..7 all passed)" -ForegroundColor Green
+
+    # 2. Compile and run SAI 2 16-bit Q15 Alpha blend throughput & pixel hash benchmark
     $benchSrc = Join-Path $tc.RepoRoot 'tests\bench_sai2_blend.c'
     $benchExe = Join-Path $outDir 'bench_sai2_blend.exe'
     $benchFlags = @(
@@ -214,15 +231,76 @@ function Invoke-VerifySimd {
         '-nostdlib', '-Wl,-e,bench_entry', '-Wl,--image-base,0x140000000',
         $benchSrc, '-lkernel32', '-o', $benchExe
     )
-    Invoke-Checked -FilePath $tc.X64Clang -Arguments $benchFlags -Label 'Compile x64 bench_sai2_blend.exe (LLVM-MinGW)'
+    Invoke-Checked -FilePath $tc.X64Clang -Arguments $benchFlags -Label 'Compile x64 bench_sai2_blend.exe (LLVM-MinGW UCRT)'
 
-    Write-Host "[RUN ] Execute native Windows x64 golden benchmark" -ForegroundColor Cyan
-    $goldenOut = & $benchExe
-    if ($LASTEXITCODE -ne 0) { throw "Golden run failed ($LASTEXITCODE)" }
-    $goldenOut | ForEach-Object { Write-Host "  $_" }
+    Write-Host "[RUN ] Execute native Windows x64 golden benchmark (3 runs)" -ForegroundColor Cyan
+    $runs = @()
+    $goldenHash = ''
+    for ($r = 1; $r -le 3; $r++) {
+        $line = (& $benchExe) -join ''
+        if ($LASTEXITCODE -ne 0) { throw "Golden benchmark run #$r failed ($LASTEXITCODE)" }
+        Write-Host "  run #$r : $line"
+        $elapsedMs = if ($line -match 'elapsed_ms=(\d+)') { [int]$Matches[1] } else { 0 }
+        $mpix = if ($line -match 'throughput=(\d+)') { [int]$Matches[1] } else { 0 }
+        $mbps = if ($line -match 'bw=(\d+)') { [int]$Matches[1] } else { 0 }
+        $hash = if ($line -match 'hash=(0x[0-9A-Fa-f]+)') { $Matches[1] } else { '' }
+        if ($goldenHash -and $hash -ne $goldenHash) {
+            throw "Non-deterministic pixel hash across runs: $goldenHash vs $hash"
+        }
+        $goldenHash = $hash
+        $runs += [ordered]@{
+            run           = $r
+            elapsed_ms    = $elapsedMs
+            mpixels_per_s = $mpix
+            mb_per_s      = $mbps
+            pixel_hash    = $hash
+        }
+    }
 
     $lifter = Join-Path $tc.RepoRoot 'tools\lifter_x64.py'
-    Invoke-Checked -FilePath $tc.PythonExe -Arguments @($lifter, '--inspect-only', '--input', $benchExe) -Label 'Inspect bench_sai2_blend.exe via lifter_x64.py'
+    $tier1Inspect = ((& $tc.PythonExe $lifter --inspect-only --input $tier1Exe) -join "`n") | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "lifter_x64 inspect failed for tier1_semantics.exe" }
+    $benchInspect = ((& $tc.PythonExe $lifter --inspect-only --input $benchExe) -join "`n") | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "lifter_x64 inspect failed for bench_sai2_blend.exe" }
+
+    # 3. Archive sanitized windows-native golden baseline (no local absolute paths)
+    $baseDir = Join-Path $tc.RepoRoot 'tests\x64\baselines\windows-native'
+    New-Item -ItemType Directory -Path $baseDir -Force | Out-Null
+    $baseFile = Join-Path $baseDir 'wp04-golden.json'
+    $sortedMpix = @($runs | ForEach-Object { $_.mpixels_per_s } | Sort-Object)
+    $sortedMs = @($runs | ForEach-Object { $_.elapsed_ms } | Sort-Object)
+    $baseline = [ordered]@{
+        schema_version  = 1
+        host_profile    = 'windows-native'
+        generated_utc   = (Get-Date).ToUniversalTime().ToString('o')
+        git_branch      = $tc.GitBranch
+        git_sha         = $tc.GitSha
+        os_version      = $tc.OsVersion
+        arch            = $tc.Architecture
+        compiler        = (Get-ToolVersionLine $tc.X64Clang @('--version'))
+        tier1_semantics = [ordered]@{
+            exit_code               = $tier1Exit
+            image_base              = $tier1Inspect.image_base
+            entry_rva               = $tier1Inspect.entry_rva
+            low39_image_base_ok     = $tier1Inspect.low39_image_base_ok
+            pdata_runtime_functions = $tier1Inspect.pdata_runtime_functions
+            imported_dlls           = $tier1Inspect.imported_dlls
+        }
+        bench_sai2_blend = [ordered]@{
+            canvas                  = '2048x2048 BGRA8 x 64 iters (268.4 MPixels)'
+            golden_pixel_hash       = $goldenHash
+            median_elapsed_ms       = $sortedMs[1]
+            median_mpixels_per_s    = $sortedMpix[1]
+            runs                    = $runs
+            image_base              = $benchInspect.image_base
+            entry_rva               = $benchInspect.entry_rva
+            low39_image_base_ok     = $benchInspect.low39_image_base_ok
+            pdata_runtime_functions = $benchInspect.pdata_runtime_functions
+            imported_dlls           = $benchInspect.imported_dlls
+        }
+    }
+    $baseline | ConvertTo-Json -Depth 6 | Set-Content -Path $baseFile -Encoding UTF8
+    Write-Host "[OK  ] Golden baseline archived to tests/x64/baselines/windows-native/wp04-golden.json (hash=$goldenHash)" -ForegroundColor Green
 }
 
 function Invoke-DisasmHotspot {

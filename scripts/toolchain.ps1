@@ -107,11 +107,25 @@ function Resolve-Sai2Toolchain {
     $llvmStrip = if ($ndkBin) { Find-FirstExistingPath @((Join-Path $ndkBin 'llvm-strip.exe')) } else { $null }
     $llvmSymbolizer = if ($ndkBin) { Find-FirstExistingPath @((Join-Path $ndkBin 'llvm-symbolizer.exe')) } else { $null }
 
-    $llvmMingwRoot = Find-FirstExistingPath @(
-        (& $pickCfg 'LlvmMingwRoot'),
-        $env:LLVM_MINGW_ROOT,
-        (Join-Path $parentDir 'tools\llvm-mingw')
-    )
+    $llvmMingwCandidates = New-Object System.Collections.Generic.List[string]
+    $cfgMingw = & $pickCfg 'LlvmMingwRoot'
+    if ($cfgMingw) { $llvmMingwCandidates.Add($cfgMingw) }
+    if ($env:LLVM_MINGW_ROOT) { $llvmMingwCandidates.Add($env:LLVM_MINGW_ROOT) }
+    $llvmMingwCandidates.Add((Join-Path $parentDir 'tools\llvm-mingw'))
+    if ($env:LOCALAPPDATA) {
+        $wgPkgs = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        if (Test-Path -LiteralPath $wgPkgs) {
+            $wgMingw = Get-ChildItem -LiteralPath $wgPkgs -Directory -Filter 'MartinStorsjo.LLVM-MinGW.UCRT*' -ErrorAction SilentlyContinue |
+                Sort-Object -Property Name -Descending
+            foreach ($pkg in $wgMingw) {
+                $inner = Get-ChildItem -LiteralPath $pkg.FullName -Directory -Filter 'llvm-mingw-*' -ErrorAction SilentlyContinue |
+                    Sort-Object -Property Name -Descending
+                foreach ($d in $inner) { $llvmMingwCandidates.Add($d.FullName) }
+                $llvmMingwCandidates.Add($pkg.FullName)
+            }
+        }
+    }
+    $llvmMingwRoot = Find-FirstExistingPath ($llvmMingwCandidates.ToArray())
     $x64Clang = Find-FirstExistingPath @(
         $(if ($llvmMingwRoot) { Join-Path $llvmMingwRoot 'bin\x86_64-w64-mingw32-clang.exe' } else { $null }),
         (Get-CommandPathSafe 'x86_64-w64-mingw32-clang.exe')

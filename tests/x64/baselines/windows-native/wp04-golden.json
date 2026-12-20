@@ -1,0 +1,56 @@
+﻿{
+    "schema_version":  1,
+    "host_profile":  "windows-native",
+    "generated_utc":  "2026-12-20T04:57:45.0341393Z",
+    "git_branch":  "feature/x64-base",
+    "git_sha":  "35e0904",
+    "os_version":  "Microsoft Windows NT 10.0.26300.0",
+    "arch":  "AMD64",
+    "compiler":  "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "tier1_semantics":  {
+                            "exit_code":  0,
+                            "image_base":  "0x0000000140000000",
+                            "entry_rva":  "0x00001000",
+                            "low39_image_base_ok":  true,
+                            "pdata_runtime_functions":  1,
+                            "imported_dlls":  [
+                                                  "KERNEL32.dll"
+                                              ]
+                        },
+    "bench_sai2_blend":  {
+                             "canvas":  "2048x2048 BGRA8 x 64 iters (268.4 MPixels)",
+                             "golden_pixel_hash":  "0x3C979C9DB88FA157",
+                             "median_elapsed_ms":  147,
+                             "median_mpixels_per_s":  1818,
+                             "runs":  [
+                                          {
+                                              "run":  1,
+                                              "elapsed_ms":  134,
+                                              "mpixels_per_s":  1989,
+                                              "mb_per_s":  23871,
+                                              "pixel_hash":  "0x3C979C9DB88FA157"
+                                          },
+                                          {
+                                              "run":  2,
+                                              "elapsed_ms":  152,
+                                              "mpixels_per_s":  1759,
+                                              "mb_per_s":  21108,
+                                              "pixel_hash":  "0x3C979C9DB88FA157"
+                                          },
+                                          {
+                                              "run":  3,
+                                              "elapsed_ms":  147,
+                                              "mpixels_per_s":  1818,
+                                              "mb_per_s":  21816,
+                                              "pixel_hash":  "0x3C979C9DB88FA157"
+                                          }
+                                      ],
+                             "image_base":  "0x0000000140000000",
+                             "entry_rva":  "0x00001000",
+                             "low39_image_base_ok":  true,
+                             "pdata_runtime_functions":  5,
+                             "imported_dlls":  [
+                                                   "KERNEL32.dll"
+                                               ]
+                         }
+}
