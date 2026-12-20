@@ -14,3 +14,4 @@ android/app/.cxx/
 android/local.properties
 __pycache__/
 *.pyc
+.vscode/
