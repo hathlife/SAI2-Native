@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "host_profile": "android-arm64",
+  "generated_utc": "2026-12-20T05:06:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "7e9fb34",
+  "target_platform": {
+    "android_release": "16",
+    "api_level": 36,
+    "abi": "arm64-v8a",
+    "soc_model": "SM8750P",
+    "device_model": "OPD2413",
+    "kernel_page_mode": "4k",
+    "host_page_bytes": 4096,
+    "cpu_features_selected": [
+      "asimd",
+      "crc32",
+      "atomics",
+      "flagm",
+      "flagm2",
+      "jscvt",
+      "lrcpc",
+      "paca",
+      "bti"
+    ]
+  },
+  "wp02_constraints_probe": {
+    "exit_code": 0,
+    "host_page": 4096,
+    "host_granularity": 65536,
+    "win_page": 4096,
+    "win_granularity": 65536,
+    "arena_va": "0x0000000100000000",
+    "arena_bytes": 67108864,
+    "low39_ok": true,
+    "host_stack_cfg": 4194304,
+    "touched_bytes": 530428,
+    "stack_ok": true
+  },
+  "eh_tests": {
+    "exit_code": 0,
+    "add_i64_max_flags_ok": true,
+    "unwind_stress_iters": 100000,
+    "unwind_stress_caught": 100000,
+    "host_sp_delta": 0,
+    "ok": true
+  },
+  "recomp_cli_p0": {
+    "exit_code": 0,
+    "target_app": "sai2",
+    "guest_heap_256m_init_ok": true
+  }
+}
