@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "appId": "sqlite3_cli",
+  "displayName": "SQLite3 CLI (P1 Verification Carrier)",
+  "targetType": "cli_only",
+  "pe": {
+    "entryBinary": "sqlite3.exe",
+    "arch": "x86_64",
+    "preferredImageBase": "0x0000000140000000",
+    "requireLow39BitVa": true
+  },
+  "runtime": {
+    "wineBuildPipeline": "controlled_llvm_with_metadata_sidecar",
+    "recompiledWineDlls": [
+      "ucrtbase.dll"
+    ],
+    "hleDirectDlls": [
+      "ntdll.dll",
+      "kernel32.dll",
+      "kernelbase.dll"
+    ]
+  },
+  "virtualFs": {
+    "workDir": "C:\\work\\sqlite3"
+  }
+}

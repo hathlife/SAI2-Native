@@ -1,0 +1,118 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "android-arm64-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-34",
+        "ANDROID_STL": "c++_shared",
+        "TARGET_APP": "sai2",
+        "RECOMP_BUILD_CLI": "ON",
+        "RECOMP_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win64-ndk-arm64-debug",
+      "displayName": "Windows x64 -> Android ARM64 (Debug)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/win64-arm64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "RECOMP_ENABLE_TRACE": "OFF",
+        "RECOMP_FAST_PMULHRSW": "OFF"
+      }
+    },
+    {
+      "name": "win64-ndk-arm64-trace",
+      "displayName": "Windows x64 -> Android ARM64 (Debug-Trace)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/win64-arm64-trace",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "RECOMP_ENABLE_TRACE": "ON",
+        "RECOMP_FAST_PMULHRSW": "OFF"
+      }
+    },
+    {
+      "name": "win64-ndk-arm64-release-fast",
+      "displayName": "Windows x64 -> Android ARM64 (Release-Fast)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/win64-arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RECOMP_ENABLE_TRACE": "OFF",
+        "RECOMP_FAST_PMULHRSW": "ON",
+        "RECOMP_STRIP_APK_SO": "ON"
+      }
+    },
+    {
+      "name": "linux64-ndk-arm64-debug",
+      "displayName": "Linux x64 -> Android ARM64 (Debug)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/linux64-arm64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "RECOMP_ENABLE_TRACE": "OFF",
+        "RECOMP_FAST_PMULHRSW": "OFF"
+      }
+    },
+    {
+      "name": "linux64-ndk-arm64-trace",
+      "displayName": "Linux x64 -> Android ARM64 (Debug-Trace)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/linux64-arm64-trace",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "RECOMP_ENABLE_TRACE": "ON",
+        "RECOMP_FAST_PMULHRSW": "OFF"
+      }
+    },
+    {
+      "name": "linux64-ndk-arm64-release-fast",
+      "displayName": "Linux x64 -> Android ARM64 (Release-Fast)",
+      "inherits": "android-arm64-base",
+      "binaryDir": "${sourceDir}/build/linux64-arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "RECOMP_ENABLE_TRACE": "OFF",
+        "RECOMP_FAST_PMULHRSW": "ON",
+        "RECOMP_STRIP_APK_SO": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win64-ndk-arm64-debug",
+      "configurePreset": "win64-ndk-arm64-debug"
+    },
+    {
+      "name": "win64-ndk-arm64-trace",
+      "configurePreset": "win64-ndk-arm64-trace"
+    },
+    {
+      "name": "win64-ndk-arm64-release-fast",
+      "configurePreset": "win64-ndk-arm64-release-fast"
+    },
+    {
+      "name": "linux64-ndk-arm64-debug",
+      "configurePreset": "linux64-ndk-arm64-debug"
+    },
+    {
+      "name": "linux64-ndk-arm64-trace",
+      "configurePreset": "linux64-ndk-arm64-trace"
+    },
+    {
+      "name": "linux64-ndk-arm64-release-fast",
+      "configurePreset": "linux64-ndk-arm64-release-fast"
+    }
+  ]
+}

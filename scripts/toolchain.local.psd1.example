@@ -13,4 +13,5 @@
     CcacheBin      = '' # path to ccache.exe
     PythonExe      = '' # path to python.exe
     AdbExe         = '' # defaults to <AndroidSdkRoot>\platform-tools\adb.exe
+    TargetPeFile   = '' # optional path to target x64 PE (e.g. sai2.exe) for dynamic versionName extraction
 }

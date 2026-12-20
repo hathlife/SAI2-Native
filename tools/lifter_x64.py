@@ -13,6 +13,8 @@ import struct
 import sys
 from typing import Dict, List, Optional
 
+from pe_version import extract_pe_version_info
+
 
 def _read_cstr(buf: bytes, off: int) -> str:
     if off < 0 or off >= len(buf):
@@ -104,6 +106,8 @@ def inspect_pe32plus(path: str) -> Dict:
     relocs_stripped = bool(chars & 0x0001)
     low39_image_base = ((image_base + size_of_image) >> 39) == 0
 
+    version_info = extract_pe_version_info(path)
+
     return {
         "input": os.path.basename(path),
         "file_size": len(data),
@@ -117,6 +121,14 @@ def inspect_pe32plus(path: str) -> Dict:
         "pdata_runtime_functions": pdata_entries,
         "imported_dll_count": len(imports),
         "imported_dlls": imports,
+        "version_info": {
+            "has_rt_version": version_info["has_rt_version"],
+            "product_name": version_info["product_name"],
+            "product_version": version_info["product_version"],
+            "file_version": version_info["file_version"],
+            "fixed_product_version": version_info["fixed_product_version"],
+            "file_description": version_info["file_description"],
+        },
         "sections": sections,
     }
 

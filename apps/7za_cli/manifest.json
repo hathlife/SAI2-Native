@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "appId": "7za_cli",
+  "displayName": "7-Zip Standalone CLI (P1 SEH/MT Verification Carrier)",
+  "targetType": "cli_only",
+  "pe": {
+    "entryBinary": "7za.exe",
+    "arch": "x86_64",
+    "preferredImageBase": "0x0000000140000000",
+    "requireLow39BitVa": true
+  },
+  "runtime": {
+    "wineBuildPipeline": "controlled_llvm_with_metadata_sidecar",
+    "recompiledWineDlls": [
+      "ucrtbase.dll",
+      "oleaut32.dll"
+    ],
+    "hleDirectDlls": [
+      "ntdll.dll",
+      "kernel32.dll",
+      "kernelbase.dll",
+      "advapi32.dll"
+    ]
+  },
+  "virtualFs": {
+    "workDir": "C:\\work\\7za"
+  }
+}

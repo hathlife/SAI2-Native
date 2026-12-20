@@ -4,6 +4,8 @@ set_property(GLOBAL PROPERTY JOB_POOLS compile_pool=16 link_pool=2)
 set(CMAKE_JOB_POOL_COMPILE compile_pool)
 set(CMAKE_JOB_POOL_LINK link_pool)
 
+include("${CMAKE_CURRENT_LIST_DIR}/AndroidStripArchive.cmake")
+
 # Shared header-only PCH/flags base for all recompiled PE32+ modules (ARM64 Android target).
 if(NOT TARGET recomp_pch_base)
     add_library(recomp_pch_base INTERFACE)
@@ -12,7 +14,7 @@ if(NOT TARGET recomp_pch_base)
 endif()
 
 function(add_recompiled_pe_module)
-    cmake_parse_arguments(ARG "" "MOD_NAME;PE_FILE;TRACE_MODE;METADATA_FILE;OPT_PROMOTE" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "MOD_NAME;PE_FILE;TRACE_MODE;METADATA_FILE;OPT_PROMOTE;STRIP_APK_SO" "" ${ARGN})
     if(NOT ARG_MOD_NAME OR NOT ARG_PE_FILE)
         message(FATAL_ERROR "add_recompiled_pe_module requires MOD_NAME and PE_FILE")
     endif()
@@ -21,6 +23,9 @@ function(add_recompiled_pe_module)
     endif()
     if(NOT ARG_OPT_PROMOTE)
         set(ARG_OPT_PROMOTE "on")
+    endif()
+    if(NOT DEFINED ARG_STRIP_APK_SO)
+        set(ARG_STRIP_APK_SO OFF)
     endif()
 
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen_${ARG_MOD_NAME}")
@@ -65,10 +70,6 @@ function(add_recompiled_pe_module)
     endif()
     target_compile_options(${TGT} PRIVATE -gline-tables-only)
 
-    # 4. Archive unstripped .so for offline symbolize_crash.py before APK packaging strips debug sections
-    set(UNSTRIPPED_DIR "${CMAKE_BINARY_DIR}/symbols/arm64-v8a")
-    add_custom_command(TARGET ${TGT} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${UNSTRIPPED_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TGT}>" "${UNSTRIPPED_DIR}/$<TARGET_FILE_NAME:${TGT}>"
-    )
+    # 4. Archive unstripped .so for offline symbolize_crash.py and optionally strip APK output
+    recomp_archive_and_strip_so(${TGT} STRIP_IN_PLACE "${ARG_STRIP_APK_SO}")
 endfunction()

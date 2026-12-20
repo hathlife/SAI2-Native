@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "appId": "sai2",
+  "displayName": "PaintTool SAI Ver.2",
+  "targetType": "android_gui",
+  "android": {
+    "applicationId": "jp.systemax.painttool.sai2",
+    "appLabel": "PaintTool SAI Ver.2",
+    "minSdk": 29,
+    "targetSdk": 34,
+    "versionNameSource": "pe_product_version",
+    "versionNameFallback": "2026.12.06-dev",
+    "versionCodeSource": "pe_product_version_date",
+    "versionCodeFallback": 20261206,
+    "resDir": "",
+    "assetsDir": ""
+  },
+  "pe": {
+    "entryBinary": "sai2.exe",
+    "arch": "x86_64",
+    "preferredImageBase": "0x0000000140000000",
+    "requireLow39BitVa": true
+  },
+  "runtime": {
+    "wineBuildPipeline": "controlled_llvm_with_metadata_sidecar",
+    "recompiledWineDlls": [
+      "ucrtbase.dll",
+      "shlwapi.dll",
+      "shcore.dll",
+      "comctl32.dll",
+      "usp10.dll",
+      "shell32.dll",
+      "ole32.dll",
+      "combase.dll",
+      "oleaut32.dll",
+      "rpcrt4.dll"
+    ],
+    "optionalWineDlls": [
+      "uxtheme.dll",
+      "version.dll",
+      "propsys.dll",
+      "msvcrt.dll",
+      "vcruntime140.dll"
+    ],
+    "hleDirectDlls": [
+      "ntdll.dll",
+      "kernel32.dll",
+      "kernelbase.dll",
+      "user32.dll",
+      "gdi32.dll",
+      "advapi32.dll",
+      "imm32.dll",
+      "wintab32.dll",
+      "comdlg32.dll",
+      "userenv.dll",
+      "dwmapi.dll",
+      "mscms.dll",
+      "winmm.dll"
+    ],
+    "blockedHijackDlls": [
+      "userenv.dll"
+    ],
+    "overridesSource": "overrides.cpp"
+  },
+  "i18n": {
+    "defaultLocale": "auto",
+    "supportedLocales": [
+      "en",
+      "ja",
+      "zh-cn",
+      "zh-tw"
+    ],
+    "localizationMode": "lpk_rdata_patch_and_ini_hle",
+    "codePages": [
+      65001,
+      1252,
+      932,
+      936,
+      950
+    ]
+  },
+  "virtualFs": {
+    "installDir": "C:\\Program Files\\PaintTool SAI Ver.2",
+    "userDocumentsDir": "C:\\Users\\android\\Documents\\SYSTEMAX Software Development\\SAIv2",
+    "safShadowRoot": "S:\\saf"
+  }
+}

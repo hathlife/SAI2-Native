@@ -3,7 +3,9 @@
 #
 # Examples:
 #   powershell -File scripts/p0-workflow.ps1 -Action doctor
+#   powershell -File scripts/p0-workflow.ps1 -Action resolve-app-meta -TargetApp sai2 -PeFile <path-to-sai2.exe>
 #   powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -Offline
+#   powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -TargetApp sai2 -PeFile <path-to-sai2.exe> -Offline
 #   powershell -File scripts/p0-workflow.ps1 -Action p0-probe-build
 #   powershell -File scripts/p0-workflow.ps1 -Action verify-simd
 #   powershell -File scripts/p0-workflow.ps1 -Action disasm-hotspot -Binary build/bench_sai2_arm64 -Symbol f_00001000
@@ -11,10 +13,12 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('doctor', 'android-kotlin', 'p0-probe-build', 'verify-simd', 'disasm-hotspot', 'symbolize')]
+    [ValidateSet('doctor', 'resolve-app-meta', 'android-kotlin', 'p0-probe-build', 'verify-simd', 'disasm-hotspot', 'symbolize')]
     [string]$Action = 'doctor',
     [switch]$Offline,
     [switch]$FastPmulhrsw,
+    [string]$TargetApp = '',
+    [string]$PeFile = '',
     [string]$Binary = '',
     [string]$Symbol = '',
     [string]$LogFile = '',
@@ -41,13 +45,40 @@ function Invoke-Checked {
     }
 }
 
+function Resolve-TargetAppMeta {
+    param(
+        [string]$AppName,
+        [string]$OverridePePath
+    )
+    if (-not $tc.PythonExe) { throw 'Python 3 not found.' }
+    $manifestPath = Join-Path $tc.RepoRoot ("apps\{0}\manifest.json" -f $AppName)
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        throw "App manifest not found: $manifestPath"
+    }
+    $resolvedPe = if (-not [string]::IsNullOrWhiteSpace($OverridePePath)) {
+        $OverridePePath
+    } else {
+        $tc.TargetPeFile
+    }
+    $script = Join-Path $tc.RepoRoot 'tools\pe_version.py'
+    $pyArgs = @($script, '--manifest', $manifestPath)
+    if (-not [string]::IsNullOrWhiteSpace($resolvedPe)) {
+        $pyArgs += @('--pe', $resolvedPe)
+    }
+    $jsonText = (& $tc.PythonExe @pyArgs) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "pe_version.py failed with exit code $LASTEXITCODE"
+    }
+    return ($jsonText | ConvertFrom-Json)
+}
+
 function Invoke-Doctor {
     $checks = @(
         [PSCustomObject]@{ Component = 'Host OS / Arch'; Required = 'P0'; Status = $(if ($tc.Architecture -eq 'AMD64') { 'READY' } else { 'WARN' }); Detail = "$($tc.OsVersion) [$($tc.Architecture)] / PS $($tc.PowerShellVer)" },
         [PSCustomObject]@{ Component = 'Git Worktree'; Required = 'P0'; Status = $(if ($tc.GitExe) { 'READY' } else { 'MISSING' }); Detail = "$($tc.GitBranch) @ $($tc.GitSha)" },
         [PSCustomObject]@{ Component = 'Python 3'; Required = 'P0'; Status = $(if ($tc.PythonExe) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.PythonExe) { (Get-ToolVersionLine $tc.PythonExe @('--version')) } else { 'Install Python 3.11+' }) },
         [PSCustomObject]@{ Component = 'Python capstone'; Required = 'P0'; Status = $(if ($tc.PythonModules['capstone']) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.PythonModules['capstone']) { 'import ok' } else { 'pip install capstone' }) },
-        [PSCustomObject]@{ Component = 'Python pefile'; Required = 'P0'; Status = $(if ($tc.PythonModules['pefile']) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.PythonModules['pefile']) { 'import ok' } else { 'pip install pefile (needed for symbolize_crash & PE lifter)' }) },
+        [PSCustomObject]@{ Component = 'Python pefile'; Required = 'Optional (stdlib fallback)'; Status = $(if ($tc.PythonModules['pefile']) { 'READY' } else { 'OPTIONAL' }); Detail = $(if ($tc.PythonModules['pefile']) { 'import ok' } else { 'pip install pefile (pe_version/lifter inspect use stdlib; needed for full symbolize_crash)' }) },
         [PSCustomObject]@{ Component = 'Python unicorn'; Required = 'Optional (oracle)'; Status = $(if ($tc.PythonModules['unicorn']) { 'READY' } else { 'OPTIONAL' }); Detail = $(if ($tc.PythonModules['unicorn']) { 'import ok' } else { 'pip install unicorn (CPU instruction oracle)' }) },
         [PSCustomObject]@{ Component = 'LLVM-MinGW x64'; Required = 'P0 (WP0.4 / Wine PE)'; Status = $(if ($tc.X64Clang) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.X64Clang) { (Get-ToolVersionLine $tc.X64Clang @('--version')) } else { 'Set LLVM_MINGW_ROOT or scripts/toolchain.local.psd1' }) },
         [PSCustomObject]@{ Component = 'Android SDK'; Required = 'P0'; Status = $(if ($tc.AndroidSdkRoot) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.AndroidSdkRoot) { "platforms: $($tc.SdkPlatforms -join ', ')" } else { 'Set ANDROID_HOME' }) },
@@ -87,6 +118,13 @@ function Invoke-Doctor {
     }
 }
 
+function Invoke-ResolveAppMeta {
+    $app = if ([string]::IsNullOrWhiteSpace($TargetApp)) { 'sai2' } else { $TargetApp }
+    $meta = Resolve-TargetAppMeta -AppName $app -OverridePePath $PeFile
+    Write-Host "=== Resolved App Metadata ($app) ===" -ForegroundColor Yellow
+    $meta | ConvertTo-Json -Depth 6 | Write-Host
+}
+
 function Invoke-AndroidKotlinCheck {
     if (-not $tc.GradleBat) { throw 'Gradle not found. Set GRADLE_HOME or scripts/toolchain.local.psd1.' }
     if (-not $tc.AndroidSdkRoot) { throw 'Android SDK not found. Set ANDROID_HOME.' }
@@ -102,28 +140,47 @@ function Invoke-AndroidKotlinCheck {
     if ($tc.GradleUserHome) { $env:GRADLE_USER_HOME = $tc.GradleUserHome }
     if ($tc.JavaHome) { $env:JAVA_HOME = $tc.JavaHome }
 
-    $gradleArgs = @('-p', $androidDir, ':app:compileClassicDebugKotlin', ':app:compileSteamDebugKotlin', '--no-daemon')
-    if ($Offline) { $gradleArgs += '--offline' }
-    Invoke-Checked -FilePath $tc.GradleBat -Arguments $gradleArgs -Label 'Gradle Kotlin compile (classic + steam)'
+    $gradleArgs = New-Object System.Collections.Generic.List[string]
+    $gradleArgs.Add('-p')
+    $gradleArgs.Add($androidDir)
 
-    if ($tc.JavapExe) {
-        $mainClass = Join-Path $androidDir 'app\build\tmp\kotlin-classes\classicDebug\org\ra3native\MainActivity.class'
-        if (Test-Path -LiteralPath $mainClass) {
-            Write-Host "[RUN ] Verifying MainActivity JNI signatures via javap" -ForegroundColor Cyan
-            $sig = (& $tc.JavapExe -p $mainClass) -join "`n"
-            foreach ($expected in @(
-                'static final native void nativeChar(int)',
-                'static final native void nativeKey(int, boolean)',
-                'static final native void nativeViewSize(int, int)',
-                'public final void toggleKeyboard()',
-                'public final void haptic()'
-            )) {
-                if ($sig -notlike "*$expected*") {
-                    throw "MainActivity JNI contract mismatch: missing '$expected'"
-                }
+    $checkMainClass = ''
+    if (-not [string]::IsNullOrWhiteSpace($TargetApp)) {
+        $meta = Resolve-TargetAppMeta -AppName $TargetApp -OverridePePath $PeFile
+        Write-Host "[META] targetApp=$TargetApp applicationId=$($meta.applicationId) versionName=$($meta.versionName) versionCode=$($meta.versionCode) source=$($meta.versionSource)" -ForegroundColor Green
+        $gradleArgs.Add("-PtargetApp=$TargetApp")
+        $gradleArgs.Add("-PversionName=$($meta.versionName)")
+        $gradleArgs.Add("-PversionCode=$($meta.versionCode)")
+        $gradleArgs.Add(':app:processDebugMainManifest')
+        $gradleArgs.Add(':app:compileDebugKotlin')
+        $checkMainClass = Join-Path $androidDir 'app\build\tmp\kotlin-classes\debug\org\ra3native\MainActivity.class'
+        $label = "Gradle Kotlin + Manifest check (targetApp=$TargetApp)"
+    } else {
+        $gradleArgs.Add(':app:compileClassicDebugKotlin')
+        $gradleArgs.Add(':app:compileSteamDebugKotlin')
+        $checkMainClass = Join-Path $androidDir 'app\build\tmp\kotlin-classes\classicDebug\org\ra3native\MainActivity.class'
+        $label = 'Gradle Kotlin compile (classic + steam)'
+    }
+
+    $gradleArgs.Add('--no-daemon')
+    if ($Offline) { $gradleArgs.Add('--offline') }
+    Invoke-Checked -FilePath $tc.GradleBat -Arguments ($gradleArgs.ToArray()) -Label $label
+
+    if ($tc.JavapExe -and (Test-Path -LiteralPath $checkMainClass)) {
+        Write-Host "[RUN ] Verifying MainActivity JNI signatures via javap" -ForegroundColor Cyan
+        $sig = (& $tc.JavapExe -p $checkMainClass) -join "`n"
+        foreach ($expected in @(
+            'static final native void nativeChar(int)',
+            'static final native void nativeKey(int, boolean)',
+            'static final native void nativeViewSize(int, int)',
+            'public final void toggleKeyboard()',
+            'public final void haptic()'
+        )) {
+            if ($sig -notlike "*$expected*") {
+                throw "MainActivity JNI contract mismatch: missing '$expected'"
             }
-            Write-Host "[OK  ] All 5 JNI signatures verified on org.ra3native.MainActivity." -ForegroundColor Green
         }
+        Write-Host "[OK  ] All 5 JNI signatures verified on org.ra3native.MainActivity." -ForegroundColor Green
     }
 }
 
@@ -150,7 +207,7 @@ function Invoke-VerifySimd {
     $outDir = Join-Path $tc.RepoRoot 'build\p0'
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-    $benchSrc = Join-Path $tc.RepoRoot 'tests\x64\bench_sai2_blend.c'
+    $benchSrc = Join-Path $tc.RepoRoot 'tests\bench_sai2_blend.c'
     $benchExe = Join-Path $outDir 'bench_sai2_blend.exe'
     $benchFlags = @(
         '-O2', '-msse4.2', '-mno-avx', '-fno-builtin', '-fno-unroll-loops',
@@ -195,10 +252,11 @@ function Invoke-Symbolize {
 }
 
 switch ($Action) {
-    'doctor'         { Invoke-Doctor }
-    'android-kotlin' { Invoke-AndroidKotlinCheck }
-    'p0-probe-build' { Invoke-P0ProbeBuild }
-    'verify-simd'    { Invoke-VerifySimd }
-    'disasm-hotspot' { Invoke-DisasmHotspot }
-    'symbolize'      { Invoke-Symbolize }
+    'doctor'           { Invoke-Doctor }
+    'resolve-app-meta' { Invoke-ResolveAppMeta }
+    'android-kotlin'   { Invoke-AndroidKotlinCheck }
+    'p0-probe-build'   { Invoke-P0ProbeBuild }
+    'verify-simd'      { Invoke-VerifySimd }
+    'disasm-hotspot'   { Invoke-DisasmHotspot }
+    'symbolize'        { Invoke-Symbolize }
 }

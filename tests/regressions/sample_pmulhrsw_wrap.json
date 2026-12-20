@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "sample_pmulhrsw_wrap",
+  "description": "Example fixture schema: SSSE3 pmulhrsw (-32768 * -32768) wraps to -32768 instead of saturating to 32767",
+  "instruction": {
+    "mnemonic": "pmulhrsw",
+    "bytesHex": "660f380bc1",
+    "rva": "0x00001040"
+  },
+  "expectedBehavior": {
+    "exactMode": "wrap_to_neg32768",
+    "fastPmulhrswMode": "allowed_only_for_non_negative_q15_pixel_domain"
+  }
+}

@@ -16,20 +16,23 @@ All P0 local checks go through `scripts/p0-workflow.ps1` (backed by `scripts/too
 | Action | Command | Purpose (WBS) |
 | :--- | :--- | :--- |
 | Toolchain preflight | `powershell -File scripts/p0-workflow.ps1 -Action doctor` | Inspects local tools, writes `build/p0/env-report.json` (WP0.1 / WP0.4) |
-| Kotlin Android shell check | `powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -Offline` | Compiles `:app:compileClassicDebugKotlin` & `:app:compileSteamDebugKotlin` and verifies `MainActivity` JNI signatures via `javap` |
+| App manifest & PE version | `powershell -File scripts/p0-workflow.ps1 -Action resolve-app-meta -TargetApp sai2 -PeFile <sai2.exe>` | Resolves `applicationId` (`jp.systemax.painttool.sai2`) and dynamically extracts `versionName`/`versionCode` from PE `ProductVersion` |
+| Kotlin Android shell check | `powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -TargetApp sai2 -PeFile <sai2.exe> -Offline` | Compiles Kotlin shell (legacy flavors when `-TargetApp` omitted, or declarative app mode with dynamic PE `versionName`) and verifies `MainActivity` JNI signatures |
 | WP0.2 constraints probe build | `powershell -File scripts/p0-workflow.ps1 -Action p0-probe-build` | Cross-compiles `runtime/src/p0_constraints_probe.cpp` with NDK ARM64 Clang for device verification of low-39-bit `mmap`, host page size, and 4 MiB host thread stack (WP0.2) |
-| Native x64 SIMD benchmark | `powershell -File scripts/p0-workflow.ps1 -Action verify-simd` | Compiles and runs `tests/x64/bench_sai2_blend.c` with LLVM-MinGW, then runs `tools/lifter_x64.py --inspect-only` (WP0.4 / Appendix H.3) |
+| Native x64 SIMD benchmark | `powershell -File scripts/p0-workflow.ps1 -Action verify-simd` | Compiles and runs `tests/bench_sai2_blend.c` with LLVM-MinGW, then runs `tools/lifter_x64.py --inspect-only` (WP0.4 / Appendix H.3) |
 | ARM64 hotspot disasm audit | `powershell -File scripts/p0-workflow.ps1 -Action disasm-hotspot -Binary <elf> -Symbol <fn>` | Runs NDK `llvm-objdump.exe` and counts `x0` memory ops / `[sp]` vector spills (Appendix H.3.1) |
 | Crash symbolization | `powershell -File scripts/p0-workflow.ps1 -Action symbolize -LogFile <log> -SymDir <dir> -PeDir <dir>` | Wraps `tools/symbolize_crash.py` with NDK `llvm-symbolizer.exe` (WP4.5) |
 
 ## 3. Repository Skeleton Added for P0
 
-- `android/app/src/main/kotlin/org/ra3native/`: All 4 legacy `.java` files (`MainActivity`, `MainActivity113`, `LauncherActivity`, `GamepadEditor`) converted to Kotlin (`AGP 8.11.1`, `Kotlin 2.1.20`, `compileSdk 36`, `minSdk 29`, JVM 17), preserving exact JNI `@JvmStatic external` and instance method signatures.
+- `CMakeLists.txt`, `CMakePresets.json`, `cmake/RecompModule.cmake`, `cmake/AndroidStripArchive.cmake`: Dual-mode CLI + Android APK CMake entry, Windows/Linux ARM64 NDK presets, multi-module PCH/link-pool macro, and unstripped `.so` symbol archiving.
+- `apps/{sai2,sqlite3_cli,7za_cli}/manifest.json` & `apps/sai2/overrides.cpp`: Declarative per-app manifests decoupling APK `applicationId` (`jp.systemax.painttool.sai2`) and dynamic PE `ProductVersion` resolution from the generic x64 runtime core.
+- `android/app/src/main/kotlin/org/ra3native/` & `com/recomp/host/`: Converted legacy Kotlin activities plus P0 Route-B shell skeletons (`RecompGameActivity.kt`, `Win32InputConnection.kt`, `SafDialogBridge.kt`) and `-PtargetApp` / `-PpeFile` Gradle wiring.
 - `scripts/toolchain.ps1`, `scripts/p0-workflow.ps1`, `scripts/toolchain.local.psd1.example`: Native Windows PowerShell workflow and toolchain discovery.
-- `runtime/include/sai2_base_abi.hpp` & `runtime/src/p0_constraints_probe.cpp`: Low-39-bit no-TBI pointer invariants, Win32 4KB/64KB constants, `CPUContext` / `RecompModuleDesc` skeleton, and ARM64 WP0.2 probe binary.
-- `cmake/RecompModule.cmake`: Multi-module incremental CMake macro with `link_pool`, PCH, unstripped symbol archiving, and optional `--metadata` support for controlled-LLVM Wine pure-PE DLLs.
-- `tools/lifter_x64.py` & `tools/symbolize_crash.py`: P0 PE32+ inspector / lifter CLI skeleton and ARM64-to-x64/Wine-source crash symbolizer.
-- `tests/x64/bench_sai2_blend.c` & `tests/x64/README.md`: Standalone zero-CRT x64 reference benchmark and baseline layout.
+- `runtime/include/` & `runtime/src/{core,mem,os,gui,input,dialog,gfx}/`: Core P0 C++20 headers (`recomp_trace`, `recomp_helpers`, `recomp_neon_fixed`, `guest_vma`, `guest_heap`, `guest_path`, `guest_io`, `guest_sync`, `guest_fls`, `guest_unwind`, `module_manager`, `user32_queue`, `wintab_hle`, `sai2_base_abi`), modular runtime skeletons, and WP0.2 constraints probe.
+- `tools/`: `pe_version.py`, `lifter_x64.py`, `reg_promote_pass.py`, `diff_oracle.py`, `diff_compare.py`, `symbolize_crash.py`.
+- `tests/`: `tier1_semantics.c`, `bench_sai2_blend.c`, `eh_tests.cpp`, `regressions/`, and `x64/README.md`.
+- `third_party/{mimalloc,skia,gfx}/`: Integration guides and conditional CMake hooks.
 
 ## 4. P0 Entry Checklist (Next Steps)
 

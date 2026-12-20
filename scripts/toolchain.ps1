@@ -178,6 +178,10 @@ function Resolve-Sai2Toolchain {
         $(if ($androidSdk) { Join-Path $androidSdk 'platform-tools\adb.exe' } else { $null }),
         (Get-CommandPathSafe 'adb.exe')
     )
+    $targetPeFile = Find-FirstExistingPath @(
+        (& $pickCfg 'TargetPeFile'),
+        $env:SAI2_TARGET_PE
+    )
 
     $pyModules = [ordered]@{}
     foreach ($mod in @('capstone', 'pefile', 'unicorn')) {
@@ -243,6 +247,7 @@ function Resolve-Sai2Toolchain {
         PythonExe        = $pythonExe
         PythonModules    = $pyModules
         AdbExe           = $adbExe
+        TargetPeFile     = $targetPeFile
         GitExe           = $gitExe
     }
 }

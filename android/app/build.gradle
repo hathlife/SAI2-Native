@@ -1,19 +1,200 @@
+import groovy.json.JsonSlurper
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
 plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
 
+// Pure-JVM zero-dependency PE32/PE32+ RT_VERSION (VS_VERSION_INFO -> StringFileInfo.ProductVersion) reader.
+// Allows bare `gradle -PtargetApp=sai2 -PpeFile=<path-to-sai2.exe>` to resolve versionName dynamically
+// even when invoked outside scripts/p0-workflow.ps1.
+def extractPeProductVersion = { File peFile ->
+    if (peFile == null || !peFile.isFile()) return null
+    byte[] data = peFile.bytes
+    if (data.length < 0x40 || data[0] != (byte) 'M' || data[1] != (byte) 'Z') return null
+    ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    int peOff = bb.getInt(0x3C)
+    if (peOff < 0 || peOff + 24 > data.length) return null
+    if (data[peOff] != (byte) 'P' || data[peOff + 1] != (byte) 'E' || data[peOff + 2] != 0 || data[peOff + 3] != 0) return null
+
+    int numSec = bb.getShort(peOff + 6) & 0xFFFF
+    int optSize = bb.getShort(peOff + 20) & 0xFFFF
+    int optOff = peOff + 24
+    int magic = bb.getShort(optOff) & 0xFFFF
+    int ddOff = (magic == 0x20B) ? (optOff + 112) : (magic == 0x10B ? (optOff + 96) : -1)
+    if (ddOff < 0 || ddOff + 24 > data.length) return null
+
+    long rsrcRva = bb.getInt(ddOff + 16) & 0xFFFFFFFFL
+    long rsrcSize = bb.getInt(ddOff + 20) & 0xFFFFFFFFL
+    if (rsrcRva == 0L || rsrcSize == 0L) return null
+
+    int secOff = optOff + optSize
+    def sections = []
+    for (int i = 0; i < numSec; i++) {
+        int s = secOff + i * 40
+        if (s + 40 > data.length) break
+        long vsize = bb.getInt(s + 8) & 0xFFFFFFFFL
+        long vaddr = bb.getInt(s + 12) & 0xFFFFFFFFL
+        long rsize = bb.getInt(s + 16) & 0xFFFFFFFFL
+        long rptr = bb.getInt(s + 20) & 0xFFFFFFFFL
+        sections << [vaddr: vaddr, span: Math.max(vsize, rsize), rptr: rptr]
+    }
+    def rvaToOff = { long rva ->
+        for (def sec : sections) {
+            if (rva >= sec.vaddr && rva < sec.vaddr + sec.span) {
+                return (int) (sec.rptr + (rva - sec.vaddr))
+            }
+        }
+        return -1
+    }
+
+    int rsrcBase = rvaToOff(rsrcRva)
+    if (rsrcBase < 0) return null
+    def readDir = { int dirOff ->
+        if (dirOff < 0 || dirOff + 16 > data.length) return []
+        int nNamed = bb.getShort(dirOff + 12) & 0xFFFF
+        int nId = bb.getShort(dirOff + 14) & 0xFFFF
+        def out = []
+        int p = dirOff + 16
+        for (int i = 0; i < nNamed + nId && p + 8 <= data.length; i++) {
+            out << [id: bb.getInt(p) & 0xFFFFFFFFL, sub: bb.getInt(p + 4) & 0xFFFFFFFFL]
+            p += 8
+        }
+        return out
+    }
+
+    byte[] blob = null
+    for (def t : readDir(rsrcBase)) {
+        if (blob != null) break
+        if (t.id == 16L && (t.sub & 0x80000000L) != 0L) {
+            for (def n : readDir(rsrcBase + (int) (t.sub & 0x7FFFFFFFL))) {
+                if (blob != null) break
+                if ((n.sub & 0x80000000L) != 0L) {
+                    for (def l : readDir(rsrcBase + (int) (n.sub & 0x7FFFFFFFL))) {
+                        if ((l.sub & 0x80000000L) == 0L) {
+                            int deOff = rsrcBase + (int) l.sub
+                            if (deOff + 16 <= data.length) {
+                                long dRva = bb.getInt(deOff) & 0xFFFFFFFFL
+                                int dSize = bb.getInt(deOff + 4)
+                                int dOff = rvaToOff(dRva)
+                                if (dOff >= 0 && dSize > 0 && dOff + dSize <= data.length) {
+                                    blob = Arrays.copyOfRange(data, dOff, dOff + dSize)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (blob == null) return null
+
+    // Scan UTF-16LE StringFileInfo entry "ProductVersion\0" (4-byte aligned value immediately follows)
+    byte[] needle = "ProductVersion\u0000".getBytes(StandardCharsets.UTF_16LE)
+    for (int i = 6; i <= blob.length - needle.length; i += 2) {
+        boolean match = true
+        for (int j = 0; j < needle.length; j++) {
+            if (blob[i + j] != needle[j]) { match = false; break }
+        }
+        if (match) {
+            int valPos = (i + needle.length + 3) & ~3
+            int end = valPos
+            while (end + 1 < blob.length && !(blob[end] == 0 && blob[end + 1] == 0)) {
+                end += 2
+            }
+            if (end > valPos) {
+                String pv = new String(blob, valPos, end - valPos, StandardCharsets.UTF_16LE).trim()
+                if (!pv.isEmpty()) return pv
+            }
+        }
+    }
+    return null
+}
+
+def deriveVersionCode = { String verName, int fallback ->
+    if (verName) {
+        def dm = (verName =~ /(\d{4})[.\-\/](\d{1,2})[.\-\/](\d{1,2})/)
+        if (dm.find()) {
+            int y = dm.group(1) as int
+            int m = dm.group(2) as int
+            int d = dm.group(3) as int
+            if (y >= 1990 && y <= 2147 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+                return y * 10000 + m * 100 + d
+            }
+        }
+    }
+    return fallback
+}
+
+// Declarative target app mode: -PtargetApp=sai2 reads apps/<targetApp>/manifest.json (Configuration Cache safe).
+def targetAppProp = providers.gradleProperty('targetApp').orNull
+def targetAppManifest = null
+def resolvedAppId = 'org.ra3native'
+def resolvedAppLabel = 'RA3 Native'
+def resolvedMinSdk = 29
+def resolvedTargetSdk = 34
+def resolvedVersionName = providers.gradleProperty('versionName').orNull ?: 'dev'
+def resolvedVersionCode = (providers.gradleProperty('versionCode').orNull ?: '1') as Integer
+def targetAppResDir = null
+def targetAppAssetsDir = null
+
+if (targetAppProp) {
+    def manifestFile = layout.projectDirectory.file("../../apps/${targetAppProp}/manifest.json")
+    def manifestText = providers.fileContents(manifestFile).asText.orNull
+    if (!manifestText) {
+        throw new GradleException("Target app manifest not found: ${manifestFile.asFile}")
+    }
+    targetAppManifest = new JsonSlurper().parseText(manifestText)
+    if (targetAppManifest.targetType == 'cli_only') {
+        throw new GradleException("Target app '${targetAppProp}' is marked targetType='cli_only' and does not build an Android APK.")
+    }
+    def acfg = targetAppManifest.android ?: [:]
+    resolvedAppId = acfg.applicationId ?: resolvedAppId
+    resolvedAppLabel = acfg.appLabel ?: targetAppManifest.displayName ?: targetAppProp
+    resolvedMinSdk = (acfg.minSdk ?: 29) as Integer
+    resolvedTargetSdk = (acfg.targetSdk ?: 34) as Integer
+
+    def explicitVerName = providers.gradleProperty('versionName').orNull
+    def explicitVerCode = providers.gradleProperty('versionCode').orNull
+    def peFileProp = providers.gradleProperty('peFile').orNull
+    def fallbackVerName = (acfg.versionNameFallback ?: acfg.versionName ?: 'dev') as String
+    def fallbackVerCode = (acfg.versionCodeFallback ?: acfg.versionCode ?: 1) as Integer
+
+    if (explicitVerName) {
+        resolvedVersionName = explicitVerName
+        resolvedVersionCode = explicitVerCode ? (explicitVerCode as Integer) : deriveVersionCode(resolvedVersionName, fallbackVerCode)
+    } else if (peFileProp) {
+        def peVer = extractPeProductVersion(file(peFileProp))
+        resolvedVersionName = peVer ?: fallbackVerName
+        resolvedVersionCode = explicitVerCode ? (explicitVerCode as Integer) : deriveVersionCode(resolvedVersionName, fallbackVerCode)
+    } else {
+        resolvedVersionName = fallbackVerName
+        resolvedVersionCode = explicitVerCode ? (explicitVerCode as Integer) : fallbackVerCode
+    }
+
+    if (acfg.resDir) targetAppResDir = "../../apps/${targetAppProp}/${acfg.resDir}"
+    if (acfg.assetsDir) targetAppAssetsDir = "../../apps/${targetAppProp}/${acfg.assetsDir}"
+}
+
 android {
+    // Fixed AGP namespace decouples Kotlin/JNI class & BuildConfig/R package from dynamic APK applicationId.
     namespace 'org.ra3native'
     compileSdk 36
     defaultConfig {
-        applicationId 'org.ra3native'
-        minSdk 29
-        targetSdk 34
-        versionCode((project.findProperty('versionCode') ?: '1') as Integer)
-        versionName(project.findProperty('versionName') ?: 'dev')
+        applicationId resolvedAppId
+        minSdk resolvedMinSdk
+        targetSdk resolvedTargetSdk
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
         ndk { abiFilters 'arm64-v8a' }
+        manifestPlaceholders = [appLabel: resolvedAppLabel]
         buildConfigField "String", "BUILD_ID", "\"${project.findProperty('buildId') ?: 'local'}\""
+        buildConfigField "String", "TARGET_APP", "\"${targetAppProp ?: 'ra3_legacy'}\""
+        buildConfigField "boolean", "STEAM", "false"
         externalNativeBuild {
             cmake {
                 arguments "-DCMAKE_BUILD_TYPE=Release", "-DLIFTED_DIR=" + (project.findProperty('liftedDir') ?: ''),
@@ -24,26 +205,34 @@ android {
             }
         }
     }
+    if (targetAppResDir || targetAppAssetsDir) {
+        sourceSets {
+            main {
+                if (targetAppResDir) res.srcDirs += [targetAppResDir]
+                if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]
+            }
+        }
+    }
     externalNativeBuild {
         cmake { path 'src/main/cpp/CMakeLists.txt' }
     }
-    // two apps from one code base: RA3 Native for the retail / EA app game (ra3_1.12.game) and RA3 Native Steam for
-    // the Steam release (ra3_1.13.game); separate application ids, so both install side by side
-    flavorDimensions 'game'
-    productFlavors {
-        classic {
-            dimension 'game'
-            manifestPlaceholders = [appLabel: 'RA3 Native']
-            buildConfigField "boolean", "STEAM", "false"
-            externalNativeBuild { cmake { arguments "-DGAME=112" } }
-        }
-        steam {
-            dimension 'game'
-            // (-PsteamIdSuffix / -PsteamLabel: the nightly's separate test copy, RA3 Lab)
-            applicationIdSuffix(project.findProperty('steamIdSuffix') ?: '.steam')
-            manifestPlaceholders = [appLabel: (project.findProperty('steamLabel') ?: 'RA3 Native Steam')]
-            buildConfigField "boolean", "STEAM", "true"
-            externalNativeBuild { cmake { arguments "-DGAME=113" } }
+    if (!targetAppProp) {
+        // Legacy RA3 dual-flavor mode when -PtargetApp is not specified.
+        flavorDimensions 'game'
+        productFlavors {
+            classic {
+                dimension 'game'
+                manifestPlaceholders = [appLabel: 'RA3 Native']
+                buildConfigField "boolean", "STEAM", "false"
+                externalNativeBuild { cmake { arguments "-DGAME=112" } }
+            }
+            steam {
+                dimension 'game'
+                applicationIdSuffix(project.findProperty('steamIdSuffix') ?: '.steam')
+                manifestPlaceholders = [appLabel: (project.findProperty('steamLabel') ?: 'RA3 Native Steam')]
+                buildConfigField "boolean", "STEAM", "true"
+                externalNativeBuild { cmake { arguments "-DGAME=113" } }
+            }
         }
     }
     buildFeatures { buildConfig true }
@@ -55,7 +244,6 @@ android {
         jvmTarget = '17'
     }
     signingConfigs {
-        // fixed key (private repo, test app) so every CI build is signed identically and installs over the previous one
         main {
             storeFile file('ra3native.keystore')
             storePassword 'ra3native'
