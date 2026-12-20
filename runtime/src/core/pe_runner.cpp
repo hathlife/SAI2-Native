@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 extern thread_local recomp::CPUContext* t_current_ctx;
 
@@ -116,8 +119,13 @@ void dispatch_indirect(CPUContext* ctx, uint64_t target_va) {
         fn(ctx);
         return;
     }
-    std::fprintf(stderr, "[recomp] fatal: unresolved indirect call target VA 0x%llx\n",
-                 static_cast<unsigned long long>(target_va));
+    std::fprintf(stderr, "[recomp] fatal: unresolved indirect call target VA 0x%llx (caller rip=0x%llx)\n",
+                 static_cast<unsigned long long>(target_va), static_cast<unsigned long long>(ctx->rip));
+#if defined(__ANDROID__)
+    __android_log_print(ANDROID_LOG_ERROR, "SAI2Native",
+                        "[recomp] fatal: unresolved indirect call target VA 0x%llx (caller rip=0x%llx)",
+                        static_cast<unsigned long long>(target_va), static_cast<unsigned long long>(ctx->rip));
+#endif
     std::abort();
 }
 

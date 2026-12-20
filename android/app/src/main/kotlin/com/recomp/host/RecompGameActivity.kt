@@ -72,6 +72,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var eraserEnabled: Boolean = false
     private var latestImeText: String = ""
     private var latestSafLabel: String = ""
+    private var sai2LoadedSummary: String = ""
+    private var sai2Booted: Boolean = false
+    private var bootSai2Btn: Button? = null
 
     private val frameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -89,9 +92,21 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val effLocale = localeController.resolveEffectiveLocale().tag
         val sandboxRoot = File(filesDir, "sandbox_c").apply { mkdirs() }.absolutePath
         val safRoot = File(filesDir, "saf_shadow").apply { mkdirs() }.absolutePath
+        ensureWindowsSandboxDirs(File(sandboxRoot))
+        val sai2InstallDir = File(sandboxRoot, "Program Files/PaintTool SAI Ver.2").apply { mkdirs() }
+        extractBundledAssetsIfPresent("sai2", sai2InstallDir)
+
         if (RecompNativeBridge.loaded) {
             val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale)
             Log.i(TAG, "Init: $initSummary")
+            val sai2Pe = File(sai2InstallDir, "sai2.exe")
+            val sai2So = File(applicationInfo.nativeLibraryDir, "librecomp_sai2.so")
+            if (sai2Pe.isFile && sai2So.isFile) {
+                sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, sai2So.absolutePath)
+                Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
+            } else {
+                Log.i(TAG, "Real SAI2 bundle not present (pe=${sai2Pe.isFile}, so=${sai2So.isFile}); interactive canvas ready")
+            }
         }
 
         localeController.lifecycleHook = object : LocaleShellController.GuestLifecycleHook {
@@ -187,6 +202,75 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         root.addView(buildBottomStatusStrip())
         setContentView(root)
         refreshStatusStrip()
+
+        if (intent?.getBooleanExtra("auto_boot_sai2", false) == true) {
+            root.postDelayed({ triggerRealSai2Boot() }, 300L)
+        }
+    }
+
+    private fun ensureWindowsSandboxDirs(cRoot: File) {
+        listOf(
+            "Program Files/PaintTool SAI Ver.2",
+            "Users/sai2/Documents",
+            "Users/sai2/AppData/Roaming",
+            "Users/sai2/AppData/Local",
+            "Temp",
+            "Windows/System32/spool/drivers/color",
+        ).forEach { File(cRoot, it).mkdirs() }
+    }
+
+    private fun extractBundledAssetsIfPresent(assetPath: String, destDir: File) {
+        val entries = try {
+            assets.list(assetPath)
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (entries.isEmpty()) return
+        destDir.mkdirs()
+        for (name in entries) {
+            val childAsset = "$assetPath/$name"
+            val sub = try {
+                assets.list(childAsset)
+            } catch (_: Exception) {
+                null
+            }
+            if (sub != null && sub.isNotEmpty()) {
+                extractBundledAssetsIfPresent(childAsset, File(destDir, name))
+            } else {
+                val outFile = File(destDir, name)
+                if (!outFile.isFile || outFile.length() == 0L) {
+                    try {
+                        assets.open(childAsset).use { inp ->
+                            outFile.outputStream().use { out -> inp.copyTo(out) }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skip asset $childAsset: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun triggerRealSai2Boot() {
+        if (!RecompNativeBridge.loaded) return
+        val crashLog = File(filesDir, "sai2_boot_crash.log").absolutePath
+        val res = RecompNativeBridge.nativeLaunchRealSai2Entry(crashLog)
+        Log.i(TAG, "Real SAI2 Boot: $res")
+        sai2Booted = true
+        Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
+        refreshStatusStrip()
+        scheduleBootTelemetryPoll()
+    }
+
+    private fun scheduleBootTelemetryPoll() {
+        val sv = hostSurfaceView ?: return
+        sv.postDelayed({
+            if (!isFinishing && !isDestroyed && sai2Booted) {
+                requestPresentFrame()
+                refreshStatusStrip()
+                scheduleBootTelemetryPoll()
+            }
+        }, 500L)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt().coerceAtLeast(1)
@@ -343,6 +427,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 showLiveDiagnosticsDialog()
             },
         )
+
+        val bootBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_boot_sai2), "#B45309") {
+            triggerRealSai2Boot()
+        }
+        bootSai2Btn = bootBtn
+        row.addView(bootBtn)
 
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false

@@ -133,6 +133,7 @@ def deriveVersionCode = { String verName, int fallback ->
 // Declarative target app mode: -PtargetApp=sai2 reads apps/<targetApp>/manifest.json (Configuration Cache safe).
 def targetAppProp = providers.gradleProperty('targetApp').orNull
 def prebuiltJniLibsProp = providers.gradleProperty('prebuiltJniLibsDir').orNull
+def prebuiltAssetsProp = providers.gradleProperty('prebuiltAssetsDir').orNull
 def targetAppManifest = null
 def resolvedAppId = 'org.ra3native'
 def resolvedAppLabel = 'RA3 Native'
@@ -223,6 +224,9 @@ android {
             }
             if (prebuiltJniLibsProp) {
                 jniLibs.srcDirs += [prebuiltJniLibsProp]
+            }
+            if (prebuiltAssetsProp) {
+                assets.srcDirs += [prebuiltAssetsProp]
             }
             if (targetAppResDir) res.srcDirs += [targetAppResDir]
             if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]

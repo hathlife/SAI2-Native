@@ -25,6 +25,13 @@ _READ_ONLY_MNEMS = frozenset(
         "push",
         "call",
         "jmp",
+        "bt",
+        "stmxcsr",
+        "ldmxcsr",
+        "loop",
+        "loope",
+        "loopne",
+        "jrcxz",
     }
 )
 
@@ -32,6 +39,7 @@ _PURE_DEF_MNEMS = frozenset(
     {
         "mov",
         "movabs",
+        "movnti",
         "lea",
         "movzx",
         "movsx",
@@ -39,8 +47,11 @@ _PURE_DEF_MNEMS = frozenset(
         "pop",
         "movaps",
         "movups",
+        "movapd",
+        "movupd",
         "movdqa",
         "movdqu",
+        "movntdq",
         "movd",
         "movq",
         "movss",
@@ -61,9 +72,23 @@ _PURE_DEF_MNEMS = frozenset(
         "pextrd",
         "pextrq",
         "pmovmskb",
+        "movmskps",
+        "movmskpd",
+        "cvtdq2pd",
+        "cvtps2pd",
+        "cvtdq2ps",
+        "cvtpd2ps",
+        "cvtsd2si",
+        "cvtss2si",
         "cvttss2si",
         "cvttsd2si",
+        "cvtps2dq",
         "cvttps2dq",
+        "cvtpd2dq",
+        "cvttpd2dq",
+        "sqrtps",
+        "rcpps",
+        "rsqrtps",
     }
 )
 
@@ -85,10 +110,84 @@ _SCALAR_PRESERVE_HI_MNEMS = frozenset(
         "sqrtsd",
         "cvtsi2ss",
         "cvtsi2sd",
+        "cvtsd2ss",
+        "cvtss2sd",
+        "movlps",
+        "movhps",
+        "movlpd",
+        "movlhps",
+        "movhlps",
     }
 )
 
-_FLAG_EXPLICIT_MNEMS = frozenset({"pushfq", "popfq", "stc", "clc", "cmc", "cld", "std"})
+_FLAG_EXPLICIT_MNEMS = frozenset(
+    {
+        "pushfq",
+        "popfq",
+        "stc",
+        "clc",
+        "cmc",
+        "cld",
+        "std",
+        "lahf",
+        "sahf",
+        "adc",
+        "sbb",
+        "rcl",
+        "rcr",
+        "bt",
+        "bts",
+        "btr",
+        "btc",
+        "comisd",
+        "ucomisd",
+        "comiss",
+        "ucomiss",
+        "loope",
+        "loopne",
+    }
+)
+
+_STRING_BASE_MNEMS = frozenset(
+    {
+        "movsb",
+        "movsw",
+        "movsq",
+        "stosb",
+        "stosw",
+        "stosd",
+        "stosq",
+        "scasb",
+        "scasw",
+        "scasd",
+        "scasq",
+        "cmpsb",
+        "cmpsw",
+        "cmpsq",
+        "lodsb",
+        "lodsw",
+        "lodsd",
+        "lodsq",
+    }
+)
+
+
+def _normalize_mnem(raw_mnem: str) -> str:
+    if raw_mnem == "repz ret":
+        return "ret"
+    if raw_mnem.startswith("lock "):
+        return raw_mnem[5:]
+    return raw_mnem
+
+
+def _is_string_op(insn, mnem: str) -> bool:
+    if mnem.startswith(("rep ", "repe ", "repne ")):
+        return True
+    if mnem in _STRING_BASE_MNEMS:
+        return True
+    if mnem in ("movsd", "cmpsd") and len(insn.operands) == 2:
+        return insn.operands[0].type == X86_OP_MEM and insn.operands[1].type == X86_OP_MEM
+    return False
 
 
 def analyze_insn_reg_rw(insn, reg_map):
@@ -100,17 +199,44 @@ def analyze_insn_reg_rw(insn, reg_map):
     use_m = 0
     full_def = 0
     part_def = 0
-    mnem = insn.mnemonic
+    mnem = _normalize_mnem(insn.mnemonic)
     ops = insn.operands
 
     def reg_bit_and_kind(reg_id):
         name = insn.reg_name(reg_id)
+        if not name:
+            return 0, True
         if name in reg_map:
             idx, width = reg_map[name]
             return GPR_BIT(idx), width in ("64", "32")
         if name.startswith("xmm"):
             return XMM_BIT(int(name[3:])), True
         return 0, True
+
+    # String operations (including string movsd/cmpsd where both operands are MEM)
+    if _is_string_op(insn, mnem):
+        has_rep = mnem.startswith(("rep ", "repe ", "repne "))
+        base = mnem.split()[-1]
+        if has_rep:
+            use_m |= GPR_BIT(1)
+            full_def |= GPR_BIT(1)
+        if base.startswith("movs"):
+            use_m |= GPR_BIT(6) | GPR_BIT(7)
+            full_def |= GPR_BIT(6) | GPR_BIT(7)
+        elif base.startswith("stos"):
+            use_m |= GPR_BIT(0) | GPR_BIT(7)
+            full_def |= GPR_BIT(7)
+        elif base.startswith("scas"):
+            use_m |= GPR_BIT(0) | GPR_BIT(7)
+            full_def |= GPR_BIT(7)
+        elif base.startswith("cmps"):
+            use_m |= GPR_BIT(6) | GPR_BIT(7)
+            full_def |= GPR_BIT(6) | GPR_BIT(7)
+        elif base.startswith("lods"):
+            use_m |= GPR_BIT(6) | GPR_BIT(0)
+            full_def |= GPR_BIT(6)
+            part_def |= GPR_BIT(0)
+        return use_m, full_def, part_def
 
     # Self-zeroing idioms: xor eax, eax / pxor xmm0, xmm0 do not read previous register value.
     is_self_zero = (
@@ -126,11 +252,15 @@ def analyze_insn_reg_rw(insn, reg_map):
             return 0, bit, 0
         return bit, 0, bit
 
-    scalar_preserve_hi = mnem in _SCALAR_PRESERVE_HI_MNEMS or (
-        mnem in ("movss", "movsd")
-        and len(ops) == 2
-        and ops[0].type == X86_OP_REG
-        and ops[1].type == X86_OP_REG
+    scalar_preserve_hi = (
+        mnem in _SCALAR_PRESERVE_HI_MNEMS
+        or (mnem == "cmpsd" and len(ops) == 3)
+        or (
+            mnem in ("movss", "movsd")
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+        )
     )
 
     is_one_op_muldiv = mnem in ("mul", "imul", "div", "idiv") and len(ops) == 1
@@ -148,7 +278,7 @@ def analyze_insn_reg_rw(insn, reg_map):
             b, is_full = reg_bit_and_kind(op.reg)
             if not b:
                 continue
-            if mnem == "xchg":
+            if mnem in ("xchg", "xadd"):
                 use_m |= b
                 part_def |= b
                 continue
@@ -163,17 +293,41 @@ def analyze_insn_reg_rw(insn, reg_map):
             else:
                 use_m |= b
 
-    # Implicit register effects (stack ops, sign-extend, single-op mul/div, variable shifts)
+    # Implicit register effects (stack ops, sign-extend, single-op mul/div, variable shifts, etc.)
     if mnem in ("push", "pop", "pushfq", "popfq", "call", "ret"):
         use_m |= RSP_BIT
         full_def |= RSP_BIT
+    if mnem == "leave":
+        use_m |= RSP_BIT | GPR_BIT(5)
+        full_def |= RSP_BIT | GPR_BIT(5)
+    if mnem == "cpuid":
+        use_m |= GPR_BIT(0) | GPR_BIT(1)
+        full_def |= GPR_BIT(0) | GPR_BIT(1) | GPR_BIT(2) | GPR_BIT(3)
+    if mnem == "xlatb":
+        use_m |= GPR_BIT(0) | GPR_BIT(3)
+        part_def |= GPR_BIT(0)
+    if mnem == "lahf":
+        use_m |= GPR_BIT(0)
+        part_def |= GPR_BIT(0)
+    if mnem == "sahf":
+        use_m |= GPR_BIT(0)
+    if mnem in ("loop", "loope", "loopne"):
+        use_m |= GPR_BIT(1)
+        full_def |= GPR_BIT(1)
+    if mnem == "jrcxz":
+        use_m |= GPR_BIT(1)
     if mnem in ("cdq", "cqo", "cdqe", "cwde"):
         use_m |= GPR_BIT(0)
         full_def |= GPR_BIT(0) | (GPR_BIT(2) if mnem in ("cdq", "cqo") else 0)
     if is_one_op_muldiv:
-        use_m |= GPR_BIT(0) | (GPR_BIT(2) if mnem in ("div", "idiv") else 0)
-        full_def |= GPR_BIT(0) | GPR_BIT(2)
-    if mnem in ("shl", "sal", "shr", "sar", "rol", "ror") and len(ops) == 2:
+        w = ops[0].size if ops else 8
+        use_m |= GPR_BIT(0) | (GPR_BIT(2) if mnem in ("div", "idiv") and w > 1 else 0)
+        if w <= 2:
+            part_def |= GPR_BIT(0) | (GPR_BIT(2) if w == 2 else 0)
+            use_m |= part_def
+        else:
+            full_def |= GPR_BIT(0) | GPR_BIT(2)
+    if mnem in ("shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr") and len(ops) == 2:
         if ops[1].type == X86_OP_REG:
             use_m |= GPR_BIT(1)  # CL
     return use_m, full_def, part_def
@@ -207,43 +361,50 @@ class RegPromoteAnalysis:
         return any(lo <= rva < hi for lo, hi in self.try_ranges)
 
     def _is_sync_point(self, insn, rva: int) -> tuple:
-        """Return (is_call_sync, is_func_exit, is_probe_flush)."""
-        mnem = insn.mnemonic
+        """Return (is_call_sync, is_func_exit, is_probe_flush, is_cond_exit)."""
+        mnem = _normalize_mnem(insn.mnemonic)
         if mnem == "call":
-            return True, False, False
+            return True, False, False, False
         if mnem == "ret":
-            return False, True, False
+            return False, True, False, False
         if mnem == "jmp":
             if not (insn.operands and insn.operands[0].type == X86_OP_IMM):
-                return False, True, False
+                return False, True, False, False
             tgt_rva = insn.operands[0].imm - self.image_base
             if tgt_rva not in self.cfg.blocks:
-                return False, True, False
+                return False, True, False, False
+        if (mnem.startswith("j") and mnem != "jmp") or mnem in ("loop", "loope", "loopne"):
+            if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt_rva = insn.operands[0].imm - self.image_base
+                if tgt_rva not in self.cfg.blocks:
+                    return False, False, False, True
         # Memory-accessing instructions inside __try flush dirty locals before SEH fault probes.
         has_mem = any(op.type == X86_OP_MEM for op in insn.operands)
         if has_mem and self._in_try_scope(rva):
-            return False, False, True
-        return False, False, False
+            return False, False, True, False
+        return False, False, False, False
 
     def _scan_instructions(self):
         for _bb_rva, bb in self.cfg.blocks.items():
             for insn in bb["insns"]:
                 rva = insn.address - self.image_base
+                mnem = _normalize_mnem(insn.mnemonic)
                 u, fd, pd = analyze_insn_reg_rw(insn, self.reg_map)
-                is_call, is_exit, is_probe = self._is_sync_point(insn, rva)
-                if is_call or (is_exit and insn.mnemonic != "ret"):
+                is_call, is_exit, is_probe, is_cond_exit = self._is_sync_point(insn, rva)
+                if is_call or is_cond_exit or (is_exit and mnem != "ret"):
                     self.is_leaf = False
                 self.touched_mask |= (u | fd | pd)
                 if (
                     self.cfg.insn_live_out.get(rva, 0) != 0
-                    or insn.mnemonic in _FLAG_EXPLICIT_MNEMS
-                    or insn.mnemonic.startswith(("j", "cmov", "set")) and insn.mnemonic != "jmp"
+                    or mnem in _FLAG_EXPLICIT_MNEMS
+                    or _is_string_op(insn, mnem)
+                    or (mnem.startswith(("j", "cmov", "set")) and mnem not in ("jmp", "jrcxz"))
                 ):
                     self.touches_flags = True
                 for op in insn.operands:
                     if op.type == X86_OP_MEM and op.mem.segment and insn.reg_name(op.mem.segment) == "gs":
                         self.touches_gs = True
-                self.insn_rw[rva] = (u, fd, pd, is_call, is_exit, is_probe)
+                self.insn_rw[rva] = (u, fd, pd, is_call, is_exit, is_probe, is_cond_exit)
 
         self.entry_load_mask = self.touched_mask
         if self.cfg.blocks and not self.has_ehandler:
@@ -252,8 +413,8 @@ class RegPromoteAnalysis:
             killed_before_use = 0
             for insn in first_bb["insns"]:
                 rva = insn.address - self.image_base
-                u, fd, pd, is_call, is_exit, is_probe = self.insn_rw[rva]
-                if is_call or is_exit or is_probe:
+                u, fd, pd, is_call, is_exit, is_probe, is_cond_exit = self.insn_rw[rva]
+                if is_call or is_exit or is_probe or is_cond_exit:
                     break
                 seen_use_or_sync |= (u | pd)
                 killed_before_use |= (fd & ~seen_use_or_sync)
@@ -274,11 +435,13 @@ class RegPromoteAnalysis:
                 self.live_out[bb_rva] = live
                 for insn in reversed(bb["insns"]):
                     rva = insn.address - self.image_base
-                    u, fd, pd, is_call, is_exit, _ = self.insn_rw[rva]
+                    u, fd, pd, is_call, is_exit, _, is_cond_exit = self.insn_rw[rva]
                     if is_call:
                         self.call_reload_map[rva] = live & self.touched_mask
                         live = self.touched_mask
                     elif is_exit:
+                        live = self.touched_mask
+                    elif is_cond_exit:
                         live = self.touched_mask
                     else:
                         live = (u | pd) | (live & ~fd)
@@ -304,15 +467,15 @@ class RegPromoteAnalysis:
                 dirty_in[b] = d
                 for insn in self.cfg.blocks[b]["insns"]:
                     rva = insn.address - self.image_base
-                    _, fd, pd, is_call, is_exit, is_probe = self.insn_rw[rva]
-                    if is_probe:
-                        self.sync_flush_map[rva] = d
+                    _, fd, pd, is_call, is_exit, is_probe, is_cond_exit = self.insn_rw[rva]
+                    if is_probe or is_cond_exit:
+                        self.sync_flush_map[rva] = d | fd | pd
                     if is_call:
                         d |= RSP_BIT
                         self.sync_flush_map[rva] = d
                         d = 0
                     elif is_exit:
-                        if insn.mnemonic == "ret":
+                        if _normalize_mnem(insn.mnemonic) == "ret":
                             d |= RSP_BIT
                         self.sync_flush_map[rva] = d
                         d = 0

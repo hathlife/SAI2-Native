@@ -79,4 +79,10 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeLoadCanvasFromSafBytes(uri: String, displayName: String, bytes: ByteArray): String
+
+    @JvmStatic
+    external fun nativeLoadRealSai2(peHostPath: String, soHostPath: String): String
+
+    @JvmStatic
+    external fun nativeLaunchRealSai2Entry(crashLogPath: String): String
 }

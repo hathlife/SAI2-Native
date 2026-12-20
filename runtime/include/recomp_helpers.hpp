@@ -33,6 +33,7 @@ struct alignas(16) CPUContext {
     uint32_t mxcsr = 0x1F80u;
     uint32_t _pad0 = 0;
     uint64_t gs_base = 0; // Low-39-bit Guest TEB address
+    uint64_t mm[8]{};     // MMX 64-bit registers mm0..mm7 (used by SAI 2 hand-written pixel kernels)
 };
 
 using RecompFn = void (*)(CPUContext* ctx);
@@ -495,6 +496,450 @@ template <typename U>
         (static_cast<uint64_t>(static_cast<uint32_t>(rdx)) << 32) | static_cast<uint32_t>(rax));
     rax = static_cast<uint32_t>(static_cast<int32_t>(num / d));
     rdx = static_cast<uint32_t>(static_cast<int32_t>(num % d));
+}
+
+[[gnu::always_inline]] inline void eval_div16(uint64_t& rax, uint64_t& rdx, uint16_t divisor) noexcept {
+    if (divisor == 0) [[unlikely]] std::abort();
+    const uint32_t num = (static_cast<uint32_t>(static_cast<uint16_t>(rdx)) << 16) | static_cast<uint16_t>(rax);
+    wr16(rax, static_cast<uint16_t>(num / divisor));
+    wr16(rdx, static_cast<uint16_t>(num % divisor));
+}
+
+[[gnu::always_inline]] inline void eval_idiv16(uint64_t& rax, uint64_t& rdx, uint16_t divisor) noexcept {
+    const int16_t d = static_cast<int16_t>(divisor);
+    if (d == 0) [[unlikely]] std::abort();
+    const int32_t num = static_cast<int32_t>(
+        (static_cast<uint32_t>(static_cast<uint16_t>(rdx)) << 16) | static_cast<uint16_t>(rax));
+    wr16(rax, static_cast<uint16_t>(static_cast<int16_t>(num / d)));
+    wr16(rdx, static_cast<uint16_t>(static_cast<int16_t>(num % d)));
+}
+
+[[gnu::always_inline]] inline void eval_div8(uint64_t& rax, uint8_t divisor) noexcept {
+    if (divisor == 0) [[unlikely]] std::abort();
+    const uint16_t num = static_cast<uint16_t>(rax);
+    const uint16_t q = static_cast<uint16_t>(num / divisor);
+    const uint16_t r = static_cast<uint16_t>(num % divisor);
+    wr16(rax, static_cast<uint16_t>((q & 0xFFu) | ((r & 0xFFu) << 8)));
+}
+
+[[gnu::always_inline]] inline void eval_idiv8(uint64_t& rax, uint8_t divisor) noexcept {
+    const int8_t d = static_cast<int8_t>(divisor);
+    if (d == 0) [[unlikely]] std::abort();
+    const int16_t num = static_cast<int16_t>(rax);
+    const uint16_t q = static_cast<uint8_t>(static_cast<int8_t>(num / d));
+    const uint16_t r = static_cast<uint8_t>(static_cast<int8_t>(num % d));
+    wr16(rax, static_cast<uint16_t>(q | (r << 8)));
+}
+
+[[gnu::always_inline]] inline void eval_mul16_rf(uint64_t& rf, uint64_t& rax, uint64_t& rdx, uint16_t src,
+                                                 uint64_t live) noexcept {
+    const uint32_t prod = static_cast<uint32_t>(static_cast<uint16_t>(rax)) * static_cast<uint32_t>(src);
+    wr16(rax, static_cast<uint16_t>(prod));
+    wr16(rdx, static_cast<uint16_t>(prod >> 16));
+    if (live & (kCF | kOF)) {
+        if ((prod >> 16) != 0) rf |= (kCF | kOF);
+        else rf &= ~(kCF | kOF);
+    }
+}
+
+[[gnu::always_inline]] inline void eval_mul8_rf(uint64_t& rf, uint64_t& rax, uint8_t src, uint64_t live) noexcept {
+    const uint16_t prod = static_cast<uint16_t>(static_cast<uint8_t>(rax)) * static_cast<uint16_t>(src);
+    wr16(rax, prod);
+    if (live & (kCF | kOF)) {
+        if ((prod >> 8) != 0) rf |= (kCF | kOF);
+        else rf &= ~(kCF | kOF);
+    }
+}
+
+[[gnu::always_inline]] inline void eval_imul16_rf(uint64_t& rf, uint64_t& rax, uint64_t& rdx, uint16_t src,
+                                                  uint64_t live) noexcept {
+    const int32_t prod = static_cast<int32_t>(static_cast<int16_t>(rax)) * static_cast<int32_t>(static_cast<int16_t>(src));
+    const uint16_t lo = static_cast<uint16_t>(prod);
+    wr16(rax, lo);
+    wr16(rdx, static_cast<uint16_t>(static_cast<uint32_t>(prod) >> 16));
+    if (live & (kCF | kOF)) {
+        if (static_cast<int32_t>(static_cast<int16_t>(lo)) != prod) rf |= (kCF | kOF);
+        else rf &= ~(kCF | kOF);
+    }
+}
+
+[[gnu::always_inline]] inline void eval_imul8_rf(uint64_t& rf, uint64_t& rax, uint8_t src, uint64_t live) noexcept {
+    const int16_t prod = static_cast<int16_t>(static_cast<int8_t>(rax)) * static_cast<int16_t>(static_cast<int8_t>(src));
+    const uint8_t lo = static_cast<uint8_t>(prod);
+    wr16(rax, static_cast<uint16_t>(prod));
+    if (live & (kCF | kOF)) {
+        if (static_cast<int16_t>(static_cast<int8_t>(lo)) != prod) rf |= (kCF | kOF);
+        else rf &= ~(kCF | kOF);
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_rol_rf(uint64_t& rf, U a, uint32_t raw_cnt, uint64_t live) noexcept {
+    constexpr uint32_t kBits = static_cast<uint32_t>(sizeof(U) * 8u);
+    const uint32_t cnt = (raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) % kBits;
+    if (cnt == 0) {
+        if ((raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) != 0 && (live & kCF)) {
+            if (a & 1u) rf |= kCF; else rf &= ~kCF;
+        }
+        return a;
+    }
+    const U res = static_cast<U>((a << cnt) | (a >> (kBits - cnt)));
+    if (live & (kCF | kOF)) {
+        const bool cf = (res & 1u) != 0;
+        if (live & kCF) { if (cf) rf |= kCF; else rf &= ~kCF; }
+        if (cnt == 1 && (live & kOF)) {
+            const bool msb = ((res >> (kBits - 1u)) & 1u) != 0;
+            if (msb ^ cf) rf |= kOF; else rf &= ~kOF;
+        }
+    }
+    return res;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_ror_rf(uint64_t& rf, U a, uint32_t raw_cnt, uint64_t live) noexcept {
+    constexpr uint32_t kBits = static_cast<uint32_t>(sizeof(U) * 8u);
+    const uint32_t cnt = (raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) % kBits;
+    if (cnt == 0) {
+        if ((raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) != 0 && (live & kCF)) {
+            if ((a >> (kBits - 1u)) & 1u) rf |= kCF; else rf &= ~kCF;
+        }
+        return a;
+    }
+    const U res = static_cast<U>((a >> cnt) | (a << (kBits - cnt)));
+    if (live & (kCF | kOF)) {
+        const bool msb = ((res >> (kBits - 1u)) & 1u) != 0;
+        if (live & kCF) { if (msb) rf |= kCF; else rf &= ~kCF; }
+        if (cnt == 1 && (live & kOF)) {
+            const bool msb1 = ((res >> (kBits - 2u)) & 1u) != 0;
+            if (msb ^ msb1) rf |= kOF; else rf &= ~kOF;
+        }
+    }
+    return res;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_rcl_rf(uint64_t& rf, U a, uint32_t raw_cnt, uint64_t live) noexcept {
+    constexpr uint32_t kBits = static_cast<uint32_t>(sizeof(U) * 8u);
+    uint32_t cnt = (raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) % (kBits + 1u);
+    uint64_t cf = (rf & kCF) ? 1ULL : 0ULL;
+    U cur = a;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint64_t new_cf = (cur >> (kBits - 1u)) & 1u;
+        cur = static_cast<U>((cur << 1u) | static_cast<U>(cf));
+        cf = new_cf;
+    }
+    if (cnt > 0 && (live & (kCF | kOF))) {
+        if (live & kCF) { if (cf) rf |= kCF; else rf &= ~kCF; }
+        if (cnt == 1 && (live & kOF)) {
+            const uint64_t msb = (cur >> (kBits - 1u)) & 1u;
+            if (msb ^ cf) rf |= kOF; else rf &= ~kOF;
+        }
+    }
+    return cur;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_rcr_rf(uint64_t& rf, U a, uint32_t raw_cnt, uint64_t live) noexcept {
+    constexpr uint32_t kBits = static_cast<uint32_t>(sizeof(U) * 8u);
+    uint32_t cnt = (raw_cnt & ((sizeof(U) == 8) ? 63u : 31u)) % (kBits + 1u);
+    uint64_t cf = (rf & kCF) ? 1ULL : 0ULL;
+    U cur = a;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint64_t new_cf = cur & 1u;
+        cur = static_cast<U>((cur >> 1u) | (static_cast<U>(cf) << (kBits - 1u)));
+        cf = new_cf;
+    }
+    if (cnt > 0 && (live & (kCF | kOF))) {
+        if (live & kCF) { if (cf) rf |= kCF; else rf &= ~kCF; }
+        if (cnt == 1 && (live & kOF)) {
+            const uint64_t msb = (cur >> (kBits - 1u)) & 1u;
+            const uint64_t msb1 = (cur >> (kBits - 2u)) & 1u;
+            if (msb ^ msb1) rf |= kOF; else rf &= ~kOF;
+        }
+    }
+    return cur;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_bswap(U v) noexcept {
+    if constexpr (sizeof(U) == 8) return __builtin_bswap64(v);
+    else if constexpr (sizeof(U) == 4) return __builtin_bswap32(v);
+    else return static_cast<U>(__builtin_bswap16(static_cast<uint16_t>(v)));
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_bt_reg_rf(uint64_t& rf, U val, uint64_t bit_idx) noexcept {
+    constexpr uint32_t kMask = static_cast<uint32_t>(sizeof(U) * 8u - 1u);
+    if ((val >> (bit_idx & kMask)) & 1u) rf |= kCF;
+    else rf &= ~kCF;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_bts_reg_rf(uint64_t& rf, U val, uint64_t bit_idx) noexcept {
+    constexpr uint32_t kMask = static_cast<uint32_t>(sizeof(U) * 8u - 1u);
+    const uint32_t b = static_cast<uint32_t>(bit_idx & kMask);
+    if ((val >> b) & 1u) rf |= kCF; else rf &= ~kCF;
+    return static_cast<U>(val | (U{1} << b));
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_btr_reg_rf(uint64_t& rf, U val, uint64_t bit_idx) noexcept {
+    constexpr uint32_t kMask = static_cast<uint32_t>(sizeof(U) * 8u - 1u);
+    const uint32_t b = static_cast<uint32_t>(bit_idx & kMask);
+    if ((val >> b) & 1u) rf |= kCF; else rf &= ~kCF;
+    return static_cast<U>(val & ~(U{1} << b));
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_btc_reg_rf(uint64_t& rf, U val, uint64_t bit_idx) noexcept {
+    constexpr uint32_t kMask = static_cast<uint32_t>(sizeof(U) * 8u - 1u);
+    const uint32_t b = static_cast<uint32_t>(bit_idx & kMask);
+    if ((val >> b) & 1u) rf |= kCF; else rf &= ~kCF;
+    return static_cast<U>(val ^ (U{1} << b));
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_bt_mem_rf(uint64_t& rf, uint64_t base_ea, int64_t bit_off, int op_kind) noexcept {
+    // op_kind: 0=bt, 1=bts, 2=btr, 3=btc
+    constexpr int64_t kBits = static_cast<int64_t>(sizeof(U) * 8u);
+    const int64_t elem_off = (bit_off >= 0) ? (bit_off / kBits) : ((bit_off - (kBits - 1)) / kBits);
+    const uint32_t bit = static_cast<uint32_t>(bit_off - elem_off * kBits);
+    const uint64_t ea = static_cast<uint64_t>(static_cast<int64_t>(base_ea) + elem_off * static_cast<int64_t>(sizeof(U)));
+    U v = recomp::mem_r<U>(ea);
+    if ((v >> bit) & 1u) rf |= kCF; else rf &= ~kCF;
+    if (op_kind == 1) recomp::mem_w<U>(ea, static_cast<U>(v | (U{1} << bit)));
+    else if (op_kind == 2) recomp::mem_w<U>(ea, static_cast<U>(v & ~(U{1} << bit)));
+    else if (op_kind == 3) recomp::mem_w<U>(ea, static_cast<U>(v ^ (U{1} << bit)));
+}
+
+[[gnu::always_inline]] inline void eval_cpuid(uint64_t& rax, uint64_t& rbx, uint64_t& rcx, uint64_t& rdx) noexcept {
+    const uint32_t leaf = static_cast<uint32_t>(rax);
+    if (leaf == 0u) {
+        rax = 1u;
+        rbx = 0x756E6547u; // "Genu"
+        rdx = 0x49656E69u; // "ineI"
+        rcx = 0x6C65746Eu; // "ntel"
+    } else if (leaf == 1u) {
+        rax = 0x000206A7u;
+        rbx = 0x00100800u;
+        // Report SSE3 + SSSE3 + SSE4.1 + SSE4.2 (NO AVX, NO FMA, matching our ARM64 NEON backend!)
+        rcx = (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20);
+        // Report FPU + TSC + CX8 + CMOV + MMX + FXSR + SSE + SSE2
+        rdx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
+    } else if (leaf == 0x80000000u) {
+        rax = 0x80000001u; rbx = 0; rcx = 0; rdx = 0;
+    } else if (leaf == 0x80000001u) {
+        rax = 0; rbx = 0; rcx = 1u; rdx = (1u << 29); // LM (x86-64)
+    } else {
+        rax = 0; rbx = 0; rcx = 0; rdx = 0;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_rep_movs(uint64_t rf, uint64_t& rcx, uint64_t& rsi, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    while (rcx != 0) {
+        recomp::mem_w<U>(rdi, recomp::mem_r<U>(rsi));
+        rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+        rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+        rcx--;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_single_movs(uint64_t rf, uint64_t& rsi, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    recomp::mem_w<U>(rdi, recomp::mem_r<U>(rsi));
+    rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+    rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_rep_stos(uint64_t rf, uint64_t& rcx, uint64_t rax, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    const U val = static_cast<U>(rax);
+    while (rcx != 0) {
+        recomp::mem_w<U>(rdi, val);
+        rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+        rcx--;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_single_stos(uint64_t rf, uint64_t rax, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    recomp::mem_w<U>(rdi, static_cast<U>(rax));
+    rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_rep_scas(uint64_t& rf, uint64_t& rcx, uint64_t rax, uint64_t& rdi,
+                                                 bool repeat_while_eq) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    const U a = static_cast<U>(rax);
+    while (rcx != 0) {
+        const U b = recomp::mem_r<U>(rdi);
+        rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+        rcx--;
+        eval_cmp_rf<U>(rf, a, b, kAllArithFlags);
+        const bool zf = (rf & kZF) != 0;
+        if (repeat_while_eq ? !zf : zf) break;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_single_scas(uint64_t& rf, uint64_t rax, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    const U b = recomp::mem_r<U>(rdi);
+    rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+    eval_cmp_rf<U>(rf, static_cast<U>(rax), b, kAllArithFlags);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_rep_cmps(uint64_t& rf, uint64_t& rcx, uint64_t& rsi, uint64_t& rdi,
+                                                 bool repeat_while_eq) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    while (rcx != 0) {
+        const U a = recomp::mem_r<U>(rsi);
+        const U b = recomp::mem_r<U>(rdi);
+        rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+        rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+        rcx--;
+        eval_cmp_rf<U>(rf, a, b, kAllArithFlags);
+        const bool zf = (rf & kZF) != 0;
+        if (repeat_while_eq ? !zf : zf) break;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_single_cmps(uint64_t& rf, uint64_t& rsi, uint64_t& rdi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    const U a = recomp::mem_r<U>(rsi);
+    const U b = recomp::mem_r<U>(rdi);
+    rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+    rdi = static_cast<uint64_t>(static_cast<int64_t>(rdi) + step);
+    eval_cmp_rf<U>(rf, a, b, kAllArithFlags);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_single_lods(uint64_t rf, uint64_t& rax, uint64_t& rsi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    const U v = recomp::mem_r<U>(rsi);
+    rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+    if constexpr (sizeof(U) == 8) wr64(rax, v);
+    else if constexpr (sizeof(U) == 4) wr32(rax, v);
+    else if constexpr (sizeof(U) == 2) wr16(rax, v);
+    else wr8l(rax, v);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_rep_lods(uint64_t rf, uint64_t& rcx, uint64_t& rax, uint64_t& rsi) noexcept {
+    const int64_t step = (rf & kDF) ? -static_cast<int64_t>(sizeof(U)) : static_cast<int64_t>(sizeof(U));
+    while (rcx != 0) {
+        const U v = recomp::mem_r<U>(rsi);
+        rsi = static_cast<uint64_t>(static_cast<int64_t>(rsi) + step);
+        if constexpr (sizeof(U) == 8) wr64(rax, v);
+        else if constexpr (sizeof(U) == 4) wr32(rax, v);
+        else if constexpr (sizeof(U) == 2) wr16(rax, v);
+        else wr8l(rax, v);
+        rcx--;
+    }
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_xchg_mem(uint64_t ea, U val) noexcept {
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        return __atomic_exchange_n(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), val, __ATOMIC_SEQ_CST);
+    }
+    const U old = recomp::mem_r<U>(ea);
+    recomp::mem_w<U>(ea, val);
+    return old;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline U eval_lock_xadd_mem_rf(uint64_t& rf, uint64_t ea, U addend, uint64_t live) noexcept {
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        old = __atomic_fetch_add(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), addend, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        recomp::mem_w<U>(ea, static_cast<U>(old + addend));
+    }
+    (void)eval_add_rf<U>(rf, old, addend, live);
+    return old;
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_lock_inc_mem_rf(uint64_t& rf, uint64_t ea, uint64_t live) noexcept {
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        old = __atomic_fetch_add(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), U{1}, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        recomp::mem_w<U>(ea, static_cast<U>(old + U{1}));
+    }
+    (void)eval_inc_rf<U>(rf, old, live);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_lock_dec_mem_rf(uint64_t& rf, uint64_t ea, uint64_t live) noexcept {
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        old = __atomic_fetch_sub(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), U{1}, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        recomp::mem_w<U>(ea, static_cast<U>(old - U{1}));
+    }
+    (void)eval_dec_rf<U>(rf, old, live);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_lock_add_mem_rf(uint64_t& rf, uint64_t ea, U rhs, uint64_t live) noexcept {
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        old = __atomic_fetch_add(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), rhs, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        recomp::mem_w<U>(ea, static_cast<U>(old + rhs));
+    }
+    (void)eval_add_rf<U>(rf, old, rhs, live);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_lock_or_mem_rf(uint64_t& rf, uint64_t ea, U rhs, uint64_t live) noexcept {
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        old = __atomic_fetch_or(reinterpret_cast<U*>(static_cast<uintptr_t>(ea)), rhs, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        recomp::mem_w<U>(ea, static_cast<U>(old | rhs));
+    }
+    (void)eval_or_rf<U>(rf, old, rhs, live);
+}
+
+template <typename U>
+[[gnu::always_inline]] inline void eval_lock_bt_mem_rf(uint64_t& rf, uint64_t base_ea, int64_t bit_off,
+                                                       int op_kind) noexcept {
+    constexpr int64_t kBits = static_cast<int64_t>(sizeof(U) * 8u);
+    const int64_t elem_off = (bit_off >= 0) ? (bit_off / kBits) : ((bit_off - (kBits - 1)) / kBits);
+    const uint32_t bit = static_cast<uint32_t>(bit_off - elem_off * kBits);
+    const uint64_t ea =
+        static_cast<uint64_t>(static_cast<int64_t>(base_ea) + elem_off * static_cast<int64_t>(sizeof(U)));
+    const U mask = static_cast<U>(U{1} << bit);
+    U old{};
+    if ((ea & (sizeof(U) - 1u)) == 0u) {
+        auto* p = reinterpret_cast<U*>(static_cast<uintptr_t>(ea));
+        if (op_kind == 1) old = __atomic_fetch_or(p, mask, __ATOMIC_SEQ_CST);
+        else if (op_kind == 2) old = __atomic_fetch_and(p, static_cast<U>(~mask), __ATOMIC_SEQ_CST);
+        else if (op_kind == 3) old = __atomic_fetch_xor(p, mask, __ATOMIC_SEQ_CST);
+        else old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    } else {
+        old = recomp::mem_r<U>(ea);
+        if (op_kind == 1) recomp::mem_w<U>(ea, static_cast<U>(old | mask));
+        else if (op_kind == 2) recomp::mem_w<U>(ea, static_cast<U>(old & ~mask));
+        else if (op_kind == 3) recomp::mem_w<U>(ea, static_cast<U>(old ^ mask));
+    }
+    if ((old >> bit) & 1u) rf |= kCF; else rf &= ~kCF;
 }
 
 } // namespace local

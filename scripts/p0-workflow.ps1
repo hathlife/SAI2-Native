@@ -414,6 +414,7 @@ function Invoke-BuildDebugApk {
     $nativeBuildDir = Join-Path $tc.RepoRoot 'build\apk-arm64'
     $jniLibsRoot = Join-Path $tc.RepoRoot 'build\apk-jniLibs'
     $jniArm64 = Join-Path $jniLibsRoot 'arm64-v8a'
+    $assetsRoot = Join-Path $tc.RepoRoot 'build\apk-assets'
     New-Item -ItemType Directory -Path $jniArm64 -Force | Out-Null
 
     $env:ANDROID_NDK_HOME = $tc.AndroidNdkHome
@@ -421,8 +422,9 @@ function Invoke-BuildDebugApk {
     $env:CCACHE_SLOPPINESS = 'pch_defines,time_macros,include_file_mtime,include_file_ctime'
     $env:CCACHE_BASEDIR = $tc.RepoRoot
 
+    $hasRealPe = (-not [string]::IsNullOrWhiteSpace($PeFile)) -and (Test-Path -LiteralPath $PeFile)
     $toolchainFile = Join-Path $tc.AndroidNdkHome 'build\cmake\android.toolchain.cmake'
-    Invoke-Checked -FilePath $tc.CmakeExe -Arguments @(
+    $cmakeArgs = @(
         '-S', $tc.RepoRoot, '-B', $nativeBuildDir, '-G', 'Ninja',
         "-DCMAKE_TOOLCHAIN_FILE=$toolchainFile",
         "-DCMAKE_MAKE_PROGRAM=$($tc.NinjaExe)",
@@ -430,13 +432,39 @@ function Invoke-BuildDebugApk {
         '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-34', '-DANDROID_STL=c++_shared',
         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DTARGET_APP=$app",
         '-DRECOMP_BUILD_CLI=OFF', '-DRECOMP_BUILD_TESTS=OFF', '-DRECOMP_STRIP_APK_SO=ON'
-    ) -Label "Configure arm64-v8a native runtime ($app)"
+    )
+    if ($hasRealPe) {
+        $peNorm = ($PeFile -replace '\\', '/')
+        $cmakeArgs += "-DRECOMP_EXTRA_PE_MODULES=${app}|${peNorm}"
+    }
+    Invoke-Checked -FilePath $tc.CmakeExe -Arguments $cmakeArgs -Label "Configure arm64-v8a native runtime ($app)"
 
-    Invoke-Checked -FilePath $tc.NinjaExe -Arguments @('-C', $nativeBuildDir, 'recomp_runtime_core') -Label 'Build librecomp_runtime_core.so (arm64-v8a)'
+    $ninjaTargets = @('recomp_runtime_core')
+    if ($hasRealPe) { $ninjaTargets += "recomp_${app}" }
+    Invoke-Checked -FilePath $tc.NinjaExe -Arguments (@('-C', $nativeBuildDir) + $ninjaTargets) -Label "Build arm64-v8a native targets ($($ninjaTargets -join ', '))"
 
     $libcpp = Join-Path $tc.AndroidNdkHome 'toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\aarch64-linux-android\libc++_shared.so'
     Copy-Item -LiteralPath $libcpp -Destination (Join-Path $jniArm64 'libc++_shared.so') -Force
     Copy-Item -LiteralPath (Join-Path $nativeBuildDir 'librecomp_runtime_core.so') -Destination (Join-Path $jniArm64 'librecomp_runtime_core.so') -Force
+    if ($hasRealPe) {
+        $modSo = Join-Path $nativeBuildDir "librecomp_${app}.so"
+        Copy-Item -LiteralPath $modSo -Destination (Join-Path $jniArm64 "librecomp_${app}.so") -Force
+        $appAssetDir = Join-Path $assetsRoot $app
+        New-Item -ItemType Directory -Path $appAssetDir -Force | Out-Null
+        Copy-Item -LiteralPath $PeFile -Destination (Join-Path $appAssetDir "${app}.exe") -Force
+        $peParent = Split-Path -Parent $PeFile
+        foreach ($optFile in @('sai2.ini', 'sai2-cn.ini', 'sai2-ja.ini')) {
+            $cand = Join-Path $peParent $optFile
+            if (Test-Path -LiteralPath $cand) {
+                $dstName = if ($optFile -eq 'sai2.ini') { 'sai2.ini' } else { $optFile }
+                Copy-Item -LiteralPath $cand -Destination (Join-Path $appAssetDir $dstName) -Force
+            }
+        }
+        $initDir = Join-Path $peParent 'init'
+        if (Test-Path -LiteralPath $initDir) {
+            Copy-Item -LiteralPath $initDir -Destination $appAssetDir -Recurse -Force
+        }
+    }
 
     $env:ANDROID_HOME = $tc.AndroidSdkRoot
     $env:ANDROID_SDK_ROOT = $tc.AndroidSdkRoot
@@ -450,6 +478,9 @@ function Invoke-BuildDebugApk {
     $gArgs.Add("-PversionName=$($meta.versionName)")
     $gArgs.Add("-PversionCode=$($meta.versionCode)")
     $gArgs.Add("-PprebuiltJniLibsDir=$($jniLibsRoot -replace '\\','/')")
+    if ($hasRealPe) {
+        $gArgs.Add("-PprebuiltAssetsDir=$($assetsRoot -replace '\\','/')")
+    }
     $gArgs.Add(':app:assembleDebug')
     $gArgs.Add('--no-daemon')
     if ($Offline) { $gArgs.Add('--offline') }

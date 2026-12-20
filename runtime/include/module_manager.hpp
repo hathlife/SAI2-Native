@@ -47,6 +47,8 @@ struct LoadedModule {
     bool is_dll = false;
     bool owns_vma = false;
     bool relocs_stripped = false;
+    uint32_t iat_resolved_count = 0;
+    uint32_t iat_total_count = 0;
     int32_t ref_count = 1;
     bool dll_main_called = false;
     bool initializing = false;
@@ -116,6 +118,7 @@ public:
     void register_module(LoadedModule* mod);
     void unregister_module(const char* name);
     std::string get_module_file_name(uint64_t hmodule) const;
+    bool get_module_snapshot(const char* name, LoadedModule& out) const;
 
     // PE .rsrc resource access directly on low-39-bit mapped PE images (RecompiledPe or DataOnly).
     bool find_resource_data(uint64_t hmodule, uint32_t type_id, uint32_t name_id, uint16_t lang_id,
@@ -153,6 +156,7 @@ private:
 
     std::unordered_map<std::string, std::shared_ptr<LoadedModule>> owned_mods_;
     std::unordered_map<std::string, LoadedModule*> by_name_;
+    LoadedModule* main_exe_mod_ = nullptr;
     std::vector<LoadedModule*> sorted_code_mods_;
     PreBootPatchFn pre_boot_patch_hook_;
 };

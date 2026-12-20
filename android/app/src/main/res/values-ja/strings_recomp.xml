@@ -8,6 +8,7 @@
     <string name="recomp_hud_save">.sai2保存</string>
     <string name="recomp_hud_locale">言語: %1$s</string>
     <string name="recomp_hud_diag">診断</string>
+    <string name="recomp_hud_boot_sai2">SAI2起動</string>
     <string name="recomp_diag_title">SAI2-Native ランタイム診断</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_toast_opened">開きました: %1$s</string>

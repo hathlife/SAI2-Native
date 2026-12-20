@@ -33,28 +33,47 @@ function(add_recompiled_pe_module)
 
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen_${ARG_MOD_NAME}")
     set(MANIFEST_FILE "${GEN_DIR}/chunk_manifest.cmake")
-
-    set(LIFT_CMD
-        "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/lifter_x64.py"
-        --input "${ARG_PE_FILE}"
-        --out-dir "${GEN_DIR}"
-        --emit-trace-hooks "${ARG_TRACE_MODE}"
-        --opt-promote "${ARG_OPT_PROMOTE}"
-        --chunk-max-funcs "${ARG_CHUNK_MAX_FUNCS}"
-        --emit-line-directives
-        --emit-cmake-manifest "${MANIFEST_FILE}"
-    )
-    if(ARG_METADATA_FILE)
-        list(APPEND LIFT_CMD --metadata "${ARG_METADATA_FILE}")
+    set(STAMP_FILE "${GEN_DIR}/.lift_args.stamp")
+    set(_WANT_STAMP "${ARG_PE_FILE}|${ARG_METADATA_FILE}|${ARG_TRACE_MODE}|${ARG_OPT_PROMOTE}|${ARG_CHUNK_MAX_FUNCS}")
+    set(_NEED_LIFT ON)
+    if(EXISTS "${MANIFEST_FILE}" AND EXISTS "${STAMP_FILE}")
+        file(READ "${STAMP_FILE}" _CUR_STAMP)
+        string(STRIP "${_CUR_STAMP}" _CUR_STAMP)
+        if(_CUR_STAMP STREQUAL "${_WANT_STAMP}"
+           AND NOT "${ARG_PE_FILE}" IS_NEWER_THAN "${STAMP_FILE}"
+           AND NOT "${CMAKE_SOURCE_DIR}/tools/lifter_x64.py" IS_NEWER_THAN "${STAMP_FILE}"
+           AND NOT "${CMAKE_SOURCE_DIR}/tools/reg_promote_pass.py" IS_NEWER_THAN "${STAMP_FILE}")
+            if(NOT ARG_METADATA_FILE OR NOT "${ARG_METADATA_FILE}" IS_NEWER_THAN "${STAMP_FILE}")
+                set(_NEED_LIFT OFF)
+            endif()
+        endif()
     endif()
 
     # 1. Invoke offline Lifter (write-if-changed protects Ninja mtime incremental builds)
-    execute_process(
-        COMMAND ${LIFT_CMD}
-        RESULT_VARIABLE LIFT_RC
-    )
-    if(NOT LIFT_RC EQUAL 0)
-        message(FATAL_ERROR "Lifter failed for ${ARG_MOD_NAME} (rc=${LIFT_RC})")
+    if(_NEED_LIFT)
+        set(LIFT_CMD
+            "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/lifter_x64.py"
+            --input "${ARG_PE_FILE}"
+            --out-dir "${GEN_DIR}"
+            --emit-trace-hooks "${ARG_TRACE_MODE}"
+            --opt-promote "${ARG_OPT_PROMOTE}"
+            --chunk-max-funcs "${ARG_CHUNK_MAX_FUNCS}"
+            --emit-line-directives
+            --emit-cmake-manifest "${MANIFEST_FILE}"
+        )
+        if(ARG_METADATA_FILE)
+            list(APPEND LIFT_CMD --metadata "${ARG_METADATA_FILE}")
+        endif()
+        execute_process(
+            COMMAND ${LIFT_CMD}
+            RESULT_VARIABLE LIFT_RC
+        )
+        if(NOT LIFT_RC EQUAL 0)
+            message(FATAL_ERROR "Lifter failed for ${ARG_MOD_NAME} (rc=${LIFT_RC})")
+        endif()
+        file(WRITE "${STAMP_FILE}" "${_WANT_STAMP}\n")
+    else()
+        message(STATUS "[RecompModule] ${ARG_MOD_NAME}: reusing up-to-date lifted chunks in ${GEN_DIR}")
     endif()
     include("${MANIFEST_FILE}")
 

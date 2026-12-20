@@ -8,6 +8,7 @@
     <string name="recomp_hud_save">Save .sai2</string>
     <string name="recomp_hud_locale">Lang: %1$s</string>
     <string name="recomp_hud_diag">Diag</string>
+    <string name="recomp_hud_boot_sai2">Boot SAI2</string>
     <string name="recomp_diag_title">SAI2-Native Runtime Diagnostics</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_toast_opened">Opened: %1$s</string>

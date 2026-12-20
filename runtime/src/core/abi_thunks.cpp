@@ -23,10 +23,6 @@ uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0, uint64_t a1, u
     if (!t_current_ctx || guest_fn_rip == 0) {
         return 0;
     }
-    recomp::RecompFn fn = recomp::ldr::ModuleManager::instance().resolve_code_va(guest_fn_rip);
-    if (!fn) {
-        return 0;
-    }
     recomp::CPUContext* ctx = t_current_ctx;
     const uint64_t saved_rip = ctx->rip;
     const uint64_t saved_rsp = ctx->gpr[4];
@@ -43,7 +39,16 @@ uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0, uint64_t a1, u
     ctx->gpr[9] = a3; // R9
     ctx->rip = guest_fn_rip;
 
-    fn(ctx);
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    if (!mm.try_dispatch_hle(ctx, guest_fn_rip)) {
+        recomp::RecompFn fn = mm.resolve_code_va(guest_fn_rip);
+        if (!fn) {
+            ctx->gpr[4] = saved_rsp;
+            ctx->rip = saved_rip;
+            return 0;
+        }
+        fn(ctx);
+    }
 
     const uint64_t ret_rax = ctx->gpr[0];
     ctx->gpr[4] = saved_rsp;

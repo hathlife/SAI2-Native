@@ -15,6 +15,9 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <dlfcn.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 extern uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 
@@ -266,6 +269,7 @@ void ModuleManager::register_module(LoadedModule* mod) {
     std::lock_guard<std::mutex> lk(mu_);
     by_name_[mod->name_lower] = mod;
     if (mod->kind == ModKind::RecompiledPe) {
+        if (!mod->is_dll) main_exe_mod_ = mod;
         auto it = std::find(sorted_code_mods_.begin(), sorted_code_mods_.end(), mod);
         if (it == sorted_code_mods_.end()) {
             sorted_code_mods_.push_back(mod);
@@ -292,6 +296,7 @@ void ModuleManager::unregister_module(const char* name) {
     sorted_code_mods_.erase(std::remove(sorted_code_mods_.begin(), sorted_code_mods_.end(), mod),
                             sorted_code_mods_.end());
     if (mod) {
+        if (main_exe_mod_ == mod) main_exe_mod_ = nullptr;
         recomp::eh::unregister_module_pdata(mod->base);
         recomp::diag::unregister_crash_module(mod->base);
     }
@@ -556,6 +561,7 @@ uint64_t ModuleManager::load_internal(const std::string& canonical_name, uint32_
         owned_mods_[canonical_name] = mod;
         by_name_[canonical_name] = mod.get();
         if (mod->kind == ModKind::RecompiledPe) {
+            if (!mod->is_dll) main_exe_mod_ = mod.get();
             sorted_code_mods_.push_back(mod.get());
             std::sort(sorted_code_mods_.begin(), sorted_code_mods_.end(),
                       [](const LoadedModule* a, const LoadedModule* b) { return a->base < b->base; });
@@ -594,22 +600,32 @@ uint64_t ModuleManager::load_internal(const std::string& canonical_name, uint32_
                 if (lookup_rva + idx * 8 + 8 > size_of_image || iat_rva + idx * 8 + 8 > size_of_image) break;
                 const uint64_t thunk = rd_u64(img + lookup_rva + idx * 8);
                 if (thunk == 0) break;
+                mod->iat_total_count++;
                 uint64_t resolved = 0;
+                std::string missing_sym;
                 if (thunk & (1ULL << 63)) {
                     const uintptr_t ord = static_cast<uintptr_t>(thunk & 0xFFFFULL);
                     resolved = get_proc_address(dep_hmod, reinterpret_cast<const char*>(ord));
+                    if (resolved == 0) missing_sym = "#" + std::to_string(ord);
                 } else {
                     const uint32_t hn_rva = static_cast<uint32_t>(thunk & 0x7FFFFFFFULL);
                     if (hn_rva + 2 < size_of_image) {
                         const char* sym = reinterpret_cast<const char*>(img + hn_rva + 2);
                         resolved = get_proc_address(dep_hmod, sym);
+                        if (resolved == 0) missing_sym = sym;
                     }
                 }
                 if (resolved == 0) {
-                    std::fprintf(stderr, "[ldr] unresolved import in '%s' from '%s'\n",
-                                 canonical_name.c_str(), dep_name.c_str());
+                    std::fprintf(stderr, "[ldr] unresolved import '%s!%s' in '%s'\n",
+                                 dep_name.c_str(), missing_sym.c_str(), canonical_name.c_str());
+#if defined(__ANDROID__)
+                    __android_log_print(ANDROID_LOG_ERROR, "SAI2Native",
+                                        "[ldr] unresolved import '%s!%s' in '%s'",
+                                        dep_name.c_str(), missing_sym.c_str(), canonical_name.c_str());
+#endif
                     return 0;
                 }
+                mod->iat_resolved_count++;
                 std::memcpy(img + iat_rva + idx * 8, &resolved, 8);
             }
             cur += 20;
@@ -667,6 +683,7 @@ uint64_t ModuleManager::load_library_ex_w(const char16_t* name, uint32_t flags) 
 uint64_t ModuleManager::get_module_handle_a(const char* name) const {
     if (!name || !*name) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (main_exe_mod_) return static_cast<uint64_t>(main_exe_mod_->base);
         auto it = by_name_.find("main.exe");
         return (it != by_name_.end() && it->second) ? static_cast<uint64_t>(it->second->base) : 0ULL;
     }
@@ -722,6 +739,7 @@ bool ModuleManager::free_library(uint64_t hmodule) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             by_name_.erase(to_unload->name_lower);
+            if (main_exe_mod_ == to_unload.get()) main_exe_mod_ = nullptr;
             sorted_code_mods_.erase(
                 std::remove(sorted_code_mods_.begin(), sorted_code_mods_.end(), to_unload.get()),
                 sorted_code_mods_.end());
@@ -745,10 +763,23 @@ std::string ModuleManager::get_module_file_name(uint64_t hmodule) const {
     std::lock_guard<std::mutex> lk(mu_);
     LoadedModule* mod = hmodule ? find_by_base_locked(static_cast<uintptr_t>(hmodule)) : nullptr;
     if (!mod) {
-        auto it = by_name_.find("main.exe");
-        if (it != by_name_.end()) mod = it->second;
+        if (main_exe_mod_) {
+            mod = main_exe_mod_;
+        } else {
+            auto it = by_name_.find("main.exe");
+            if (it != by_name_.end()) mod = it->second;
+        }
     }
     return mod ? mod->win_full_path : std::string();
+}
+
+bool ModuleManager::get_module_snapshot(const char* name, LoadedModule& out) const {
+    const std::string key = route_canonical_name(normalize_module_name(name));
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = by_name_.find(key);
+    if (it == by_name_.end() || !it->second) return false;
+    out = *it->second;
+    return true;
 }
 
 // PE .rsrc 3-level directory walk (Type -> Name/ID -> Language) directly in low-39-bit memory.
@@ -848,6 +879,7 @@ void ModuleManager::reset_dynamic_modules_for_tests() {
             }
         }
         recomp_sources_.clear();
+        main_exe_mod_ = nullptr;
         pre_boot_patch_hook_ = nullptr;
     }
     for (auto& m : drop) {

@@ -570,12 +570,14 @@ def _discover_all_functions(
 
 def _insn_flag_rw(insn: Any) -> Tuple[int, int]:
     """Return (read_flags, write_flags) bitmasks for backward RFLAGS liveness analysis."""
-    from capstone.x86_const import X86_OP_IMM
+    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM
 
-    mnem = insn.mnemonic
+    raw_mnem = insn.mnemonic
+    mnem = "ret" if raw_mnem == "repz ret" else (raw_mnem[5:] if raw_mnem.startswith("lock ") else raw_mnem)
     ops = insn.operands
-    if mnem in ("nop", "lea", "mov", "movabs", "movzx", "movsx", "movsxd", "xchg",
-                "push", "pop", "cdq", "cqo", "cdqe", "cwde", "jmp", "int3", "ud2"):
+    if mnem in ("nop", "pause", "emms", "wait", "lea", "mov", "movabs", "movnti", "movzx", "movsx", "movsxd",
+                "xchg", "bswap", "push", "pop", "leave", "cdq", "cqo", "cdqe", "cwde", "jmp", "jrcxz", "loop",
+                "int3", "int1", "ud2", "cpuid", "xlatb", "stmxcsr", "ldmxcsr"):
         return 0, 0
     if mnem in ("call", "ret"):
         return 0, K_ALL_ARITH
@@ -583,15 +585,23 @@ def _insn_flag_rw(insn: Any) -> Tuple[int, int]:
         return K_ALL_ARITH | K_DF, 0
     if mnem == "popfq":
         return 0, K_ALL_ARITH | K_DF
+    if mnem == "lahf":
+        return K_CF | K_PF | K_AF | K_ZF | K_SF, 0
+    if mnem == "sahf":
+        return 0, K_CF | K_PF | K_AF | K_ZF | K_SF
+    if mnem in ("loope", "loopne"):
+        return K_ZF, 0
     if mnem == "stc" or mnem == "clc":
         return 0, K_CF
     if mnem == "cmc":
         return K_CF, K_CF
     if mnem in ("cld", "std"):
         return 0, K_DF
-    if mnem == "ptest":
+    if mnem in ("ptest", "comisd", "ucomisd", "comiss", "ucomiss"):
         return 0, K_ALL_ARITH
-    if mnem in ("add", "sub", "cmp", "neg"):
+    if mnem in ("bt", "bts", "btr", "btc"):
+        return 0, K_CF
+    if mnem in ("add", "sub", "cmp", "neg", "xadd"):
         return 0, K_ALL_ARITH
     if mnem in ("adc", "sbb"):
         return K_CF, K_ALL_ARITH
@@ -607,12 +617,40 @@ def _insn_flag_rw(insn: Any) -> Tuple[int, int]:
             return 0, K_CF | K_PF | K_ZF | K_SF | (K_OF if cnt == 1 else 0)
         # Variable count (CL) may be 0 at runtime -> preserves incoming flags!
         return K_ALL_ARITH, 0
+    if mnem in ("rol", "ror"):
+        if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
+            cnt = ops[1].imm & (63 if ops[0].size == 8 else 31)
+            if cnt == 0:
+                return 0, 0
+            return 0, K_CF | (K_OF if cnt == 1 else 0)
+        return K_CF | K_OF, 0
+    if mnem in ("rcl", "rcr"):
+        if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
+            cnt = ops[1].imm & (63 if ops[0].size == 8 else 31)
+            if cnt == 0:
+                return 0, 0
+            return K_CF, K_CF | (K_OF if cnt == 1 else 0)
+        return K_CF | K_OF, 0
     if mnem in ("mul", "imul"):
         return 0, K_CF | K_OF
     if mnem in ("div", "idiv"):
         return 0, K_ALL_ARITH
     if mnem in ("bsf", "bsr"):
         return 0, K_ZF
+    # String instructions
+    base_str = mnem.split()[-1] if mnem.startswith(("rep ", "repe ", "repne ")) else mnem
+    if base_str in ("scasb", "scasw", "scasd", "scasq", "cmpsb", "cmpsw", "cmpsq") or (
+        mnem == "cmpsd" and len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_MEM
+    ):
+        # rep* may execute 0 times if RCX==0 -> conservatively preserve incoming flags
+        if mnem.startswith(("rep ", "repe ", "repne ")):
+            return K_DF | K_ALL_ARITH, 0
+        return K_DF, K_ALL_ARITH
+    if base_str in ("movsb", "movsw", "movsq", "stosb", "stosw", "stosd", "stosq",
+                    "lodsb", "lodsw", "lodsd", "lodsq") or (
+        mnem == "movsd" and len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_MEM
+    ):
+        return K_DF, 0
     if mnem.startswith("cmov"):
         suf = mnem[4:]
         if suf in CC_MAP:
@@ -660,7 +698,7 @@ class FunctionCFG:
         for insn in insns:
             rva = insn.address - self.image_base
             nxt = rva + insn.size
-            mnem = insn.mnemonic
+            mnem = "ret" if insn.mnemonic == "repz ret" else insn.mnemonic
             if try_ranges and _in_ranges(rva, try_ranges):
                 if any(op.type == X86_OP_MEM for op in insn.operands):
                     self.try_mem_ops += 1
@@ -668,7 +706,7 @@ class FunctionCFG:
                 if nxt in valid_rvas:
                     bb_starts.add(nxt)
                     self.branch_targets.add(nxt)
-            elif mnem.startswith("j"):
+            elif mnem.startswith("j") or mnem in ("loop", "loope", "loopne"):
                 if insn.operands and insn.operands[0].type == X86_OP_IMM:
                     tgt = insn.operands[0].imm - self.image_base
                     if tgt in valid_rvas:
@@ -696,7 +734,7 @@ class FunctionCFG:
             last = bb_insns[-1]
             last_rva = last.address - self.image_base
             fall = last_rva + last.size
-            mnem = last.mnemonic
+            mnem = "ret" if last.mnemonic == "repz ret" else last.mnemonic
             succs: List[int] = []
             if mnem in ("ret", "int3", "ud2"):
                 pass
@@ -705,7 +743,7 @@ class FunctionCFG:
                     tgt = last.operands[0].imm - self.image_base
                     if tgt in self.blocks:
                         succs.append(tgt)
-            elif mnem.startswith("j"):
+            elif mnem.startswith("j") or mnem in ("loop", "loope", "loopne"):
                 if last.operands and last.operands[0].type == X86_OP_IMM:
                     tgt = last.operands[0].imm - self.image_base
                     if tgt in self.blocks:
@@ -762,11 +800,11 @@ class FunctionCFG:
                 and ops[1].type == X86_OP_REG
                 and ops[0].reg == ops[1].reg
             ):
-                rn = insn.reg_name(ops[0].reg)
+                rn = insn.reg_name(ops[0].reg) or ""
                 if rn.startswith("xmm"):
                     return mask | (1 << int(rn[3:]))
             if ops and ops[0].type == X86_OP_REG and mnem not in ("ptest", "ucomisd", "ucomiss", "comisd", "comiss"):
-                rn = insn.reg_name(ops[0].reg)
+                rn = insn.reg_name(ops[0].reg) or ""
                 if rn.startswith("xmm"):
                     return mask & ~(1 << int(rn[3:]))
             return mask
@@ -866,25 +904,27 @@ def _emit_mem_ea(insn: Any, op: Any, rva: int, re: _RegEmitter) -> Tuple[str, Op
             parts.append("gs_base" if re.promote else "ctx->gs_base")
 
     if mem.base:
-        bname = insn.reg_name(mem.base)
+        bname = insn.reg_name(mem.base) or ""
         if bname == "rip":
             target_rva = (rva + insn.size + mem.disp) & 0xFFFFFFFFFFFFFFFF
             rip_rva = target_rva
             return f"(g_this_mod_base + 0x{target_rva:x}ULL)", rip_rva
-        bidx, bwidth = REG_MAP[bname]
-        if bwidth == "64":
-            parts.append(re.gpr_lval(bidx))
-        else:
-            parts.append(f"uint64_t({re.rd_gpr(bidx, bwidth)})")
+        if bname in REG_MAP:
+            bidx, bwidth = REG_MAP[bname]
+            if bwidth == "64":
+                parts.append(re.gpr_lval(bidx))
+            else:
+                parts.append(f"uint64_t({re.rd_gpr(bidx, bwidth)})")
 
     if mem.index:
-        iname = insn.reg_name(mem.index)
-        iidx, iwidth = REG_MAP[iname]
-        ival = re.gpr_lval(iidx) if iwidth == "64" else f"uint64_t({re.rd_gpr(iidx, iwidth)})"
-        if mem.scale == 1:
-            parts.append(ival)
-        else:
-            parts.append(f"({ival} * {mem.scale}ULL)")
+        iname = insn.reg_name(mem.index) or ""
+        if iname in REG_MAP:
+            iidx, iwidth = REG_MAP[iname]
+            ival = re.gpr_lval(iidx) if iwidth == "64" else f"uint64_t({re.rd_gpr(iidx, iwidth)})"
+            if mem.scale == 1:
+                parts.append(ival)
+            else:
+                parts.append(f"({ival} * {mem.scale}ULL)")
 
     if mem.disp != 0 or not parts:
         if mem.disp >= 0:
@@ -913,7 +953,9 @@ def _emit_insn_cpp(
     """Lower one x86_64 instruction into C++20/NEON statements; return (lines, new_known_zero_mask)."""
     from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
-    mnem = insn.mnemonic
+    raw_mnem = insn.mnemonic
+    is_lock = raw_mnem.startswith("lock ")
+    mnem = "ret" if raw_mnem == "repz ret" else (raw_mnem[5:] if is_lock else raw_mnem)
     ops = insn.operands
     nxt_rva = rva + insn.size
     live = cfg.insn_live_out.get(rva, 0)
@@ -922,18 +964,33 @@ def _emit_insn_cpp(
 
     def op_reg_info(op: Any) -> Tuple[str, int, str]:
         rn = insn.reg_name(op.reg)
+        if not rn:
+            return "other", -1, ""
         if rn.startswith("xmm"):
             return "xmm", int(rn[3:]), "128"
+        if rn.startswith("mm"):
+            return "mm", int(rn[2:]), "64"
         if rn in REG_MAP:
             idx, w = REG_MAP[rn]
             return "gpr", idx, w
         return "other", -1, ""
 
+    def is_gpr_op(op: Any) -> bool:
+        return op.type == X86_OP_REG and op_reg_info(op)[0] == "gpr"
+
+    def is_mm_op(op: Any) -> bool:
+        return op.type == X86_OP_REG and op_reg_info(op)[0] == "mm"
+
+    def is_xmm_op(op: Any) -> bool:
+        return op.type == X86_OP_REG and op_reg_info(op)[0] == "xmm"
+
     def read_int_op(op: Any, width_bytes: int) -> str:
         if op.type == X86_OP_IMM:
             return _fmt_imm(op.imm, width_bytes)
         if op.type == X86_OP_REG:
-            _, idx, w = op_reg_info(op)
+            kind, idx, w = op_reg_info(op)
+            if kind != "gpr":
+                raise ValueError(f"Non-GPR reg operand in {mnem}")
             return re.rd_gpr(idx, w)
         if op.type == X86_OP_MEM:
             ea, _ = _emit_mem_ea(insn, op, rva, re)
@@ -950,9 +1007,45 @@ def _emit_insn_cpp(
             return f"recomp::mem_r_xmm({ea})", rip_rva
         raise ValueError(f"Unsupported xmm operand in {mnem}")
 
+    def read_scalar_xmm_op(op: Any, mem_bytes: int) -> str:
+        """Read XMM reg or exact-width (4B or 8B) memory scalar into lane 0 without 16B over-read."""
+        if op.type == X86_OP_REG:
+            _, idx, _ = op_reg_info(op)
+            return re.rd_xmm(idx)
+        if op.type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, op, rva, re)
+            if mem_bytes == 8:
+                return f"recomp::simd::movq_from_u64(recomp::mem_r<uint64_t>({ea}))"
+            return f"recomp::simd::movd_from_u32(recomp::mem_r<uint32_t>({ea}))"
+        raise ValueError(f"Unsupported scalar xmm operand in {mnem}")
+
+    def read_mm_op(op: Any) -> str:
+        if op.type == X86_OP_REG:
+            _, idx, _ = op_reg_info(op)
+            return f"ctx->mm[{idx}]"
+        if op.type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, op, rva, re)
+            return f"recomp::mem_r<uint64_t>({ea})"
+        raise ValueError(f"Unsupported mm operand in {mnem}")
+
     def write_gpr_op(op: Any, val_expr: str) -> str:
         _, idx, w = op_reg_info(op)
         return re.wr_gpr(idx, w, val_expr)
+
+    def emit_cond_branch(cond_cpp: str, tgt_rva: int) -> None:
+        if tgt_rva in cfg.blocks:
+            out.append(f"{indent}if ({cond_cpp}) goto L_{tgt_rva:08x};")
+        else:
+            out.append(f"{indent}if ({cond_cpp}) {{")
+            if ana is not None:
+                fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+                out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent + "    "))
+            if tgt_rva in known_fn_rvas:
+                out.append(f"{indent}    ctx->rip = g_this_mod_base + 0x{tgt_rva:08x}ULL;")
+                out.append(f"{indent}    f_{tgt_rva:08x}(ctx); return;")
+            else:
+                out.append(f"{indent}    recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva & 0xFFFFFFFFFFFFFFFF:08x}ULL); return;")
+            out.append(f"{indent}}}")
 
     # Track known-zero and .rdata provenance updates for XMM destinations
     def update_xmm_meta_write(dst_idx: int, is_zero: bool = False, rdata_src_rva: Optional[int] = None) -> int:
@@ -964,14 +1057,15 @@ def _emit_insn_cpp(
             return known_zero_mask | (1 << dst_idx)
         return known_zero_mask & ~(1 << dst_idx)
 
-    # ---- NOP / Trap ----
-    if mnem == "nop":
+    # ---- NOP / Hints / Trap ----
+    if mnem in ("nop", "pause", "emms", "wait", "fnclex",
+                "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw"):
         return out, known_zero_mask
-    if mnem in ("int3", "ud2", "int"):
+    if mnem in ("int3", "int1", "ud2", "int"):
         out.append(f"{indent}std::abort();")
         return out, known_zero_mask
 
-    # ---- Flag toggles ----
+    # ---- Flag toggles & MXCSR / CPUID / XLATB ----
     if mnem == "stc":
         out.append(f"{indent}{rf} |= recomp::kCF;")
         return out, known_zero_mask
@@ -987,16 +1081,96 @@ def _emit_insn_cpp(
     if mnem == "std":
         out.append(f"{indent}{rf} |= recomp::kDF;")
         return out, known_zero_mask
+    if mnem == "lahf":
+        rax = re.gpr_lval(0)
+        out.append(f"{indent}recomp::local::wr8h({rax}, static_cast<uint8_t>(({rf} & 0xD5ULL) | 0x02ULL));")
+        return out, known_zero_mask
+    if mnem == "sahf":
+        rax = re.gpr_lval(0)
+        out.append(f"{indent}{rf} = ({rf} & ~0xD5ULL) | (static_cast<uint64_t>(recomp::local::rd8h({rax})) & 0xD5ULL) | 0x02ULL;")
+        return out, known_zero_mask
+    if mnem == "cpuid":
+        out.append(f"{indent}recomp::local::eval_cpuid({re.gpr_lval(0)}, {re.gpr_lval(3)}, {re.gpr_lval(1)}, {re.gpr_lval(2)});")
+        return out, known_zero_mask
+    if mnem == "xlatb":
+        rax, rbx = re.gpr_lval(0), re.gpr_lval(3)
+        out.append(f"{indent}recomp::local::wr8l({rax}, recomp::mem_r<uint8_t>({rbx} + static_cast<uint64_t>(recomp::local::rd8l({rax}))));")
+        return out, known_zero_mask
+    if mnem == "stmxcsr":
+        ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+        out.append(f"{indent}recomp::mem_w<uint32_t>({ea}, ctx->mxcsr);")
+        return out, known_zero_mask
+    if mnem == "ldmxcsr":
+        ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+        out.append(f"{indent}ctx->mxcsr = recomp::mem_r<uint32_t>({ea});")
+        return out, known_zero_mask
+
+    # ---- String operations (rep/repe/repne + single movs/stos/scas/cmps/lods) ----
+    _STR_WIDTH = {"b": "uint8_t", "w": "uint16_t", "d": "uint32_t", "q": "uint64_t"}
+    is_str_movsd = (mnem == "movsd" and len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_MEM)
+    is_str_cmpsd = (mnem == "cmpsd" and len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_MEM)
+    if mnem.startswith(("rep ", "repe ", "repne ")) or is_str_movsd or is_str_cmpsd or mnem in (
+        "movsb", "movsw", "movsq", "stosb", "stosw", "stosd", "stosq",
+        "scasb", "scasw", "scasd", "scasq", "cmpsb", "cmpsw", "cmpsq",
+        "lodsb", "lodsw", "lodsd", "lodsq",
+    ):
+        parts = mnem.split()
+        prefix = parts[0] if len(parts) == 2 else ""
+        base = parts[-1]
+        ut = _STR_WIDTH[base[-1]]
+        rax, rcx, rsi, rdi = re.gpr_lval(0), re.gpr_lval(1), re.gpr_lval(6), re.gpr_lval(7)
+        if base.startswith("movs"):
+            if prefix:
+                out.append(f"{indent}recomp::local::eval_rep_movs<{ut}>({rf}, {rcx}, {rsi}, {rdi});")
+            else:
+                out.append(f"{indent}recomp::local::eval_single_movs<{ut}>({rf}, {rsi}, {rdi});")
+        elif base.startswith("stos"):
+            if prefix:
+                out.append(f"{indent}recomp::local::eval_rep_stos<{ut}>({rf}, {rcx}, {rax}, {rdi});")
+            else:
+                out.append(f"{indent}recomp::local::eval_single_stos<{ut}>({rf}, {rax}, {rdi});")
+        elif base.startswith("scas"):
+            if prefix:
+                rep_eq = "true" if prefix in ("rep", "repe") else "false"
+                out.append(f"{indent}recomp::local::eval_rep_scas<{ut}>({rf}, {rcx}, {rax}, {rdi}, {rep_eq});")
+            else:
+                out.append(f"{indent}recomp::local::eval_single_scas<{ut}>({rf}, {rax}, {rdi});")
+        elif base.startswith("cmps"):
+            if prefix:
+                rep_eq = "true" if prefix in ("rep", "repe") else "false"
+                out.append(f"{indent}recomp::local::eval_rep_cmps<{ut}>({rf}, {rcx}, {rsi}, {rdi}, {rep_eq});")
+            else:
+                out.append(f"{indent}recomp::local::eval_single_cmps<{ut}>({rf}, {rsi}, {rdi});")
+        elif base.startswith("lods"):
+            if prefix:
+                out.append(f"{indent}recomp::local::eval_rep_lods<{ut}>({rf}, {rcx}, {rax}, {rsi});")
+            else:
+                out.append(f"{indent}recomp::local::eval_single_lods<{ut}>({rf}, {rax}, {rsi});")
+        return out, known_zero_mask
 
     # ---- Stack ops ----
     if mnem == "push":
+        if ops[0].type == X86_OP_REG and not is_gpr_op(ops[0]):
+            out.append(f"{indent}std::abort();")
+            return out, known_zero_mask
         rsp = re.gpr_lval(4)
         src = read_int_op(ops[0], 8)
         out.append(f"{indent}{{ const uint64_t _pv = {src}; {rsp} -= 8ULL; recomp::mem_w<uint64_t>({rsp}, _pv); }}")
         return out, known_zero_mask
     if mnem == "pop":
+        if ops[0].type == X86_OP_REG and not is_gpr_op(ops[0]):
+            out.append(f"{indent}std::abort();")
+            return out, known_zero_mask
         rsp = re.gpr_lval(4)
-        out.append(f"{indent}{{ const uint64_t _pv = recomp::mem_r<uint64_t>({rsp}); {rsp} += 8ULL; {write_gpr_op(ops[0], '_pv')} }}")
+        if ops[0].type == X86_OP_REG:
+            out.append(f"{indent}{{ const uint64_t _pv = recomp::mem_r<uint64_t>({rsp}); {rsp} += 8ULL; {write_gpr_op(ops[0], '_pv')} }}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}{{ const uint64_t _pv = recomp::mem_r<uint64_t>({rsp}); {rsp} += 8ULL; recomp::mem_w<uint64_t>({ea}, _pv); }}")
+        return out, known_zero_mask
+    if mnem == "leave":
+        rsp, rbp = re.gpr_lval(4), re.gpr_lval(5)
+        out.append(f"{indent}{rsp} = {rbp}; {rbp} = recomp::mem_r<uint64_t>({rsp}); {rsp} += 8ULL;")
         return out, known_zero_mask
     if mnem == "pushfq":
         rsp = re.gpr_lval(4)
@@ -1050,7 +1224,7 @@ def _emit_insn_cpp(
         out.append(f"{indent}return;")
         return out, known_zero_mask
 
-    # ---- Jumps ----
+    # ---- Jumps & Loops ----
     if mnem == "jmp":
         if ops[0].type == X86_OP_IMM:
             tgt_rva = ops[0].imm - cfg.image_base
@@ -1065,7 +1239,7 @@ def _emit_insn_cpp(
                 out.append(f"{indent}ctx->rip = g_this_mod_base + 0x{tgt_rva:08x}ULL;")
                 out.append(f"{indent}f_{tgt_rva:08x}(ctx); return;")
             else:
-                out.append(f"{indent}recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva:08x}ULL); return;")
+                out.append(f"{indent}recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva & 0xFFFFFFFFFFFFFFFF:08x}ULL); return;")
             return out, known_zero_mask
         # Indirect tail jump (e.g., jmp qword ptr [rip + disp])
         tgt_expr = read_int_op(ops[0], 8)
@@ -1076,14 +1250,35 @@ def _emit_insn_cpp(
         out.append(f"{indent}    recomp::dispatch_indirect(ctx, _tgt); return; }}")
         return out, known_zero_mask
 
+    if mnem == "jrcxz":
+        tgt_rva = ops[0].imm - cfg.image_base
+        emit_cond_branch(f"{re.gpr_lval(1)} == 0ULL", tgt_rva)
+        return out, known_zero_mask
+
+    if mnem in ("loop", "loope", "loopne"):
+        rcx = re.gpr_lval(1)
+        tgt_rva = ops[0].imm - cfg.image_base
+        out.append(f"{indent}--{rcx};")
+        if mnem == "loop":
+            cond = f"{rcx} != 0ULL"
+        elif mnem == "loope":
+            cond = f"{rcx} != 0ULL && recomp::local::cc_e({rf})"
+        else:
+            cond = f"{rcx} != 0ULL && recomp::local::cc_ne({rf})"
+        emit_cond_branch(cond, tgt_rva)
+        return out, known_zero_mask
+
     if mnem.startswith("j") and mnem[1:] in CC_MAP:
         cc_fn, _ = CC_MAP[mnem[1:]]
         tgt_rva = ops[0].imm - cfg.image_base
-        out.append(f"{indent}if (recomp::local::{cc_fn}({rf})) goto L_{tgt_rva:08x};")
+        emit_cond_branch(f"recomp::local::{cc_fn}({rf})", tgt_rva)
         return out, known_zero_mask
 
     # ---- Data movement ----
-    if mnem in ("mov", "movabs"):
+    if mnem in ("mov", "movabs", "movnti"):
+        if (ops[0].type == X86_OP_REG and not is_gpr_op(ops[0])) or (ops[1].type == X86_OP_REG and not is_gpr_op(ops[1])):
+            out.append(f"{indent}std::abort();")
+            return out, known_zero_mask
         w = ops[0].size
         src = read_int_op(ops[1], w)
         if ops[0].type == X86_OP_REG:
@@ -1091,6 +1286,66 @@ def _emit_insn_cpp(
         else:
             ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
             out.append(f"{indent}recomp::mem_w<{_c_uint_type(w)}>({ea}, {src});")
+        return out, known_zero_mask
+
+    if mnem == "xchg":
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            _, i0, w0 = op_reg_info(ops[0])
+            _, i1, w1 = op_reg_info(ops[1])
+            out.append(
+                f"{indent}{{ const {ut} _xa = {re.rd_gpr(i0, w0)}; const {ut} _xb = {re.rd_gpr(i1, w1)}; "
+                f"{re.wr_gpr(i0, w0, '_xb')} {re.wr_gpr(i1, w1, '_xa')} }}"
+            )
+        elif ops[0].type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            _, i1, w1 = op_reg_info(ops[1])
+            out.append(
+                f"{indent}{{ const {ut} _old = recomp::local::eval_xchg_mem<{ut}>({ea}, {re.rd_gpr(i1, w1)}); "
+                f"{re.wr_gpr(i1, w1, '_old')} }}"
+            )
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+            _, i0, w0 = op_reg_info(ops[0])
+            out.append(
+                f"{indent}{{ const {ut} _old = recomp::local::eval_xchg_mem<{ut}>({ea}, {re.rd_gpr(i0, w0)}); "
+                f"{re.wr_gpr(i0, w0, '_old')} }}"
+            )
+        return out, known_zero_mask
+
+    if mnem == "xadd":
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        _, i1, w1 = op_reg_info(ops[1])
+        if ops[0].type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            if is_lock:
+                out.append(
+                    f"{indent}{{ const {ut} _old = recomp::local::eval_lock_xadd_mem_rf<{ut}>({rf}, {ea}, {re.rd_gpr(i1, w1)}, 0x{live:x}ULL); "
+                    f"{re.wr_gpr(i1, w1, '_old')} }}"
+                )
+            else:
+                out.append(
+                    f"{indent}{{ const uint64_t _ea = {ea}; const {ut} _old = recomp::mem_r<{ut}>(_ea); "
+                    f"const {ut} _add = {re.rd_gpr(i1, w1)}; "
+                    f"recomp::mem_w<{ut}>(_ea, recomp::local::eval_add_rf<{ut}>({rf}, _old, _add, 0x{live:x}ULL)); "
+                    f"{re.wr_gpr(i1, w1, '_old')} }}"
+                )
+        else:
+            _, i0, w0 = op_reg_info(ops[0])
+            out.append(
+                f"{indent}{{ const {ut} _old = {re.rd_gpr(i0, w0)}; const {ut} _add = {re.rd_gpr(i1, w1)}; "
+                f"{re.wr_gpr(i0, w0, f'recomp::local::eval_add_rf<{ut}>({rf}, _old, _add, 0x{live:x}ULL)')} "
+                f"{re.wr_gpr(i1, w1, '_old')} }}"
+            )
+        return out, known_zero_mask
+
+    if mnem == "bswap":
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        _, didx, dw = op_reg_info(ops[0])
+        out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::eval_bswap<{ut}>({re.rd_gpr(didx, dw)})')}")
         return out, known_zero_mask
 
     if mnem == "lea":
@@ -1114,6 +1369,10 @@ def _emit_insn_cpp(
         out.append(f"{indent}{write_gpr_op(ops[0], f'static_cast<{dst_ut}>(static_cast<{dst_st}>(static_cast<{src_st}>({src})))')}")
         return out, known_zero_mask
 
+    if mnem == "cwde":
+        rax = re.gpr_lval(0)
+        out.append(f"{indent}recomp::local::wr32({rax}, static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(recomp::local::rd16({rax})))));")
+        return out, known_zero_mask
     if mnem == "cdqe":
         rax = re.gpr_lval(0)
         out.append(f"{indent}{rax} = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(recomp::local::rd32({rax}))));")
@@ -1151,12 +1410,38 @@ def _emit_insn_cpp(
             out.append(f"{indent}recomp::mem_w<uint8_t>({ea}, {expr});")
         return out, known_zero_mask
 
+    # ---- Bit Test (bt / bts / btr / btc, with optional lock) ----
+    if mnem in ("bt", "bts", "btr", "btc"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        st = _c_sint_type(w)
+        op_kind = {"bt": 0, "bts": 1, "btr": 2, "btc": 3}[mnem]
+        if ops[0].type == X86_OP_REG:
+            _, didx, dw = op_reg_info(ops[0])
+            bit_expr = f"{ops[1].imm & 0xFF}ULL" if ops[1].type == X86_OP_IMM else f"static_cast<uint64_t>({read_int_op(ops[1], w)})"
+            if mnem == "bt":
+                out.append(f"{indent}recomp::local::eval_bt_reg_rf<{ut}>({rf}, {re.rd_gpr(didx, dw)}, {bit_expr});")
+            else:
+                out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::eval_{mnem}_reg_rf<{ut}>({rf}, {re.rd_gpr(didx, dw)}, {bit_expr})')}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            if ops[1].type == X86_OP_IMM:
+                bit_off_expr = f"int64_t({ops[1].imm & (w * 8 - 1)})"
+            else:
+                bit_off_expr = f"static_cast<int64_t>(static_cast<{st}>({read_int_op(ops[1], w)}))"
+            helper = "eval_lock_bt_mem_rf" if is_lock else "eval_bt_mem_rf"
+            out.append(f"{indent}recomp::local::{helper}<{ut}>({rf}, {ea}, {bit_off_expr}, {op_kind});")
+        return out, known_zero_mask
+
     # ---- Integer binary ALU ----
     if mnem in ("add", "adc", "sub", "sbb", "and", "or", "xor"):
         w = ops[0].size
         ut = _c_uint_type(w)
-        # Self-zeroing xor reg, reg fast path (still sets flags if live!)
         src = read_int_op(ops[1], w)
+        if is_lock and ops[0].type == X86_OP_MEM and mnem in ("add", "or"):
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::local::eval_lock_{mnem}_mem_rf<{ut}>({rf}, {ea}, {src}, 0x{live:x}ULL);")
+            return out, known_zero_mask
         fn_name = f"eval_{mnem}_rf<{ut}>"
         if ops[0].type == X86_OP_REG:
             _, didx, dw = op_reg_info(ops[0])
@@ -1192,7 +1477,9 @@ def _emit_insn_cpp(
             out.append(f"{indent}{re.wr_gpr(didx, dw, res)}")
         else:
             ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
-            if mnem == "not":
+            if is_lock and mnem in ("inc", "dec"):
+                out.append(f"{indent}recomp::local::eval_lock_{mnem}_mem_rf<{ut}>({rf}, {ea}, 0x{live:x}ULL);")
+            elif mnem == "not":
                 out.append(f"{indent}{{ const uint64_t _ea = {ea}; recomp::mem_w<{ut}>(_ea, static_cast<{ut}>(~recomp::mem_r<{ut}>(_ea))); }}")
             else:
                 out.append(
@@ -1201,7 +1488,7 @@ def _emit_insn_cpp(
                 )
         return out, known_zero_mask
 
-    if mnem in ("shl", "sal", "shr", "sar"):
+    if mnem in ("shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr"):
         w = ops[0].size
         ut = _c_uint_type(w)
         helper = "eval_shl_rf" if mnem in ("shl", "sal") else f"eval_{mnem}_rf"
@@ -1240,6 +1527,10 @@ def _emit_insn_cpp(
             out.append(f"{indent}recomp::local::eval_mul64_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
         elif w == 4:
             out.append(f"{indent}recomp::local::eval_mul32_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+        elif w == 2:
+            out.append(f"{indent}recomp::local::eval_mul16_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+        elif w == 1:
+            out.append(f"{indent}recomp::local::eval_mul8_rf({rf}, {rax}, {src}, 0x{live:x}ULL);")
         else:
             raise ValueError(f"Unsupported mul width {w}")
         return out, known_zero_mask
@@ -1253,6 +1544,10 @@ def _emit_insn_cpp(
                 out.append(f"{indent}recomp::local::eval_imul64_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
             elif w == 4:
                 out.append(f"{indent}recomp::local::eval_imul32_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+            elif w == 2:
+                out.append(f"{indent}recomp::local::eval_imul16_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+            elif w == 1:
+                out.append(f"{indent}recomp::local::eval_imul8_rf({rf}, {rax}, {src}, 0x{live:x}ULL);")
             else:
                 raise ValueError(f"Unsupported 1-op imul width {w}")
         elif len(ops) == 2:
@@ -1279,12 +1574,16 @@ def _emit_insn_cpp(
             out.append(f"{indent}recomp::local::eval_{mnem}64({rax}, {rdx}, {src});")
         elif w == 4:
             out.append(f"{indent}recomp::local::eval_{mnem}32({rax}, {rdx}, {src});")
+        elif w == 2:
+            out.append(f"{indent}recomp::local::eval_{mnem}16({rax}, {rdx}, {src});")
+        elif w == 1:
+            out.append(f"{indent}recomp::local::eval_{mnem}8({rax}, {src});")
         else:
             raise ValueError(f"Unsupported {mnem} width {w}")
         return out, known_zero_mask
 
     # ---- SIMD Data Movement ----
-    if mnem in ("movaps", "movups", "movdqa", "movdqu"):
+    if mnem in ("movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "movntdq"):
         if ops[0].type == X86_OP_REG:
             _, didx, _ = op_reg_info(ops[0])
             src_expr, src_rdata = read_xmm_op(ops[1])
@@ -1300,8 +1599,69 @@ def _emit_insn_cpp(
             out.append(f"{indent}recomp::mem_w_xmm({ea}, {src_expr});")
         return out, known_zero_mask
 
+    if mnem in ("movlps", "movlpd"):
+        if ops[0].type == X86_OP_REG:
+            _, didx, _ = op_reg_info(ops[0])
+            ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+            out.append(
+                f"{indent}{re.wr_xmm(didx, f'vreinterpretq_u8_u64(vsetq_lane_u64(recomp::mem_r<uint64_t>({ea}), vreinterpretq_u64_u8({re.rd_xmm(didx)}), 0))')}"
+            )
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint64_t>({ea}, recomp::simd::movq_to_u64({re.rd_xmm(sidx)}));")
+        return out, known_zero_mask
+
+    if mnem == "movhps":
+        if ops[0].type == X86_OP_REG:
+            _, didx, _ = op_reg_info(ops[0])
+            ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+            out.append(
+                f"{indent}{re.wr_xmm(didx, f'vreinterpretq_u8_u64(vsetq_lane_u64(recomp::mem_r<uint64_t>({ea}), vreinterpretq_u64_u8({re.rd_xmm(didx)}), 1))')}"
+            )
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint64_t>({ea}, vgetq_lane_u64(vreinterpretq_u64_u8({re.rd_xmm(sidx)}), 1));")
+        return out, known_zero_mask
+
+    if mnem in ("movlhps", "movhlps"):
+        _, didx, _ = op_reg_info(ops[0])
+        _, sidx, _ = op_reg_info(ops[1])
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {re.rd_xmm(sidx)})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem == "movdq2q":
+        _, didx, _ = op_reg_info(ops[0])
+        _, sidx, _ = op_reg_info(ops[1])
+        out.append(f"{indent}ctx->mm[{didx}] = recomp::simd::movq_to_u64({re.rd_xmm(sidx)});")
+        return out, known_zero_mask
+
+    if mnem == "pshufw":
+        _, didx, _ = op_reg_info(ops[0])
+        imm = ops[2].imm & 0xFF
+        out.append(f"{indent}ctx->mm[{didx}] = recomp::simd::mm_pshufw<0x{imm:02x}u>({read_mm_op(ops[1])});")
+        return out, known_zero_mask
+
     if mnem == "movd":
-        if ops[0].type == X86_OP_REG and op_reg_info(ops[0])[0] == "xmm":
+        if is_mm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            src32 = read_int_op(ops[1], 4)
+            out.append(f"{indent}ctx->mm[{didx}] = static_cast<uint64_t>({src32});")
+            return out, known_zero_mask
+        if is_mm_op(ops[1]):
+            _, sidx, _ = op_reg_info(ops[1])
+            val32 = f"static_cast<uint32_t>(ctx->mm[{sidx}])"
+            if ops[0].type == X86_OP_REG:
+                out.append(f"{indent}{write_gpr_op(ops[0], val32)}")
+            else:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                out.append(f"{indent}recomp::mem_w<uint32_t>({ea}, {val32});")
+            return out, known_zero_mask
+        if is_xmm_op(ops[0]):
             _, didx, _ = op_reg_info(ops[0])
             src32 = read_int_op(ops[1], 4)
             out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::movd_from_u32({src32})')}")
@@ -1353,9 +1713,27 @@ def _emit_insn_cpp(
         return out, known_zero_mask
 
     if mnem == "movq":
-        if ops[0].type == X86_OP_REG and op_reg_info(ops[0])[0] == "xmm":
+        if is_mm_op(ops[0]):
             _, didx, _ = op_reg_info(ops[0])
-            if ops[1].type == X86_OP_REG and op_reg_info(ops[1])[0] == "xmm":
+            if is_mm_op(ops[1]):
+                _, sidx, _ = op_reg_info(ops[1])
+                src64 = f"ctx->mm[{sidx}]"
+            else:
+                src64 = read_int_op(ops[1], 8)
+            out.append(f"{indent}ctx->mm[{didx}] = {src64};")
+            return out, known_zero_mask
+        if is_mm_op(ops[1]):
+            _, sidx, _ = op_reg_info(ops[1])
+            val64 = f"ctx->mm[{sidx}]"
+            if ops[0].type == X86_OP_REG:
+                out.append(f"{indent}{write_gpr_op(ops[0], val64)}")
+            else:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                out.append(f"{indent}recomp::mem_w<uint64_t>({ea}, {val64});")
+            return out, known_zero_mask
+        if is_xmm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            if is_xmm_op(ops[1]):
                 _, sidx, _ = op_reg_info(ops[1])
                 src64 = f"recomp::simd::movq_to_u64({re.rd_xmm(sidx)})"
             else:
@@ -1374,6 +1752,13 @@ def _emit_insn_cpp(
 
     # ---- SIMD Peephole #1: pxor self-zero & punpcklbw/punpckhbw_zero (UXTL / UXTL2) ----
     if mnem in ("pxor", "xorps", "xorpd"):
+        if is_mm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            if is_mm_op(ops[1]) and op_reg_info(ops[1])[1] == didx:
+                out.append(f"{indent}ctx->mm[{didx}] = 0ULL;")
+            else:
+                out.append(f"{indent}ctx->mm[{didx}] ^= {read_mm_op(ops[1])};")
+            return out, known_zero_mask
         _, didx, _ = op_reg_info(ops[0])
         if ops[1].type == X86_OP_REG and op_reg_info(ops[1])[1] == didx:
             out.append(f"{indent}{re.wr_xmm(didx, 'vdupq_n_u8(0)')}")
@@ -1385,6 +1770,14 @@ def _emit_insn_cpp(
         return out, known_zero_mask
 
     if mnem in ("punpcklbw", "punpckhbw"):
+        if is_mm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            src64 = read_mm_op(ops[1])
+            out.append(
+                f"{indent}ctx->mm[{didx}] = recomp::simd::movq_to_u64("
+                f"recomp::simd::{mnem}(recomp::simd::movq_from_u64(ctx->mm[{didx}]), recomp::simd::movq_from_u64({src64})));"
+            )
+            return out, known_zero_mask
         _, didx, _ = op_reg_info(ops[0])
         if ops[1].type == X86_OP_REG and (known_zero_mask & (1 << op_reg_info(ops[1])[1])):
             stats["peephole_punpck_zero"] += 1
@@ -1411,8 +1804,23 @@ def _emit_insn_cpp(
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
-    # ---- SIMD Peephole #3: Immediate vs Variable Shifts ----
-    if mnem in ("psrlw", "psraw", "psllw", "psrld", "psrad", "pslld", "psrldq", "pslldq"):
+    # ---- SIMD Peephole #3: Immediate vs Variable Shifts (XMM + MMX) ----
+    if mnem in ("psrlw", "psraw", "psllw", "psrld", "psrad", "pslld", "psrlq", "psllq", "psrldq", "pslldq"):
+        if is_mm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            if ops[1].type == X86_OP_IMM:
+                imm = ops[1].imm & 0xFF
+                out.append(
+                    f"{indent}ctx->mm[{didx}] = recomp::simd::movq_to_u64("
+                    f"recomp::simd::{mnem}_imm<{imm}u>(recomp::simd::movq_from_u64(ctx->mm[{didx}])));"
+                )
+            else:
+                src64 = read_mm_op(ops[1])
+                out.append(
+                    f"{indent}ctx->mm[{didx}] = recomp::simd::movq_to_u64("
+                    f"recomp::simd::{mnem}_var(recomp::simd::movq_from_u64(ctx->mm[{didx}]), recomp::simd::movq_from_u64({src64})));"
+                )
+            return out, known_zero_mask
         _, didx, _ = op_reg_info(ops[0])
         if ops[1].type == X86_OP_IMM:
             stats["peephole_imm_shift"] += 1
@@ -1424,7 +1832,7 @@ def _emit_insn_cpp(
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
-    # ---- SIMD Shuffles with Immediate ----
+    # ---- SIMD Shuffles, Blends & Inserts with Immediate ----
     if mnem in ("pshuflw", "pshufhw", "pshufd"):
         _, didx, _ = op_reg_info(ops[0])
         src_expr, _ = read_xmm_op(ops[1])
@@ -1433,19 +1841,39 @@ def _emit_insn_cpp(
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
-    # ---- SIMD SSE4.1 Widening Extensions (safe 8-byte mem load!) ----
+    if mnem in ("shufps", "shufpd", "pblendw"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        imm = ops[2].imm & 0xFF
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}<0x{imm:02x}u>({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("pinsrw", "pinsrd"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_w = ops[1].size if ops[1].size in (1, 2, 4, 8) else 4
+        val_expr = f"static_cast<uint32_t>({read_int_op(ops[1], src_w)})"
+        imm = ops[2].imm & 0xFF
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}<{imm}u>({re.rd_xmm(didx)}, {val_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD SSE4.1 Widening Extensions (exact 4B/8B mem loads!) ----
+    if mnem == "pmovzxbd":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 4)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::pmovzxbd({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
     if mnem in ("pmovzxbw", "pmovsxbw", "pmovzxwd", "pmovsxwd", "pmovzxdq", "pmovsxdq"):
         _, didx, _ = op_reg_info(ops[0])
-        if ops[1].type == X86_OP_MEM:
-            ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
-            src_expr = f"recomp::simd::movq_from_u64(recomp::mem_r<uint64_t>({ea}))"
-        else:
-            src_expr, _ = read_xmm_op(ops[1])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
         out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({src_expr})')}")
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
-    # ---- SIMD Extracts, Mask & PTEST ----
+    # ---- SIMD Extracts, Movemask & PTEST ----
     if mnem in ("pextrb", "pextrw", "pextrd", "pextrq"):
         _, sidx, _ = op_reg_info(ops[1])
         imm = ops[2].imm & 0xFF
@@ -1459,8 +1887,17 @@ def _emit_insn_cpp(
         return out, known_zero_mask
 
     if mnem == "pmovmskb":
+        if is_mm_op(ops[1]):
+            _, sidx, _ = op_reg_info(ops[1])
+            out.append(f"{indent}{write_gpr_op(ops[0], f'recomp::simd::mm_pmovmskb(ctx->mm[{sidx}])')}")
+            return out, known_zero_mask
         _, sidx, _ = op_reg_info(ops[1])
         out.append(f"{indent}{write_gpr_op(ops[0], f'recomp::simd::pmovmskb({re.rd_xmm(sidx)})')}")
+        return out, known_zero_mask
+
+    if mnem in ("movmskps", "movmskpd"):
+        _, sidx, _ = op_reg_info(ops[1])
+        out.append(f"{indent}{write_gpr_op(ops[0], f'recomp::simd::{mnem}({re.rd_xmm(sidx)})')}")
         return out, known_zero_mask
 
     if mnem == "ptest":
@@ -1469,22 +1906,158 @@ def _emit_insn_cpp(
         out.append(f"{indent}recomp::simd::eval_ptest_rf({rf}, {lhs_expr}, {rhs_expr}, 0x{live:x}ULL);")
         return out, known_zero_mask
 
-    # ---- General Binary SIMD ops ----
+    # ---- Scalar Floating-Point (SSE / SSE2: ss / sd, exact 4B / 8B mem reads!) ----
+    if mnem in ("addsd", "subsd", "mulsd", "divsd", "sqrtsd", "minsd", "maxsd"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("addss", "subss", "mulss", "divss", "sqrtss", "minss", "maxss"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 4)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("comisd", "ucomisd"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
+        out.append(f"{indent}recomp::simd::eval_comisd_rf({rf}, {re.rd_xmm(didx)}, {src_expr}, 0x{live:x}ULL);")
+        return out, known_zero_mask
+
+    if mnem in ("comiss", "ucomiss"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 4)
+        out.append(f"{indent}recomp::simd::eval_comiss_rf({rf}, {re.rd_xmm(didx)}, {src_expr}, 0x{live:x}ULL);")
+        return out, known_zero_mask
+
+    if mnem == "cmpsd" and len(ops) == 3:
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
+        pred = ops[2].imm & 7
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::cmpsd_imm<{pred}u>({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- Packed FP Comparisons & Unary FP Ops ----
+    _CMPPS_PRED = {
+        "cmpeqps": 0, "cmpltps": 1, "cmpleps": 2, "cmpunordps": 3,
+        "cmpneqps": 4, "cmpnltps": 5, "cmpnleps": 6, "cmpordps": 7,
+    }
+    _CMPPD_PRED = {
+        "cmpeqpd": 0, "cmpltpd": 1, "cmplepd": 2, "cmpunordpd": 3,
+        "cmpneqpd": 4, "cmpnltpd": 5, "cmpnlepd": 6, "cmpordpd": 7,
+    }
+    if mnem in _CMPPS_PRED or mnem == "cmpps":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        pred = _CMPPS_PRED[mnem] if mnem in _CMPPS_PRED else (ops[2].imm & 7)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::cmpps_imm<{pred}u>({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in _CMPPD_PRED or mnem == "cmppd":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        pred = _CMPPD_PRED[mnem] if mnem in _CMPPD_PRED else (ops[2].imm & 7)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::cmppd_imm<{pred}u>({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("sqrtps", "rcpps", "rsqrtps"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- FP <-> Int Conversions (exact 4B/8B/16B memory loads!) ----
+    if mnem in ("cvtdq2pd", "cvtps2pd"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("cvtdq2ps", "cvtpd2ps", "cvtps2dq", "cvttps2dq", "cvtpd2dq", "cvttpd2dq"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem == "cvtsd2ss":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 8)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::cvtsd2ss({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem == "cvtss2sd":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr = read_scalar_xmm_op(ops[1], 4)
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::cvtss2sd({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("cvtsi2sd", "cvtsi2ss"):
+        _, didx, _ = op_reg_info(ops[0])
+        sw = ops[1].size if ops[1].size in (4, 8) else 4
+        sval = f"static_cast<int64_t>(static_cast<{_c_sint_type(sw)}>({read_int_op(ops[1], sw)}))"
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {sval})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("cvttsd2si", "cvtsd2si", "cvttss2si", "cvtss2si"):
+        dw = ops[0].size
+        ut = _c_uint_type(dw)
+        st = _c_sint_type(dw)
+        mem_b = 8 if "sd" in mnem else 4
+        src_expr = read_scalar_xmm_op(ops[1], mem_b)
+        out.append(f"{indent}{write_gpr_op(ops[0], f'static_cast<{ut}>(recomp::simd::{mnem}<{st}>({src_expr}))')}")
+        return out, known_zero_mask
+
+    # ---- General Binary SIMD ops (XMM + MMX + FP bitwise/unpack aliases) ----
+    _SIMD_ALIAS = {
+        "andps": "pand", "andpd": "pand",
+        "andnps": "pandn", "andnpd": "pandn",
+        "orps": "por", "orpd": "por",
+        "unpcklps": "punpckldq", "unpckhps": "punpckhdq",
+        "unpcklpd": "punpcklqdq", "unpckhpd": "punpckhqdq",
+    }
     _BIN_SIMD = {
         "pand", "pandn", "por",
         "paddb", "paddw", "paddd", "paddq",
         "psubb", "psubw", "psubd", "psubq",
-        "paddusw", "psubusw", "paddsw", "psubsw", "pavgb", "pavgw",
+        "paddusw", "psubusw", "paddusb", "psubusb", "paddsw", "psubsw", "pavgb", "pavgw",
+        "pminsw", "pmaxsw", "pminub", "pmaxub",
         "pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd",
         "punpcklwd", "punpckhwd", "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
-        "pmaddwd", "pmulhuw", "pmulhw", "pmullw", "pmulhrsw",
+        "pmaddwd", "pmulhuw", "pmulhw", "pmullw", "pmulhrsw", "pmuludq",
+        "phaddw", "phaddd", "psignd",
         "packuswb", "packssdw", "packsswb", "packusdw",
         "psadbw",
+        "addps", "subps", "mulps", "divps", "minps", "maxps", "haddps",
+        "addpd", "subpd", "mulpd", "divpd", "minpd", "maxpd",
     }
-    if mnem in _BIN_SIMD:
+    simd_fn = _SIMD_ALIAS.get(mnem, mnem)
+    if simd_fn in _BIN_SIMD:
+        if is_mm_op(ops[0]):
+            _, didx, _ = op_reg_info(ops[0])
+            src64 = read_mm_op(ops[1])
+            if simd_fn in ("packssdw", "packuswb", "punpckhwd"):
+                out.append(f"{indent}ctx->mm[{didx}] = recomp::simd::mm_{simd_fn}(ctx->mm[{didx}], {src64});")
+            else:
+                out.append(
+                    f"{indent}ctx->mm[{didx}] = recomp::simd::movq_to_u64("
+                    f"recomp::simd::{simd_fn}(recomp::simd::movq_from_u64(ctx->mm[{didx}]), recomp::simd::movq_from_u64({src64})));"
+                )
+            return out, known_zero_mask
         _, didx, _ = op_reg_info(ops[0])
         src_expr, _ = read_xmm_op(ops[1])
-        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {src_expr})')}")
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{simd_fn}({re.rd_xmm(didx)}, {src_expr})')}")
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
@@ -1596,7 +2169,7 @@ def _emit_function_cpp(
                     out.append(f'#line {line_tag[1]} "{line_tag[0]}"')
                 out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
             if opt_promote and ana is not None:
-                _, _, _, _, _, is_probe = ana.insn_rw[irva]
+                _, _, _, _, _, is_probe, _ = ana.insn_rw[irva]
                 if is_probe:
                     fmask = ana.sync_flush_map.get(irva, 0)
                     out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=body_indent))

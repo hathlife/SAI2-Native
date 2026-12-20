@@ -16,11 +16,15 @@
 #include "guest_heap.hpp"
 #include "guest_path.hpp"
 #include "guest_unwind.hpp"
+#include "guest_vma.hpp"
 #include "hybrid_compositor.hpp"
 #include "ime_bridge.hpp"
+#include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
+#include "pe_runner.hpp"
 #include "recomp_neon_fixed.hpp"
 #include "saf_lease_table.hpp"
+#include "sai2_win32_iat_hle.hpp"
 #include "user32_queue.hpp"
 #include "wgl_angle_proxy.hpp"
 #include "wintab_hle.hpp"
@@ -39,7 +43,10 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
+
+extern thread_local recomp::CPUContext* t_current_ctx;
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SAI2Native", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "SAI2Native", __VA_ARGS__)
@@ -90,6 +97,18 @@ struct InteractiveRuntimeState {
     std::string ime_committed;
     std::string ime_composing;
     std::string active_saf_win_path;
+
+    // Real static-recompiled sai2.exe state
+    bool sai2_loaded = false;
+    uint64_t sai2_base = 0;
+    uint64_t sai2_entry_va = 0;
+    uint32_t sai2_pdata_count = 0;
+    uint32_t sai2_iat_resolved = 0;
+    uint32_t sai2_iat_total = 0;
+    bool sai2_entry_resolved = false;
+    bool sai2_boot_started = false;
+    std::string sai2_boot_status = "IDLE";
+    std::string sai2_crash_log_path;
 };
 
 InteractiveRuntimeState& rt() {
@@ -227,7 +246,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
 
     if (!s.initialized) {
         recomp::mem::init_guest_heap();
-        recomp::os::register_core_hle_modules_and_exports();
+        recomp::os::register_sai2_win32_iat_hle();
         recomp::gfx::register_d3d11_dxgi_hle();
         recomp::gfx::register_wgl_opengl_hle();
         recomp::eh::install_hardware_fault_handlers();
@@ -298,6 +317,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.height = height;
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
 
+    recomp::gui::WindowManager::instance().set_desktop_metrics(width, height, s.dpi_scale);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
         static_cast<float>(width), static_cast<float>(height), 1.0f);
     draw_workspace_background_locked(s);
@@ -333,10 +353,25 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     }
 
     const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(s.dib_va));
+    int32_t src_w = s.width;
+    int32_t src_h = s.height;
+    std::shared_ptr<recomp::gui::GdiObject> guest_surf;
+    if (s.sai2_boot_started) {
+        const auto st = recomp::os::get_sai2_win32_telemetry();
+        if (st.primary_hwnd != 0) {
+            guest_surf = recomp::gui::GdiManager::instance().get_window_surface(st.primary_hwnd);
+            if (guest_surf && guest_surf->topdown_pixels() && guest_surf->width > 0 && guest_surf->height > 0 &&
+                guest_surf->compositor_dirty) {
+                src = guest_surf->topdown_pixels();
+                src_w = guest_surf->width;
+                src_h = guest_surf->height;
+            }
+        }
+    }
     auto* dst = static_cast<uint8_t*>(out_buf.bits);
-    const int32_t cw = std::min(s.width, out_buf.width);
-    const int32_t ch = std::min(s.height, out_buf.height);
-    const size_t src_stride = static_cast<size_t>(s.width) * 4u;
+    const int32_t cw = std::min(src_w, out_buf.width);
+    const int32_t ch = std::min(src_h, out_buf.height);
+    const size_t src_stride = static_cast<size_t>(src_w) * 4u;
     const size_t dst_stride = static_cast<size_t>(out_buf.stride) * 4u;
 
     for (int32_t y = 0; y < ch; ++y) {
@@ -538,16 +573,31 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetTelem
     JNIEnv* env, jclass /*cls*/) {
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "%s | %dx%d (0x%llx low39=%d) | %s p=%.2f | WT=%llu | strokes=%llu | frames=%llu",
-                  s.active_locale.c_str(), s.width, s.height,
-                  static_cast<unsigned long long>(s.dib_va),
-                  (s.dib_va != 0 && (s.dib_va >> recomp::kGuestVaBits) == 0) ? 1 : 0,
-                  s.last_tool.c_str(), s.last_pressure,
-                  static_cast<unsigned long long>(s.wintab_packets),
-                  static_cast<unsigned long long>(s.strokes_drawn),
-                  static_cast<unsigned long long>(s.present_count));
+    const auto bt = recomp::os::get_sai2_win32_telemetry();
+    char buf[640];
+    if (s.sai2_loaded) {
+        std::snprintf(buf, sizeof(buf),
+                      "%s | SAI2@0x%llx IAT=%u/%u pdata=%u [%s calls=%llu wins=%llu last=%s] | %dx%d frames=%llu",
+                      s.active_locale.c_str(),
+                      static_cast<unsigned long long>(s.sai2_base),
+                      s.sai2_iat_resolved, s.sai2_iat_total, s.sai2_pdata_count,
+                      s.sai2_boot_status.c_str(),
+                      static_cast<unsigned long long>(bt.total_api_calls),
+                      static_cast<unsigned long long>(bt.windows_created),
+                      bt.last_api.empty() ? "-" : bt.last_api.c_str(),
+                      s.width, s.height,
+                      static_cast<unsigned long long>(s.present_count));
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "%s | %dx%d (0x%llx low39=%d) | %s p=%.2f | WT=%llu | strokes=%llu | frames=%llu",
+                      s.active_locale.c_str(), s.width, s.height,
+                      static_cast<unsigned long long>(s.dib_va),
+                      (s.dib_va != 0 && (s.dib_va >> recomp::kGuestVaBits) == 0) ? 1 : 0,
+                      s.last_tool.c_str(), s.last_pressure,
+                      static_cast<unsigned long long>(s.wintab_packets),
+                      static_cast<unsigned long long>(s.strokes_drawn),
+                      static_cast<unsigned long long>(s.present_count));
+    }
     return env->NewStringUTF(buf);
 }
 
@@ -559,6 +609,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfD
     const size_t fonts = recomp::gui::FontRegistry::instance().discovered_font_count();
     const size_t leases = recomp::dialog::SafLeaseTable::instance().active_lease_count();
     const bool low39_ok = (s.dib_va != 0 && (s.dib_va >> recomp::kGuestVaBits) == 0);
+    const auto bt = recomp::os::get_sai2_win32_telemetry();
 
     // Quick Q15 NEON pmulhrsw exact self-check
     const uint8x16_t a = vreinterpretq_u8_s16(vdupq_n_s16(-32768));
@@ -566,17 +617,38 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfD
     const int16_t pmul_val = vgetq_lane_s16(vreinterpretq_s16_u8(recomp::simd::pmulhrsw(a, b)), 0);
     const bool simd_ok = (pmul_val == -32768);
 
-    char buf[1024];
+    char buf[1536];
     std::snprintf(buf, sizeof(buf),
                   "SAI2-Native Live Diagnostics (Android ARM64)\n"
+                  "- Real sai2.exe: %s (base=0x%llx low39=%d, entry=0x%llx ok=%d)\n"
+                  "- sai2.exe PE/Lifter: pdata=%u funcs, IAT=%u/%u resolved\n"
+                  "- sai2.exe Boot State: %s (Win32 calls=%llu: K32=%llu U32=%llu GDI=%llu)\n"
+                  "- sai2.exe UI/Threads: windows=%llu dibs=%llu msgs=%llu threads=%llu\n"
+                  "- Last Win32 API: %s%s%s\n"
                   "- Low-39-bit GDI DIB VA: 0x%llx (%s)\n"
                   "- Canvas Surface: %dx%d (event-driven frames=%llu)\n"
                   "- Vulkan Hardware: %s (%s, api=0x%x)\n"
                   "- System Fonts Discovered: %zu (locale=%s)\n"
                   "- WinTab 1.4 Context: 0x%llx (packets=%llu, palm_rej=%llu)\n"
                   "- NEON Q15 pmulhrsw(-32768,-32768): %d (%s)\n"
-                  "- Active SAF Leases: %zu (%s)\n"
-                  "- IME Text: %s",
+                  "- Active SAF Leases: %zu (%s)",
+                  s.sai2_loaded ? "LOADED" : "NOT_BUNDLED",
+                  static_cast<unsigned long long>(s.sai2_base),
+                  (s.sai2_base != 0 && (s.sai2_base >> recomp::kGuestVaBits) == 0) ? 1 : 0,
+                  static_cast<unsigned long long>(s.sai2_entry_va), s.sai2_entry_resolved ? 1 : 0,
+                  s.sai2_pdata_count, s.sai2_iat_resolved, s.sai2_iat_total,
+                  s.sai2_boot_status.c_str(),
+                  static_cast<unsigned long long>(bt.total_api_calls),
+                  static_cast<unsigned long long>(bt.kernel32_calls),
+                  static_cast<unsigned long long>(bt.user32_calls),
+                  static_cast<unsigned long long>(bt.gdi32_calls),
+                  static_cast<unsigned long long>(bt.windows_created),
+                  static_cast<unsigned long long>(bt.dib_sections_created),
+                  static_cast<unsigned long long>(bt.messages_dispatched),
+                  static_cast<unsigned long long>(bt.threads_spawned),
+                  bt.last_api.empty() ? "<none>" : bt.last_api.c_str(),
+                  bt.last_message_box.empty() ? "" : "\n- MessageBoxW: ",
+                  bt.last_message_box.empty() ? "" : bt.last_message_box.c_str(),
                   static_cast<unsigned long long>(s.dib_va), low39_ok ? "PASS" : "FAIL",
                   s.width, s.height, static_cast<unsigned long long>(s.present_count),
                   vk.hardware_vulkan_ready ? "ACTIVE" : "FALLBACK",
@@ -586,9 +658,169 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfD
                   static_cast<unsigned long long>(s.wintab_packets),
                   static_cast<unsigned long long>(s.palm_rejected),
                   static_cast<int>(pmul_val), simd_ok ? "EXACT" : "DIFF",
-                  leases, s.active_saf_win_path.empty() ? "none" : s.active_saf_win_path.c_str(),
-                  s.ime_committed.empty() ? "<empty>" : s.ime_committed.c_str());
+                  leases, s.active_saf_win_path.empty() ? "none" : s.active_saf_win_path.c_str());
     return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadRealSai2(
+    JNIEnv* env, jclass /*cls*/, jstring j_pe_path, jstring j_so_path) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const std::string pe_path = jstr_to_utf8(env, j_pe_path);
+    const std::string so_path = jstr_to_utf8(env, j_so_path);
+
+    if (s.sai2_loaded) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "sai2=ALREADY_LOADED base=0x%llx entry=0x%llx iat=%u/%u",
+                      static_cast<unsigned long long>(s.sai2_base),
+                      static_cast<unsigned long long>(s.sai2_entry_va),
+                      s.sai2_iat_resolved, s.sai2_iat_total);
+        return env->NewStringUTF(buf);
+    }
+
+    recomp::os::register_sai2_win32_iat_hle();
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    recomp::ldr::RegisteredRecompSource src{};
+    src.pe_host_path = pe_path;
+    src.win_logical_path = "C:\\Program Files\\PaintTool SAI Ver.2\\sai2.exe";
+    src.host_so_path = so_path;
+    mm.register_recompiled_source("sai2.exe", std::move(src));
+
+    const uint64_t base = mm.load_library_a("sai2.exe");
+    recomp::ldr::LoadedModule snap{};
+    if (base == 0 || !mm.get_module_snapshot("sai2.exe", snap)) {
+        LOGW("nativeLoadRealSai2 FAILED pe=%s so=%s", pe_path.c_str(), so_path.c_str());
+        return env->NewStringUTF("sai2=LOAD_FAILED");
+    }
+
+    const uint64_t entry_va = base + snap.entry_rva;
+    const bool entry_ok = (mm.resolve_code_va(entry_va) != nullptr);
+    s.sai2_loaded = true;
+    s.sai2_base = base;
+    s.sai2_entry_va = entry_va;
+    s.sai2_pdata_count = snap.pdata_size / 12u;
+    s.sai2_iat_resolved = snap.iat_resolved_count;
+    s.sai2_iat_total = snap.iat_total_count;
+    s.sai2_entry_resolved = entry_ok;
+    s.sai2_boot_status = entry_ok ? "READY" : "NO_ENTRY";
+
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "sai2=LOADED base=0x%llx entry=0x%llx resolved=%d pdata=%u iat=%u/%u",
+                  static_cast<unsigned long long>(s.sai2_base),
+                  static_cast<unsigned long long>(s.sai2_entry_va),
+                  entry_ok ? 1 : 0, s.sai2_pdata_count, s.sai2_iat_resolved, s.sai2_iat_total);
+    LOGI("nativeLoadRealSai2: %s", buf);
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRealSai2Entry(
+    JNIEnv* env, jclass /*cls*/, jstring j_crash_log_path) {
+    auto& s = rt();
+    uint64_t base = 0;
+    uint64_t entry_va = 0;
+    std::string crash_log = jstr_to_utf8(env, j_crash_log_path);
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.sai2_loaded || !s.sai2_entry_resolved) {
+            return env->NewStringUTF("sai2=NOT_LOADED");
+        }
+        if (s.sai2_boot_started) {
+            return env->NewStringUTF(("sai2=" + s.sai2_boot_status).c_str());
+        }
+        s.sai2_boot_started = true;
+        s.sai2_boot_status = "RUNNING";
+        s.sai2_crash_log_path = crash_log;
+        base = s.sai2_base;
+        entry_va = s.sai2_entry_va;
+    }
+
+    recomp::os::reset_sai2_win32_telemetry();
+    if (!crash_log.empty()) {
+        recomp::diag::set_crash_log_path(crash_log.c_str());
+    }
+
+    std::thread([base, entry_va]() {
+        auto& mm = recomp::ldr::ModuleManager::instance();
+        auto& vma = recomp::mem::GuestVmaManager::instance();
+        recomp::RecompFn entry_fn = mm.resolve_code_va(entry_va);
+        if (!entry_fn) {
+            std::lock_guard<std::mutex> lk(rt().mu);
+            rt().sai2_boot_status = "ENTRY_MISSING";
+            return;
+        }
+
+        constexpr size_t kGuestStackBytes = 4u * 1024u * 1024u; // 4 MiB Guest stack for SAI 2
+        const uint64_t stack_base = vma.virtual_alloc(
+            0, kGuestStackBytes, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+        const uint64_t teb_va = vma.virtual_alloc(
+            0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+        const uint64_t peb_va = vma.virtual_alloc(
+            0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+        uint64_t tls_va = 0;
+
+        if (!stack_base || !teb_va || !peb_va) {
+            std::lock_guard<std::mutex> lk(rt().mu);
+            rt().sai2_boot_status = "STACK_ALLOC_FAILED";
+            return;
+        }
+
+        const uint64_t stack_top = stack_base + kGuestStackBytes;
+        recomp::mem_w<uint64_t>(peb_va + 0x10ULL, base);                     // ImageBaseAddress
+        recomp::mem_w<uint64_t>(peb_va + 0x30ULL, 0x000000007E000000ULL);    // ProcessHeap
+        recomp::mem_w<uint32_t>(peb_va + 0xB8ULL, 8u);                       // NumberOfProcessors
+        recomp::mem_w<uint32_t>(peb_va + 0x118ULL, 10u);                     // OSMajorVersion
+        recomp::mem_w<uint32_t>(peb_va + 0x11CULL, 0u);                      // OSMinorVersion
+        recomp::mem_w<uint16_t>(peb_va + 0x120ULL, 19045u);                  // OSBuildNumber
+
+        recomp::mem_w<uint64_t>(teb_va + 0x08ULL, stack_top);
+        recomp::mem_w<uint64_t>(teb_va + 0x10ULL, stack_base);
+        recomp::mem_w<uint64_t>(teb_va + 0x30ULL, teb_va);
+        recomp::mem_w<uint64_t>(teb_va + 0x40ULL, 1000ULL);                  // PID
+        recomp::mem_w<uint64_t>(teb_va + 0x48ULL, 1004ULL);                  // TID
+        recomp::mem_w<uint64_t>(teb_va + 0x60ULL, peb_va);                   // PEB*
+        recomp::os::init_guest_thread_tls_from_pe(base, teb_va, &tls_va);
+
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_top - 0x48ULL;
+        recomp::mem_w<uint64_t>(ctx.gpr[4], 0x000000007F00BEE8ULL);
+        ctx.rip = entry_va;
+        ctx.gs_base = teb_va;
+        t_current_ctx = &ctx;
+
+        LOGI("Entering real sai2.exe entry=0x%llx rsp=0x%llx teb=0x%llx tls=0x%llx",
+             static_cast<unsigned long long>(entry_va), static_cast<unsigned long long>(ctx.gpr[4]),
+             static_cast<unsigned long long>(teb_va), static_cast<unsigned long long>(tls_va));
+
+        std::string final_status = "RETURNED";
+        try {
+            entry_fn(&ctx);
+            char b[64];
+            std::snprintf(b, sizeof(b), "RETURNED(0x%x)", static_cast<uint32_t>(ctx.gpr[0]));
+            final_status = b;
+        } catch (const recomp::ldr::GuestExitException& ex) {
+            char b[64];
+            std::snprintf(b, sizeof(b), "EXITED(%u)", ex.exit_code);
+            final_status = b;
+        } catch (const std::exception& ex) {
+            final_status = std::string("STD_EX:") + ex.what();
+        } catch (...) {
+            final_status = "UNKNOWN_EX";
+        }
+
+        const auto bt = recomp::os::get_sai2_win32_telemetry();
+        LOGI("Real sai2.exe entry finished: %s (total_calls=%llu last=%s recent=[%s])",
+             final_status.c_str(), static_cast<unsigned long long>(bt.total_api_calls),
+             bt.last_api.c_str(), bt.recent_apis.c_str());
+
+        t_current_ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(rt().mu);
+            rt().sai2_boot_status = final_status;
+        }
+    }).detach();
+
+    return env->NewStringUTF("sai2=BOOT_THREAD_LAUNCHED");
 }
 
 // Save current GDI artboard pixels into a SAF shadow file (for real SAF Save .sai2 round-trip!)

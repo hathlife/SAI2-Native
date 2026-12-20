@@ -48,6 +48,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/os/guest_seh.cpp
     runtime/src/os/crash_reporter.cpp
     runtime/src/os/ntdll_kernel_hle.cpp
+    runtime/src/os/sai2_win32_iat_hle.cpp
     runtime/src/os/private_profile_ini.cpp
     runtime/src/os/ucrt_printf.cpp
     runtime/src/gui/user32_wm.cpp
