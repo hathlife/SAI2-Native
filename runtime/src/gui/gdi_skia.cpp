@@ -1,18 +1,605 @@
-// GDI32 DIB/DC -> Skia CPU Raster bridge skeleton (WP2.2).
-// Compiles cleanly in P0 without prebuilt third_party/skia archives.
+#include "font_registry.hpp"
+#include "gdi_cpu.hpp"
+#include "guest_path.hpp"
 
-#include "recomp_helpers.hpp"
-
-#include <cstdint>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 namespace recomp::gui {
 
-struct GdiSurfaceMetrics {
-    int32_t width = 0;
-    int32_t height = 0;
-    int32_t stride_bytes = 0;
-    uint64_t guest_pixels_va = 0;
-};
+void GdiObject::sync_guest_to_compositor() noexcept {
+    if (top_down || !guest_bits || topdown_mirror.empty() || height <= 0 || stride_bytes <= 0) {
+        guest_dirty = false;
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(stride_bytes);
+    for (int32_t y = 0; y < height; ++y) {
+        const uint8_t* src_row = guest_bits + static_cast<size_t>(height - 1 - y) * row_bytes;
+        uint8_t* dst_row = topdown_mirror.data() + static_cast<size_t>(y) * row_bytes;
+        std::memcpy(dst_row, src_row, row_bytes);
+    }
+    guest_dirty = false;
+}
+
+void GdiObject::sync_compositor_to_guest() noexcept {
+    if (top_down || !guest_bits || topdown_mirror.empty() || height <= 0 || stride_bytes <= 0) {
+        compositor_dirty = false;
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(stride_bytes);
+    for (int32_t y = 0; y < height; ++y) {
+        const uint8_t* src_row = topdown_mirror.data() + static_cast<size_t>(y) * row_bytes;
+        uint8_t* dst_row = guest_bits + static_cast<size_t>(height - 1 - y) * row_bytes;
+        std::memcpy(dst_row, src_row, row_bytes);
+    }
+    compositor_dirty = false;
+}
+
+namespace {
+
+inline uint32_t apply_rop2(uint32_t dst_bgra, uint32_t pen_bgra, int32_t rop2) noexcept {
+    switch (rop2) {
+    case kR2XorPen:
+        return (dst_bgra ^ (pen_bgra & 0x00FFFFFFu)) | 0xFF000000u;
+    case kR2Not:
+        return (~dst_bgra & 0x00FFFFFFu) | 0xFF000000u;
+    case kR2CopyPen:
+    default:
+        return pen_bgra;
+    }
+}
+
+inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2) noexcept {
+    if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height) return;
+    uint8_t* base = bmp.topdown_pixels();
+    if (!base) return;
+    auto* px = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp.stride_bytes)) + x;
+    *px = apply_rop2(*px, bgra, rop2);
+}
+
+} // namespace
+
+uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto dc = std::make_shared<GdiDc>();
+    dc->hdc = alloc_handle_locked();
+    dcs_[dc->hdc] = dc;
+    return dc->hdc;
+}
+
+std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
+    WinRect rc{};
+    if (!WindowManager::instance().get_client_rect(hwnd, &rc)) {
+        rc = WinRect{0, 0, 640, 480};
+    }
+    const int32_t w = std::max<int32_t>(1, rc.right - rc.left);
+    const int32_t h = std::max<int32_t>(1, rc.bottom - rc.top);
+
+    uint64_t existing = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = hwnd_surfaces_.find(hwnd);
+        if (it != hwnd_surfaces_.end()) existing = it->second;
+    }
+    if (existing != 0) {
+        auto obj = get_object(existing);
+        if (obj && obj->width == w && obj->height == h) return obj;
+    }
+    BitmapInfoHeader bmi{};
+    bmi.biSize = sizeof(bmi);
+    bmi.biWidth = w;
+    bmi.biHeight = -h; // Top-down 32bpp zero-copy BGRA8
+    bmi.biPlanes = 1;
+    bmi.biBitCount = 32;
+    uint64_t bits_va = 0;
+    const uint64_t hbmp = create_dib_section(bmi, &bits_va);
+    if (hbmp == 0) return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        hwnd_surfaces_[hwnd] = hbmp;
+    }
+    return get_object(hbmp);
+}
+
+uint64_t GdiManager::get_dc(uint64_t hwnd) {
+    auto surf = get_window_surface(hwnd);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto dc = std::make_shared<GdiDc>();
+    dc->hdc = alloc_handle_locked();
+    dc->hwnd = hwnd;
+    dc->state.selected_bitmap = surf ? surf->handle : 0;
+    dcs_[dc->hdc] = dc;
+    return dc->hdc;
+}
+
+bool GdiManager::release_dc(uint64_t /*hwnd*/, uint64_t hdc) {
+    return delete_dc(hdc);
+}
+
+bool GdiManager::delete_dc(uint64_t hdc) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dcs_.erase(hdc) > 0;
+}
+
+uint64_t GdiManager::begin_paint(uint64_t hwnd, PaintStruct64* out_ps) {
+    const uint64_t hdc = get_dc(hwnd);
+    if (out_ps) {
+        std::memset(out_ps, 0, sizeof(*out_ps));
+        out_ps->hdc = hdc;
+        out_ps->fErase = 1;
+        WindowManager::instance().get_client_rect(hwnd, &out_ps->rcPaint);
+    }
+    return hdc;
+}
+
+bool GdiManager::end_paint(uint64_t hwnd, const PaintStruct64* ps) {
+    if (ps && ps->hdc != 0) {
+        release_dc(hwnd, ps->hdc);
+    }
+    WindowManager::instance().validate_rect(hwnd, ps ? &ps->rcPaint : nullptr);
+    return true;
+}
+
+int32_t GdiManager::save_dc(uint64_t hdc) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return 0;
+    it->second->saved_states.push_back(it->second->state);
+    return static_cast<int32_t>(it->second->saved_states.size());
+}
+
+bool GdiManager::restore_dc(uint64_t hdc, int32_t saved_dc) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second || it->second->saved_states.empty()) return false;
+    auto& stack = it->second->saved_states;
+    size_t idx = 0;
+    if (saved_dc < 0) {
+        const size_t back = static_cast<size_t>(-saved_dc);
+        if (back == 0 || back > stack.size()) return false;
+        idx = stack.size() - back;
+    } else if (saved_dc > 0) {
+        idx = static_cast<size_t>(saved_dc - 1);
+        if (idx >= stack.size()) return false;
+    } else {
+        return false;
+    }
+    it->second->state = stack[idx];
+    stack.resize(idx);
+    return true;
+}
+
+uint64_t GdiManager::create_solid_brush(uint32_t colorref) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto obj = std::make_shared<GdiObject>();
+    obj->handle = alloc_handle_locked();
+    obj->kind = GdiObjKind::Brush;
+    obj->colorref = colorref;
+    objs_[obj->handle] = obj;
+    return obj->handle;
+}
+
+uint64_t GdiManager::create_pen(int32_t style, int32_t width, uint32_t colorref) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto obj = std::make_shared<GdiObject>();
+    obj->handle = alloc_handle_locked();
+    obj->kind = GdiObjKind::Pen;
+    obj->pen_style = style;
+    obj->pen_width = width > 0 ? width : 1;
+    obj->colorref = colorref;
+    objs_[obj->handle] = obj;
+    return obj->handle;
+}
+
+uint64_t GdiManager::create_font_w(int32_t height_px, int32_t weight, bool italic, const char16_t* face_name) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto obj = std::make_shared<GdiObject>();
+    obj->handle = alloc_handle_locked();
+    obj->kind = GdiObjKind::Font;
+    obj->font_height_px = (height_px < 0) ? -height_px : (height_px > 0 ? height_px : 16);
+    obj->font_weight = weight > 0 ? weight : 400;
+    obj->font_italic = italic;
+    obj->font_family_utf8 = face_name ? io::utf16_to_utf8(face_name) : "Tahoma";
+    objs_[obj->handle] = obj;
+    return obj->handle;
+}
+
+uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits) {
+    if (bmi.biWidth <= 0 || bmi.biHeight == 0) return 0;
+    const int32_t w = bmi.biWidth;
+    const int32_t h = (bmi.biHeight < 0) ? -bmi.biHeight : bmi.biHeight;
+    const bool top_down = (bmi.biHeight < 0);
+    const int32_t stride = ((w * 4) + 3) & ~3; // 32bpp 4-byte aligned stride
+    const size_t total_bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+
+    // B.2.2 Critical Invariant #1: pixels MUST come from low-39-bit no-TBI Guest heap!
+    void* raw = mem::hle_calloc(1, total_bytes);
+    if (!raw) return 0;
+    const uint64_t va = reinterpret_cast<uintptr_t>(raw);
+    if ((va >> kGuestVaBits) != 0) {
+        mem::hle_free(raw);
+        return 0;
+    }
+
+    auto obj = std::make_shared<GdiObject>();
+    obj->kind = GdiObjKind::Bitmap;
+    obj->width = w;
+    obj->height = h;
+    obj->top_down = top_down;
+    obj->stride_bytes = stride;
+    obj->guest_bits = static_cast<uint8_t*>(raw);
+    if (!top_down) {
+        // B.2.2 Critical Invariant #2: bottom-up DIB maintains top-down compositor mirror + dirty flags
+        obj->topdown_mirror.assign(total_bytes, 0);
+        obj->guest_dirty = true;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    obj->handle = alloc_handle_locked();
+    objs_[obj->handle] = obj;
+    if (out_ppv_bits) *out_ppv_bits = va;
+    return obj->handle;
+}
+
+uint64_t GdiManager::select_object(uint64_t hdc, uint64_t hobj) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto dit = dcs_.find(hdc);
+    auto oit = objs_.find(hobj);
+    if (dit == dcs_.end() || !dit->second || oit == objs_.end() || !oit->second) return 0;
+    auto& st = dit->second->state;
+    uint64_t prev = 0;
+    switch (oit->second->kind) {
+    case GdiObjKind::Bitmap: prev = st.selected_bitmap; st.selected_bitmap = hobj; break;
+    case GdiObjKind::Brush:  prev = st.selected_brush;  st.selected_brush = hobj;  break;
+    case GdiObjKind::Pen:    prev = st.selected_pen;    st.selected_pen = hobj;    break;
+    case GdiObjKind::Font:   prev = st.selected_font;   st.selected_font = hobj;   break;
+    }
+    return prev;
+}
+
+bool GdiManager::delete_object(uint64_t hobj) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = objs_.find(hobj);
+    if (it == objs_.end()) return false;
+    if (it->second && it->second->guest_bits) {
+        mem::hle_free(it->second->guest_bits);
+        it->second->guest_bits = nullptr;
+    }
+    objs_.erase(it);
+    return true;
+}
+
+void GdiManager::set_bk_color(uint64_t hdc, uint32_t colorref) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = dcs_.find(hdc); it != dcs_.end() && it->second) it->second->state.bk_color = colorref;
+}
+void GdiManager::set_text_color(uint64_t hdc, uint32_t colorref) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = dcs_.find(hdc); it != dcs_.end() && it->second) it->second->state.text_color = colorref;
+}
+void GdiManager::set_bk_mode(uint64_t hdc, int32_t mode) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = dcs_.find(hdc); it != dcs_.end() && it->second) it->second->state.bk_mode = mode;
+}
+void GdiManager::set_rop2(uint64_t hdc, int32_t rop2) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = dcs_.find(hdc); it != dcs_.end() && it->second) it->second->state.rop2 = rop2;
+}
+void GdiManager::set_viewport_org(uint64_t hdc, int32_t x, int32_t y) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = dcs_.find(hdc); it != dcs_.end() && it->second) {
+        it->second->state.viewport_org_x = x;
+        it->second->state.viewport_org_y = y;
+    }
+}
+
+std::shared_ptr<GdiObject> GdiManager::resolve_dc_bitmap_locked(const GdiDc& dc) {
+    auto it = objs_.find(dc.state.selected_bitmap);
+    return (it != objs_.end() && it->second && it->second->kind == GdiObjKind::Bitmap) ? it->second : nullptr;
+}
+
+bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto dit = dcs_.find(hdc);
+    if (dit == dcs_.end() || !dit->second) return false;
+    auto bmp = resolve_dc_bitmap_locked(*dit->second);
+    if (!bmp) return false;
+    if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+
+    uint32_t color = 0x00FFFFFFu;
+    if (auto bit = objs_.find(hbrush); bit != objs_.end() && bit->second) color = bit->second->colorref;
+    const uint32_t bgra = colorref_to_bgra(color);
+    const int32_t ox = dit->second->state.viewport_org_x;
+    const int32_t oy = dit->second->state.viewport_org_y;
+    const int32_t x0 = std::max<int32_t>(0, rect.left + ox);
+    const int32_t y0 = std::max<int32_t>(0, rect.top + oy);
+    const int32_t x1 = std::min<int32_t>(bmp->width, rect.right + ox);
+    const int32_t y1 = std::min<int32_t>(bmp->height, rect.bottom + oy);
+    for (int32_t y = y0; y < y1; ++y) {
+        for (int32_t x = x0; x < x1; ++x) {
+            put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen);
+        }
+    }
+    if (!bmp->top_down) bmp->compositor_dirty = true;
+    return true;
+}
+
+bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    if (right <= left || bottom <= top) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto dit = dcs_.find(hdc);
+    if (dit == dcs_.end() || !dit->second) return false;
+    auto bmp = resolve_dc_bitmap_locked(*dit->second);
+    if (!bmp) return false;
+    if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+
+    const auto& st = dit->second->state;
+    const int32_t l = left + st.viewport_org_x;
+    const int32_t t = top + st.viewport_org_y;
+    const int32_t r = right + st.viewport_org_x;   // Exclusive right edge (B.2.3)
+    const int32_t b = bottom + st.viewport_org_y;  // Exclusive bottom edge (B.2.3)
+
+    // Fill interior [l+1, r-1) x [t+1, b-1) if a solid brush is selected
+    if (auto bit = objs_.find(st.selected_brush); bit != objs_.end() && bit->second) {
+        const uint32_t fill_bgra = colorref_to_bgra(bit->second->colorref);
+        for (int32_t y = t + 1; y < b - 1; ++y) {
+            for (int32_t x = l + 1; x < r - 1; ++x) {
+                put_pixel_topdown(*bmp, x, y, fill_bgra, st.rop2);
+            }
+        }
+    }
+    // 1px non-antialiased GDI border along [l, r-1] and [t, b-1]
+    uint32_t pen_color = 0x00000000u;
+    if (auto pit = objs_.find(st.selected_pen); pit != objs_.end() && pit->second) {
+        pen_color = pit->second->colorref;
+    }
+    const uint32_t pen_bgra = colorref_to_bgra(pen_color);
+    for (int32_t x = l; x < r; ++x) {
+        put_pixel_topdown(*bmp, x, t, pen_bgra, st.rop2);
+        if (b - 1 > t) put_pixel_topdown(*bmp, x, b - 1, pen_bgra, st.rop2);
+    }
+    for (int32_t y = t + 1; y < b - 1; ++y) {
+        put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2);
+        if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2);
+    }
+    if (!bmp->top_down) bmp->compositor_dirty = true;
+    return true;
+}
+
+bool GdiManager::move_to_ex(uint64_t hdc, int32_t x, int32_t y) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return false;
+    it->second->state.cursor_x = x;
+    it->second->state.cursor_y = y;
+    return true;
+}
+
+bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return false;
+    auto bmp = resolve_dc_bitmap_locked(*it->second);
+    if (!bmp) return false;
+    if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+
+    auto& st = it->second->state;
+    int32_t x0 = st.cursor_x + st.viewport_org_x;
+    int32_t y0 = st.cursor_y + st.viewport_org_y;
+    const int32_t ex = x1 + st.viewport_org_x;
+    const int32_t ey = y1 + st.viewport_org_y;
+    uint32_t pen_color = 0;
+    if (auto pit = objs_.find(st.selected_pen); pit != objs_.end() && pit->second) pen_color = pit->second->colorref;
+    const uint32_t bgra = colorref_to_bgra(pen_color);
+
+    // Bresenham integer line excluding last endpoint (exact Win32 LineTo semantics)
+    const int32_t dx = std::abs(ex - x0), sx = (x0 < ex) ? 1 : -1;
+    const int32_t dy = -std::abs(ey - y0), sy = (y0 < ey) ? 1 : -1;
+    int32_t err = dx + dy;
+    while (x0 != ex || y0 != ey) {
+        put_pixel_topdown(*bmp, x0, y0, bgra, st.rop2);
+        const int32_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+    st.cursor_x = x1;
+    st.cursor_y = y1;
+    if (!bmp->top_down) bmp->compositor_dirty = true;
+    return true;
+}
+
+bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, int32_t h,
+                         uint64_t src_hdc, int32_t sx, int32_t sy, uint32_t rop) {
+    if (w <= 0 || h <= 0) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto d_it = dcs_.find(dst_hdc);
+    if (d_it == dcs_.end() || !d_it->second) return false;
+    auto dst_bmp = resolve_dc_bitmap_locked(*d_it->second);
+    if (!dst_bmp) return false;
+    if (!dst_bmp->top_down && dst_bmp->guest_dirty) dst_bmp->sync_guest_to_compositor();
+
+    std::shared_ptr<GdiObject> src_bmp;
+    if (src_hdc != 0) {
+        if (auto s_it = dcs_.find(src_hdc); s_it != dcs_.end() && s_it->second) {
+            src_bmp = resolve_dc_bitmap_locked(*s_it->second);
+            if (src_bmp && !src_bmp->top_down && src_bmp->guest_dirty) {
+                src_bmp->sync_guest_to_compositor();
+            }
+        }
+    }
+
+    uint32_t pat_bgra = 0xFFFFFFFFu;
+    if (auto bit = objs_.find(d_it->second->state.selected_brush); bit != objs_.end() && bit->second) {
+        pat_bgra = colorref_to_bgra(bit->second->colorref);
+    }
+
+    const int32_t dst_ox = dx + d_it->second->state.viewport_org_x;
+    const int32_t dst_oy = dy + d_it->second->state.viewport_org_y;
+    uint8_t* dst_base = dst_bmp->topdown_pixels();
+    const uint8_t* src_base = src_bmp ? src_bmp->topdown_pixels() : nullptr;
+
+    for (int32_t row = 0; row < h; ++row) {
+        const int32_t ty = dst_oy + row;
+        if (ty < 0 || ty >= dst_bmp->height) continue;
+        auto* dst_row = reinterpret_cast<uint32_t*>(dst_base + static_cast<size_t>(ty) * dst_bmp->stride_bytes);
+        const uint32_t* src_row = nullptr;
+        if (src_base && (sy + row) >= 0 && (sy + row) < src_bmp->height) {
+            src_row = reinterpret_cast<const uint32_t*>(
+                src_base + static_cast<size_t>(sy + row) * src_bmp->stride_bytes);
+        }
+        for (int32_t col = 0; col < w; ++col) {
+            const int32_t tx = dst_ox + col;
+            if (tx < 0 || tx >= dst_bmp->width) continue;
+            const uint32_t d = dst_row[tx];
+            uint32_t s = 0;
+            if (src_row && (sx + col) >= 0 && (sx + col) < src_bmp->width) {
+                s = src_row[sx + col];
+            }
+            uint32_t out = d;
+            switch (rop) {
+            case kRopSrcCopy:   out = s; break;
+            case kRopSrcInvert: out = (d ^ (s & 0x00FFFFFFu)) | 0xFF000000u; break;
+            case kRopPatCopy:   out = pat_bgra; break;
+            case kRopPatInvert: out = (d ^ (pat_bgra & 0x00FFFFFFu)) | 0xFF000000u; break;
+            case kRopDstInvert: out = (~d & 0x00FFFFFFu) | 0xFF000000u; break;
+            case kRopBlackness: out = 0xFF000000u; break;
+            case kRopWhiteness: out = 0xFFFFFFFFu; break;
+            default:            out = s; break;
+            }
+            dst_row[tx] = out;
+        }
+    }
+    if (!dst_bmp->top_down) dst_bmp->compositor_dirty = true;
+    return true;
+}
+
+bool GdiManager::gdi_flush(uint64_t hbitmap) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (hbitmap != 0) {
+        auto it = objs_.find(hbitmap);
+        if (it == objs_.end() || !it->second) return false;
+        if (it->second->compositor_dirty) it->second->sync_compositor_to_guest();
+        else if (it->second->guest_dirty) it->second->sync_guest_to_compositor();
+        return true;
+    }
+    for (auto& kv : objs_) {
+        if (kv.second && kv.second->kind == GdiObjKind::Bitmap) {
+            if (kv.second->compositor_dirty) kv.second->sync_compositor_to_guest();
+        }
+    }
+    return true;
+}
+
+bool GdiManager::get_text_extent_point32_w(uint64_t hdc, const char16_t* text, int32_t count,
+                                           int32_t* out_cx, int32_t* out_cy) {
+    std::string family = "Tahoma";
+    int32_t h = 16, w = 400;
+    bool italic = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) {
+            if (auto fit = objs_.find(dit->second->state.selected_font); fit != objs_.end() && fit->second) {
+                family = fit->second->font_family_utf8;
+                h = fit->second->font_height_px;
+                w = fit->second->font_weight;
+                italic = fit->second->font_italic;
+            }
+        }
+    }
+    return FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, nullptr, out_cx, out_cy);
+}
+
+bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16_t* text, int32_t count,
+                                const int32_t* lp_dx) {
+    std::string family = "Tahoma";
+    int32_t h = 16, w = 400;
+    bool italic = false;
+    uint32_t text_color = 0;
+    std::shared_ptr<GdiObject> bmp;
+    int32_t ox = 0, oy = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dit = dcs_.find(hdc);
+        if (dit == dcs_.end() || !dit->second) return false;
+        const auto& st = dit->second->state;
+        text_color = st.text_color;
+        ox = st.viewport_org_x;
+        oy = st.viewport_org_y;
+        bmp = resolve_dc_bitmap_locked(*dit->second);
+        if (auto fit = objs_.find(st.selected_font); fit != objs_.end() && fit->second) {
+            family = fit->second->font_family_utf8;
+            h = fit->second->font_height_px;
+            w = fit->second->font_weight;
+            italic = fit->second->font_italic;
+        }
+    }
+    std::vector<TextGlyphAdvance> advances;
+    int32_t cx = 0, cy = 0;
+    if (!FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, lp_dx, &cx, &cy, &advances)) {
+        return false;
+    }
+    // Rasterize deterministic glyph bounding ink into the CPU surface (upgraded to FreeType/Skia bitmap
+    // blits when third_party/skia prebuilts are linked under RECOMP_HAS_SKIA).
+    if (bmp && !advances.empty()) {
+        if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+        const uint32_t bgra = colorref_to_bgra(text_color);
+        int32_t pen_x = x + ox;
+        const int32_t base_y = y + oy;
+        for (const auto& ga : advances) {
+            if (ga.codepoint > 0x20u && ga.advance_px > 1) {
+                const int32_t gw = std::max<int32_t>(1, ga.advance_px - 2);
+                const int32_t gh = std::max<int32_t>(2, (cy * 3) / 4);
+                for (int32_t py = base_y + 1; py < base_y + 1 + gh; ++py) {
+                    put_pixel_topdown(*bmp, pen_x + 1, py, bgra, kR2CopyPen);
+                    put_pixel_topdown(*bmp, pen_x + gw, py, bgra, kR2CopyPen);
+                }
+            }
+            pen_x += ga.advance_px;
+        }
+        if (!bmp->top_down) bmp->compositor_dirty = true;
+    }
+    return true;
+}
+
+uint32_t GdiManager::get_font_data(uint64_t hdc, uint32_t table_tag, uint32_t offset,
+                                   void* out_buf, uint32_t buf_size) {
+    std::string family = "Tahoma";
+    int32_t weight = 400;
+    bool italic = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) {
+            if (auto fit = objs_.find(dit->second->state.selected_font); fit != objs_.end() && fit->second) {
+                family = fit->second->font_family_utf8;
+                weight = fit->second->font_weight;
+                italic = fit->second->font_italic;
+            }
+        }
+    }
+    auto chain = FontRegistry::instance().resolve_family(family, weight, italic);
+    if (chain.faces.empty()) return 0xFFFFFFFFu; // GDI_ERROR
+    return FontRegistry::instance().read_sfnt_table(chain.faces[0], table_tag, offset, out_buf, buf_size);
+}
+
+std::shared_ptr<GdiObject> GdiManager::get_object(uint64_t hobj) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = objs_.find(hobj);
+    return (it != objs_.end()) ? it->second : nullptr;
+}
+
+void GdiManager::reset_for_tests() {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& kv : objs_) {
+        if (kv.second && kv.second->guest_bits) {
+            mem::hle_free(kv.second->guest_bits);
+            kv.second->guest_bits = nullptr;
+        }
+    }
+    objs_.clear();
+    dcs_.clear();
+    hwnd_surfaces_.clear();
+}
 
 bool gdi_skia_backend_available() noexcept {
 #ifdef RECOMP_HAS_SKIA
@@ -20,6 +607,43 @@ bool gdi_skia_backend_available() noexcept {
 #else
     return false;
 #endif
+}
+
+// ---------------- GDI32!GetICMProfileW + mscms.dll lightweight stubs ----------------
+static constexpr char16_t kDefaultIcmProfilePath[] =
+    u"C:\\Windows\\System32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
+
+bool hle_GetICMProfileW(uint64_t /*hdc*/, uint32_t* inout_chars, char16_t* out_path) {
+    if (!inout_chars) return false;
+    const uint32_t needed = static_cast<uint32_t>(sizeof(kDefaultIcmProfilePath) / sizeof(char16_t));
+    if (!out_path || *inout_chars < needed) {
+        *inout_chars = needed;
+        return false;
+    }
+    std::memcpy(out_path, kDefaultIcmProfilePath, sizeof(kDefaultIcmProfilePath));
+    *inout_chars = needed;
+    return true;
+}
+
+uint64_t hle_mscms_OpenColorProfileW(const void* /*profile_desc*/, uint32_t /*desired_access*/,
+                                     uint32_t /*share_mode*/, uint32_t /*creation_mode*/) {
+    return 0x0000000050000001ULL; // Low-39-bit synthetic HPROFILE handle
+}
+
+bool hle_mscms_CloseColorProfile(uint64_t hprofile) {
+    return hprofile != 0;
+}
+
+bool hle_mscms_GetStandardColorSpaceProfileW(uint32_t /*id*/, char16_t* out_path, uint32_t* inout_bytes) {
+    if (!inout_bytes) return false;
+    const uint32_t needed_bytes = static_cast<uint32_t>(sizeof(kDefaultIcmProfilePath));
+    if (!out_path || *inout_bytes < needed_bytes) {
+        *inout_bytes = needed_bytes;
+        return false;
+    }
+    std::memcpy(out_path, kDefaultIcmProfilePath, needed_bytes);
+    *inout_bytes = needed_bytes;
+    return true;
 }
 
 } // namespace recomp::gui

@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "host_profile": "android-arm64",
+  "generated_utc": "2026-12-20T05:56:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "48169a0",
+  "target_platform": {
+    "android_release": "16",
+    "api_level": 36,
+    "abi": "arm64-v8a",
+    "soc_model": "SM8750P",
+    "device_model": "OPD2413",
+    "host_page_bytes": 4096
+  },
+  "p2a_gui_suite": {
+    "exit_code": 0,
+    "fail_mask": "0x0",
+    "wp21_user32": {
+      "nested_create_window_in_wm_create": true,
+      "subclass_callwindowproc_trace": "SO",
+      "wm_mousemove_coalesced": true,
+      "four_level_priority_paint_before_timer": true,
+      "cross_thread_ab_sendmessage_pings": 100,
+      "deadlock_free": true,
+      "dwmapi_stubs_ok": true,
+      "ok": true
+    },
+    "wp22_gdi": {
+      "topdown_dib_va": "0x180000010",
+      "bottomup_dib_va": "0x180001020",
+      "low39_no_tbi_ok": true,
+      "bottomup_rowflip_sync_ok": true,
+      "rect1px_and_xor_bitblt_ok": true,
+      "savedc_restoredc_ok": true,
+      "icm_mscms_stubs_ok": true,
+      "ok": true
+    },
+    "wp23_fonts": {
+      "discovered_system_fonts": 423,
+      "virtual_registry_fonts": 423,
+      "resolved_zh_cn": "SysSans-Hans-Regular.ttf#0",
+      "resolved_zh_tw": "SysSans-Hant-Regular.ttf#0",
+      "resolved_ja": "NotoSansCJK-Regular.ttc#0",
+      "get_font_data_sfnt_head_magic": "0x5f0f3cf5",
+      "get_font_data_cmap_bytes": 257183,
+      "shared_utf16_lpdx_metrics_ok": true,
+      "ok": true
+    },
+    "wp24_ime_input": {
+      "imm_two_phase_comp_bytes_no_nul": 4,
+      "defwindowproc_gcs_resultstr_to_wm_char_ok": true,
+      "delete_surrounding_vk_back_del_ok": true,
+      "caret_anchor_dpi2_px": [240, 160],
+      "mouse_wheel_delta": 120,
+      "double_click_synthesized": true,
+      "virtual_touchpad_mode_ok": true,
+      "ok": true
+    }
+  },
+  "p1_eh_regression": {
+    "exit_code": 0,
+    "fail_mask": "0x0"
+  },
+  "wp25_kotlin_shell": {
+    "target_app_sai2_compile_ok": true,
+    "legacy_dual_flavor_compile_ok": true,
+    "main_activity_jni_5_signatures_ok": true
+  }
+}

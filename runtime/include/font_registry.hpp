@@ -1,0 +1,100 @@
+#pragma once
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace recomp::gui {
+
+enum class UiLocale : uint8_t {
+    En = 0,
+    Ja = 1,
+    ZhCn = 2,
+    ZhTw = 3,
+};
+
+struct SystemFontEntry {
+    std::string file_path;
+    std::string file_name;
+    std::string locale;         // BCP-47 tag from AFont_getLocale (e.g. "zh-Hans", "zh-Hant", "ja")
+    uint32_t collection_index = 0; // TTC subfont index from AFont_getCollectionIndex!
+    int32_t weight = 400;
+    bool italic = false;
+    bool is_mono = false;
+    bool is_serif = false;
+    bool is_emoji = false;
+};
+
+struct VirtualRegFontEntry {
+    std::string value_name; // e.g. "NotoSansCJK-Regular [ja] (TrueType)"
+    std::string file_name;  // e.g. "NotoSansCJK-Regular.ttc"
+    std::string host_path;
+    uint32_t collection_index = 0;
+};
+
+struct TextGlyphAdvance {
+    uint32_t codepoint = 0;
+    int32_t advance_px = 0;
+};
+
+struct ResolvedFontChain {
+    std::string requested_family;
+    UiLocale locale = UiLocale::En;
+    std::vector<SystemFontEntry> faces; // [primary, fallback1, fallback2, ...]
+};
+
+// Shared Font Discovery (NDK ASystemFontIterator), TTC Subfont Preservation,
+// Virtual Registry HKLM\...\Fonts Sync, SFNT GetFontData, and Shared Text Measurement.
+class FontRegistry {
+public:
+    static FontRegistry& instance() {
+        static FontRegistry inst;
+        return inst;
+    }
+
+    void set_active_locale(UiLocale loc) noexcept { active_locale_ = loc; }
+    UiLocale active_locale() const noexcept { return active_locale_; }
+
+    // Enumerates Android system fonts via NDK ASystemFontIterator (API 29+), preserving
+    // AFont_getLocale and AFont_getCollectionIndex, and populates virtual HKLM\...\Fonts.
+    size_t scan_system_fonts();
+
+    // Resolve a Win32 font family name ("Tahoma", "Meiryo UI", "Microsoft YaHei", "Consolas", etc.)
+    // into a locale-aware primary + CJK/Emoji fallback chain (Appendix B.2.4.1).
+    ResolvedFontChain resolve_family(const std::string& win_family, int32_t weight = 400, bool italic = false) const;
+
+    // Reads raw SFNT table bytes (or full font file when table_tag == 0) honoring TTC collection_index!
+    // table_tag uses Win32 GDI little-endian 4CC order (e.g., 'daeh' for "head", 'pamc' for "cmap").
+    uint32_t read_sfnt_table(const SystemFontEntry& face, uint32_t gdi_table_tag, uint32_t offset,
+                             void* out_buf, uint32_t buf_size) const;
+
+    // Shared measurement pipeline used by BOTH GetTextExtentPoint32W and ExtTextOutW(lpDx).
+    bool measure_utf16(const std::string& win_family, int32_t height_px, int32_t weight, bool italic,
+                       const char16_t* text, int32_t count, const int32_t* lp_dx,
+                       int32_t* out_cx, int32_t* out_cy,
+                       std::vector<TextGlyphAdvance>* out_advances = nullptr) const;
+
+    size_t discovered_font_count() const;
+    std::vector<VirtualRegFontEntry> snapshot_virtual_registry_fonts() const;
+
+    // Exposed for tests to inject synthetic font descriptors on non-Android hosts
+    void register_synthetic_font_for_test(const SystemFontEntry& entry);
+
+private:
+    const SystemFontEntry* find_best_face_locked(const std::string& locale_prefix, bool mono, bool emoji,
+                                                 int32_t weight, bool italic) const;
+    const SystemFontEntry* find_latin_sans_locked(int32_t weight, bool italic) const;
+
+    mutable std::mutex mu_;
+    UiLocale active_locale_ = UiLocale::En;
+    bool scanned_ = false;
+    std::vector<SystemFontEntry> fonts_;
+    std::vector<VirtualRegFontEntry> virtual_reg_fonts_;
+};
+
+const char* default_bcp47_for_locale(UiLocale loc) noexcept;
+uint32_t default_codepage_for_locale(UiLocale loc) noexcept;
+
+} // namespace recomp::gui

@@ -8,9 +8,12 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 extern uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0 = 0, uint64_t a1 = 0,
                                      uint64_t a2 = 0, uint64_t a3 = 0);
@@ -18,10 +21,63 @@ extern uint32_t current_guest_tid() noexcept;
 
 namespace recomp::gui {
 
-inline constexpr uint32_t kWmQuit = 0x0012u;
+// Core Win32 WM_* message constants
+inline constexpr uint32_t kWmNull = 0x0000u;
+inline constexpr uint32_t kWmCreate = 0x0001u;
+inline constexpr uint32_t kWmDestroy = 0x0002u;
+inline constexpr uint32_t kWmMove = 0x0003u;
+inline constexpr uint32_t kWmSize = 0x0005u;
+inline constexpr uint32_t kWmSetFocus = 0x0007u;
+inline constexpr uint32_t kWmKillFocus = 0x0008u;
 inline constexpr uint32_t kWmPaint = 0x000Fu;
+inline constexpr uint32_t kWmClose = 0x0010u;
+inline constexpr uint32_t kWmQuit = 0x0012u;
+inline constexpr uint32_t kWmNcCreate = 0x0081u;
+inline constexpr uint32_t kWmNcDestroy = 0x0082u;
+inline constexpr uint32_t kWmNcHitTest = 0x0084u;
+inline constexpr uint32_t kWmKeyDown = 0x0100u;
+inline constexpr uint32_t kWmKeyUp = 0x0101u;
+inline constexpr uint32_t kWmChar = 0x0102u;
+inline constexpr uint32_t kWmImeStartComposition = 0x010Du;
+inline constexpr uint32_t kWmImeEndComposition = 0x010Eu;
+inline constexpr uint32_t kWmImeComposition = 0x010Fu;
 inline constexpr uint32_t kWmTimer = 0x0113u;
 inline constexpr uint32_t kWmMouseMove = 0x0200u;
+inline constexpr uint32_t kWmLButtonDown = 0x0201u;
+inline constexpr uint32_t kWmLButtonUp = 0x0202u;
+inline constexpr uint32_t kWmLButtonDblClk = 0x0203u;
+inline constexpr uint32_t kWmRButtonDown = 0x0204u;
+inline constexpr uint32_t kWmRButtonUp = 0x0205u;
+inline constexpr uint32_t kWmMButtonDown = 0x0207u;
+inline constexpr uint32_t kWmMButtonUp = 0x0208u;
+inline constexpr uint32_t kWmMouseWheel = 0x020Au;
+inline constexpr uint32_t kWmMouseHWheel = 0x020Eu;
+inline constexpr uint32_t kWmPointerUpdate = 0x0245u;
+inline constexpr uint32_t kWmPointerDown = 0x0246u;
+inline constexpr uint32_t kWmPointerUp = 0x0247u;
+inline constexpr uint32_t kWmDpiChanged = 0x02E0u;
+
+// Get/SetWindowLongPtr indices
+inline constexpr int32_t kGwlpWndProc = -4;
+inline constexpr int32_t kGwlpUserData = -21;
+inline constexpr int32_t kGwlStyle = -16;
+inline constexpr int32_t kGwlExStyle = -20;
+
+// System metrics
+inline constexpr int32_t kSmCxScreen = 0;
+inline constexpr int32_t kSmCyScreen = 1;
+
+// Synthetic HLE WndProc sentinel VA (low-39-bit reserved range for built-in HLE procs)
+inline constexpr uint64_t kHleDefWindowProcRip = 0x000000007F000010ULL;
+
+// Exact Win64 RECT (16 bytes)
+struct WinRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+static_assert(sizeof(WinRect) == 16);
 
 // Exact Win64 MSG layout (48 bytes)
 struct WinMsg64 {
@@ -35,27 +91,56 @@ struct WinMsg64 {
     int32_t pt_y;     // +0x28
     uint32_t _pad1;   // +0x2C
 };
-
 static_assert(sizeof(WinMsg64) == 48);
 
+struct QueuedWinMsg {
+    WinMsg64 msg{};
+    uint64_t extra_info = 0; // Carries MI_WP_SIGNATURE for GetMessageExtraInfo()
+};
+
 struct SentMessagePacket {
-    uint64_t hwnd;
-    uint32_t msg;
-    uint64_t wparam;
-    int64_t lparam;
+    uint64_t hwnd = 0;
+    uint32_t msg = 0;
+    uint64_t wparam = 0;
+    int64_t lparam = 0;
     std::mutex done_mu;
     std::condition_variable done_cv;
     bool completed = false;
     int64_t result = 0;
 };
 
+struct WindowClassEntry {
+    std::u16string class_name_lower;
+    uint64_t wndproc_rip = kHleDefWindowProcRip;
+    uint32_t style = 0;
+    uint64_t hbr_background = 0;
+    uint64_t hcursor = 0;
+};
+
+struct WindowTimer {
+    uint64_t hwnd = 0;
+    uint64_t timer_id = 0;
+    uint32_t owner_tid = 0;
+    uint32_t interval_ms = 16;
+    uint64_t timer_proc_rip = 0;
+    std::chrono::steady_clock::time_point next_fire;
+};
+
 struct WindowObject {
     uint64_t hwnd = 0;
     uint32_t owner_tid = 0;
-    uint64_t wndproc_rip = 0;
+    uint64_t wndproc_rip = kHleDefWindowProcRip;
     uint64_t parent_hwnd = 0;
+    std::vector<uint64_t> children;
+    std::u16string class_name;
+    std::u16string title;
+    uint32_t style = 0;
+    uint32_t ex_style = 0;
+    int64_t user_data = 0;
     bool visible = false;
+    bool destroyed = false;
     bool needs_paint = false;
+    WinRect dirty_rect{0, 0, 0, 0};
     int32_t x = 0, y = 0, w = 0, h = 0;
 };
 
@@ -63,12 +148,19 @@ struct ThreadMessageQueue {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::shared_ptr<SentMessagePacket>> sent_queue;
-    std::deque<WinMsg64> posted_queue;
+    std::deque<QueuedWinMsg> posted_queue;
     bool quit_posted = false;
     int32_t quit_code = 0;
 
     void wake() { cv.notify_all(); }
 };
+
+// Implemented in agdk_stylus_bridge.cpp / user32_wm.cpp
+extern thread_local uint64_t t_last_msg_extra_info;
+extern uint64_t hle_GetMessageExtraInfo() noexcept;
+
+// Native C++ handler hook (optional override for unit tests and HLE built-in window classes)
+using NativeWndProcFn = int64_t (*)(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);
 
 class WindowManager {
 public:
@@ -77,6 +169,64 @@ public:
         return inst;
     }
 
+    // Event-driven wakeup callback (Route B: wakes host compositor ONLY on dirty/input; 0% idle CPU)
+    void set_present_wakeup_callback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        present_wakeup_cb_ = std::move(cb);
+    }
+
+    void set_desktop_metrics(int32_t logical_w, int32_t logical_h, float dpi_scale) noexcept {
+        desktop_w_.store(logical_w > 0 ? logical_w : 1920, std::memory_order_relaxed);
+        desktop_h_.store(logical_h > 0 ? logical_h : 1080, std::memory_order_relaxed);
+        dpi_scale_.store(dpi_scale > 0.1f ? dpi_scale : 1.0f, std::memory_order_relaxed);
+    }
+
+    int32_t get_system_metrics(int32_t index) const noexcept {
+        switch (index) {
+        case kSmCxScreen: return desktop_w_.load(std::memory_order_relaxed);
+        case kSmCyScreen: return desktop_h_.load(std::memory_order_relaxed);
+        default: return 0;
+        }
+    }
+
+    uint32_t get_dpi() const noexcept {
+        return static_cast<uint32_t>(96.0f * dpi_scale_.load(std::memory_order_relaxed) + 0.5f);
+    }
+
+    float dpi_scale() const noexcept { return dpi_scale_.load(std::memory_order_relaxed); }
+
+    // Register a host-side C++ WndProc under a synthetic low-39-bit RIP for tests / built-in classes.
+    uint64_t register_native_wndproc(NativeWndProcFn fn);
+
+    uint16_t register_class_w(const char16_t* class_name, uint64_t wndproc_rip, uint32_t style = 0);
+    uint64_t create_window_ex_w(uint32_t ex_style, const char16_t* class_name, const char16_t* title,
+                                uint32_t style, int32_t x, int32_t y, int32_t w, int32_t h,
+                                uint64_t parent_hwnd, int64_t create_param = 0);
+    bool destroy_window(uint64_t hwnd);
+    bool show_window(uint64_t hwnd, int32_t cmd_show);
+    bool invalidate_rect(uint64_t hwnd, const WinRect* rect);
+    bool validate_rect(uint64_t hwnd, const WinRect* rect);
+    bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
+    bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
+
+    int64_t set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64_t new_val);
+    int64_t get_window_long_ptr_w(uint64_t hwnd, int32_t index) const;
+    int64_t call_window_proc_w(uint64_t prev_proc_rip, uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);
+    int64_t def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);
+
+    uint64_t set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elapse_ms, uint64_t timer_proc_rip = 0);
+    bool kill_timer(uint64_t hwnd, uint64_t timer_id);
+
+    uint64_t set_focus(uint64_t hwnd);
+    uint64_t get_focus() const noexcept { return focus_hwnd_.load(std::memory_order_acquire); }
+    uint64_t set_capture(uint64_t hwnd);
+    bool release_capture();
+    uint64_t get_capture() const noexcept { return capture_hwnd_.load(std::memory_order_acquire); }
+    uint64_t hit_test_window(int32_t logical_x, int32_t logical_y) const;
+    uint32_t get_window_owner_tid(uint64_t hwnd) const;
+
+    void post_quit_message(int32_t exit_code);
+
     std::shared_ptr<ThreadMessageQueue> get_or_create_queue(uint32_t tid) {
         std::lock_guard<std::mutex> lk(mu_);
         auto& q = queues_[tid];
@@ -84,6 +234,7 @@ public:
         return q;
     }
 
+    // Priority 1: drain all cross-thread SendMessageW packets without holding locks across Guest calls.
     void drain_sent_messages(ThreadMessageQueue& q) {
         for (;;) {
             std::shared_ptr<SentMessagePacket> pkt;
@@ -103,6 +254,7 @@ public:
         }
     }
 
+    // Arbitrary-depth same-thread reentrant + cross-thread deadlock-free SendMessageW.
     int64_t send_message(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
         uint32_t target_tid = 0;
         {
@@ -135,43 +287,66 @@ public:
         }
     }
 
-    void post_message(uint32_t target_tid, const WinMsg64& msg) {
+    // Asynchronous post with WM_MOUSEMOVE tail coalescing and MI_WP_SIGNATURE propagation.
+    void post_message(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0) {
         auto q = get_or_create_queue(target_tid);
         {
             std::lock_guard<std::mutex> lk(q->mu);
             if (msg.message == kWmMouseMove && !q->posted_queue.empty() &&
-                q->posted_queue.back().message == kWmMouseMove && q->posted_queue.back().hwnd == msg.hwnd) {
-                q->posted_queue.back() = msg;
+                q->posted_queue.back().msg.message == kWmMouseMove &&
+                q->posted_queue.back().msg.hwnd == msg.hwnd &&
+                q->posted_queue.back().extra_info == extra_info) {
+                q->posted_queue.back().msg = msg;
             } else {
-                q->posted_queue.push_back(msg);
+                q->posted_queue.push_back(QueuedWinMsg{msg, extra_info});
             }
         }
         q->wake();
     }
 
+    bool post_message_hwnd(uint64_t hwnd, uint32_t message, uint64_t wp, int64_t lp, uint64_t extra_info = 0) {
+        const uint32_t tid = get_window_owner_tid(hwnd);
+        if (tid == 0) return false;
+        WinMsg64 m{};
+        m.hwnd = hwnd;
+        m.message = message;
+        m.wParam = wp;
+        m.lParam = lp;
+        post_message(tid, m, extra_info);
+        return true;
+    }
+
+    // 4-level priority message pump (GetMessageW / PeekMessageW)
     bool fetch_message(WinMsg64* out_msg, uint64_t filter_hwnd, uint32_t min_msg, uint32_t max_msg,
                        bool blocking, bool remove_msg) {
         auto q = get_or_create_queue(current_guest_tid());
         for (;;) {
+            // Level 1: cross-thread synchronous SentMessage packets
             drain_sent_messages(*q);
             {
                 std::lock_guard<std::mutex> lk(q->mu);
+                // Level 2: asynchronously posted & input messages
                 for (auto it = q->posted_queue.begin(); it != q->posted_queue.end(); ++it) {
-                    if (matches_filter(*it, filter_hwnd, min_msg, max_msg)) {
-                        *out_msg = *it;
+                    if (matches_filter(it->msg, filter_hwnd, min_msg, max_msg)) {
+                        *out_msg = it->msg;
+                        t_last_msg_extra_info = it->extra_info;
                         if (remove_msg) q->posted_queue.erase(it);
                         return true;
                     }
                 }
+                // Level 3: WM_QUIT once posted_queue is drained
                 if (q->quit_posted) {
                     std::memset(out_msg, 0, sizeof(*out_msg));
                     out_msg->message = kWmQuit;
                     out_msg->wParam = static_cast<uint64_t>(q->quit_code);
+                    t_last_msg_extra_info = 0;
                     if (remove_msg) q->quit_posted = false;
                     return true;
                 }
             }
+            // Level 4: synthesized WM_PAINT and monotonic WM_TIMER
             if (try_synthesize_paint_or_timer(current_guest_tid(), filter_hwnd, min_msg, max_msg, out_msg)) {
+                t_last_msg_extra_info = 0;
                 return true;
             }
             if (!blocking) return false;
@@ -182,18 +357,14 @@ public:
         }
     }
 
-    int64_t dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-        uint64_t proc_rip = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            auto it = windows_.find(hwnd);
-            if (it == windows_.end()) return 0;
-            proc_rip = it->second->wndproc_rip;
-        }
-        if (proc_rip == 0) return 0;
-        return static_cast<int64_t>(
-            call_guest_from_host(proc_rip, hwnd, msg, wp, static_cast<uint64_t>(lp)));
+    int64_t dispatch_message(const WinMsg64& msg) {
+        if (msg.hwnd == 0) return 0;
+        return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
     }
+
+    int64_t dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);
+
+    void reset_for_tests();
 
 private:
     static bool matches_filter(const WinMsg64& m, uint64_t f_hwnd, uint32_t lo, uint32_t hi) noexcept {
@@ -203,10 +374,52 @@ private:
     }
 
     bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi, WinMsg64* out);
+    void notify_compositor_unlocked();
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    uint64_t next_hwnd_ = 0x0000000000010010ULL;
+    uint16_t next_atom_ = 0xC001u;
+    uint64_t next_native_proc_rip_ = 0x000000007F001000ULL;
+    uint64_t next_timer_id_ = 1ULL;
+    std::atomic<int32_t> desktop_w_{1920};
+    std::atomic<int32_t> desktop_h_{1080};
+    std::atomic<float> dpi_scale_{1.0f};
+    std::atomic<uint64_t> focus_hwnd_{0};
+    std::atomic<uint64_t> capture_hwnd_{0};
+    std::unordered_map<std::u16string, WindowClassEntry> classes_;
     std::unordered_map<uint64_t, std::shared_ptr<WindowObject>> windows_;
+    std::vector<uint64_t> z_order_; // back = topmost
+    std::vector<WindowTimer> timers_;
+    std::unordered_map<uint64_t, NativeWndProcFn> native_procs_;
     std::unordered_map<uint32_t, std::shared_ptr<ThreadMessageQueue>> queues_;
+    std::function<void()> present_wakeup_cb_;
 };
+
+// Lightweight dwmapi.dll HLE stubs (WP2.1: desktop composition queries never crash or return bogus handles)
+inline int32_t hle_DwmIsCompositionEnabled(int32_t* out_enabled) noexcept {
+    if (!out_enabled) return static_cast<int32_t>(0x80070057u); // E_INVALIDARG
+    *out_enabled = 1; // Win10+ DWM composition is always enabled
+    return 0;         // S_OK
+}
+
+inline int32_t hle_DwmGetWindowAttribute(uint64_t hwnd, uint32_t attr, void* out_buf, uint32_t cb) noexcept {
+    if (!out_buf || cb == 0) return static_cast<int32_t>(0x80070057u);
+    if (attr == 9u /*DWMWA_EXTENDED_FRAME_BOUNDS*/ && cb >= sizeof(WinRect)) {
+        WinRect r{};
+        if (WindowManager::instance().get_window_rect(hwnd, &r)) {
+            std::memcpy(out_buf, &r, sizeof(r));
+            return 0;
+        }
+    }
+    std::memset(out_buf, 0, cb);
+    return 0;
+}
+
+inline int32_t hle_DwmSetWindowAttribute(uint64_t /*hwnd*/, uint32_t /*attr*/, const void* /*buf*/,
+                                         uint32_t /*cb*/) noexcept {
+    return 0; // S_OK
+}
+
+inline int32_t hle_DwmFlush() noexcept { return 0; }
 
 } // namespace recomp::gui

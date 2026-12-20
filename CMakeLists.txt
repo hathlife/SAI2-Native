@@ -114,4 +114,7 @@ endif()
 if(RECOMP_BUILD_TESTS)
     add_executable(eh_tests tests/eh_tests.cpp)
     target_link_libraries(eh_tests PRIVATE recomp_runtime_core)
+
+    add_executable(gui_p2a_tests tests/gui_p2a_tests.cpp)
+    target_link_libraries(gui_p2a_tests PRIVATE recomp_runtime_core)
 endif()

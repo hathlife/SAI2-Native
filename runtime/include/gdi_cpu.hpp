@@ -1,0 +1,202 @@
+#pragma once
+
+#include "guest_heap.hpp"
+#include "recomp_helpers.hpp"
+#include "user32_queue.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace recomp::gui {
+
+// Win32 GDI ROP3 codes
+inline constexpr uint32_t kRopSrcCopy = 0x00CC0020u;
+inline constexpr uint32_t kRopSrcInvert = 0x00660046u;
+inline constexpr uint32_t kRopPatCopy = 0x00F00021u;
+inline constexpr uint32_t kRopPatInvert = 0x005A0049u;
+inline constexpr uint32_t kRopDstInvert = 0x00550009u;
+inline constexpr uint32_t kRopBlackness = 0x00000042u;
+inline constexpr uint32_t kRopWhiteness = 0x00FF0062u;
+
+// Win32 ROP2 codes
+inline constexpr int32_t kR2CopyPen = 13;
+inline constexpr int32_t kR2XorPen = 7;
+inline constexpr int32_t kR2Not = 6;
+
+// Win32 BkMode
+inline constexpr int32_t kBkTransparent = 1;
+inline constexpr int32_t kBkOpaque = 2;
+
+// Exact Win32 BITMAPINFOHEADER (40 bytes)
+struct BitmapInfoHeader {
+    uint32_t biSize;
+    int32_t biWidth;
+    int32_t biHeight; // < 0 top-down (zero-copy BGRA8), > 0 bottom-up (row-flip sync)
+    uint16_t biPlanes;
+    uint16_t biBitCount;
+    uint32_t biCompression;
+    uint32_t biSizeImage;
+    int32_t biXPelsPerMeter;
+    int32_t biYPelsPerMeter;
+    uint32_t biClrUsed;
+    uint32_t biClrImportant;
+};
+static_assert(sizeof(BitmapInfoHeader) == 40);
+
+// Exact Win32 PAINTSTRUCT (72 bytes on x64)
+struct PaintStruct64 {
+    uint64_t hdc;
+    int32_t fErase;
+    WinRect rcPaint;
+    int32_t fRestore;
+    int32_t fIncUpdate;
+    uint8_t rgbReserved[32];
+    uint32_t _pad0;
+};
+static_assert(sizeof(PaintStruct64) == 72);
+
+enum class GdiObjKind : uint8_t { Bitmap, Brush, Pen, Font };
+
+struct GdiObject {
+    uint64_t handle = 0;
+    GdiObjKind kind = GdiObjKind::Bitmap;
+
+    // Brush / Pen properties (Win32 COLORREF = 0x00BBGGRR)
+    uint32_t colorref = 0;
+    int32_t pen_width = 1;
+    int32_t pen_style = 0;
+
+    // Font properties
+    std::string font_family_utf8;
+    int32_t font_height_px = 16;
+    int32_t font_weight = 400;
+    bool font_italic = false;
+
+    // DIBSection / Bitmap properties (guest_bits MUST satisfy (va >> 39) == 0!)
+    int32_t width = 0;
+    int32_t height = 0; // Always positive magnitude
+    bool top_down = true;
+    int32_t stride_bytes = 0;
+    uint8_t* guest_bits = nullptr;     // Low-39-bit no-TBI Guest-visible pixel buffer
+    std::vector<uint8_t> topdown_mirror; // Used ONLY when !top_down (biHeight > 0)
+    bool guest_dirty = false;
+    bool compositor_dirty = false;
+
+    uint8_t* topdown_pixels() noexcept {
+        return top_down ? guest_bits : (topdown_mirror.empty() ? nullptr : topdown_mirror.data());
+    }
+    const uint8_t* topdown_pixels() const noexcept {
+        return top_down ? guest_bits : (topdown_mirror.empty() ? nullptr : topdown_mirror.data());
+    }
+    void sync_guest_to_compositor() noexcept;
+    void sync_compositor_to_guest() noexcept;
+};
+
+struct GdiDcState {
+    uint64_t selected_bitmap = 0;
+    uint64_t selected_brush = 0;
+    uint64_t selected_pen = 0;
+    uint64_t selected_font = 0;
+    uint32_t bk_color = 0x00FFFFFFu;
+    uint32_t text_color = 0x00000000u;
+    int32_t bk_mode = kBkOpaque;
+    int32_t rop2 = kR2CopyPen;
+    int32_t viewport_org_x = 0;
+    int32_t viewport_org_y = 0;
+    int32_t cursor_x = 0;
+    int32_t cursor_y = 0;
+};
+
+struct GdiDc {
+    uint64_t hdc = 0;
+    uint64_t hwnd = 0; // Non-zero for window DCs, 0 for memory DCs
+    GdiDcState state{};
+    std::vector<GdiDcState> saved_states;
+};
+
+// Convert Win32 COLORREF (0x00BBGGRR) -> BGRA8 little-endian uint32_t (0xFFRRGGBB in mem: B, G, R, A)
+inline constexpr uint32_t colorref_to_bgra(uint32_t colorref) noexcept {
+    const uint32_t r = (colorref >> 0) & 0xFFu;
+    const uint32_t g = (colorref >> 8) & 0xFFu;
+    const uint32_t b = (colorref >> 16) & 0xFFu;
+    return (0xFFu << 24) | (r << 16) | (g << 8) | b;
+}
+
+class GdiManager {
+public:
+    static GdiManager& instance() {
+        static GdiManager inst;
+        return inst;
+    }
+
+    uint64_t create_compatible_dc(uint64_t ref_hdc = 0);
+    uint64_t get_dc(uint64_t hwnd);
+    bool release_dc(uint64_t hwnd, uint64_t hdc);
+    bool delete_dc(uint64_t hdc);
+
+    uint64_t begin_paint(uint64_t hwnd, PaintStruct64* out_ps);
+    bool end_paint(uint64_t hwnd, const PaintStruct64* ps);
+
+    int32_t save_dc(uint64_t hdc);
+    bool restore_dc(uint64_t hdc, int32_t saved_dc);
+
+    uint64_t create_solid_brush(uint32_t colorref);
+    uint64_t create_pen(int32_t style, int32_t width, uint32_t colorref);
+    uint64_t create_font_w(int32_t height_px, int32_t weight, bool italic, const char16_t* face_name);
+    uint64_t create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits);
+
+    uint64_t select_object(uint64_t hdc, uint64_t hobj);
+    bool delete_object(uint64_t hobj);
+
+    void set_bk_color(uint64_t hdc, uint32_t colorref);
+    void set_text_color(uint64_t hdc, uint32_t colorref);
+    void set_bk_mode(uint64_t hdc, int32_t mode);
+    void set_rop2(uint64_t hdc, int32_t rop2);
+    void set_viewport_org(uint64_t hdc, int32_t x, int32_t y);
+
+    bool fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush);
+    bool rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t right, int32_t bottom);
+    bool move_to_ex(uint64_t hdc, int32_t x, int32_t y);
+    bool line_to(uint64_t hdc, int32_t x, int32_t y);
+    bool bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, int32_t h,
+                 uint64_t src_hdc, int32_t sx, int32_t sy, uint32_t rop);
+    bool gdi_flush(uint64_t hbitmap = 0);
+
+    // Text metrics + SFNT raw table reader (delegates to FontRegistry)
+    bool get_text_extent_point32_w(uint64_t hdc, const char16_t* text, int32_t count, int32_t* out_cx, int32_t* out_cy);
+    bool ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16_t* text, int32_t count, const int32_t* lp_dx);
+    uint32_t get_font_data(uint64_t hdc, uint32_t table_tag, uint32_t offset, void* out_buf, uint32_t buf_size);
+
+    // Accessor for tests & compositor inspection
+    std::shared_ptr<GdiObject> get_object(uint64_t hobj) const;
+    std::shared_ptr<GdiObject> get_window_surface(uint64_t hwnd);
+
+    void reset_for_tests();
+
+private:
+    std::shared_ptr<GdiObject> resolve_dc_bitmap_locked(const GdiDc& dc);
+    uint64_t alloc_handle_locked() noexcept {
+        const uint64_t h = next_handle_;
+        next_handle_ += 4ULL;
+        return h;
+    }
+
+    mutable std::mutex mu_;
+    uint64_t next_handle_ = 0x0000000020000100ULL;
+    std::unordered_map<uint64_t, std::shared_ptr<GdiDc>> dcs_;
+    std::unordered_map<uint64_t, std::shared_ptr<GdiObject>> objs_;
+    std::unordered_map<uint64_t, uint64_t> hwnd_surfaces_; // hwnd -> HBITMAP
+};
+
+// Lightweight GDI32!GetICMProfileW + mscms.dll stubs (WP2.2: SAI 2 color profile path queries)
+bool hle_GetICMProfileW(uint64_t hdc, uint32_t* inout_chars, char16_t* out_path);
+uint64_t hle_mscms_OpenColorProfileW(const void* profile_desc, uint32_t desired_access,
+                                     uint32_t share_mode, uint32_t creation_mode);
+bool hle_mscms_CloseColorProfile(uint64_t hprofile);
+bool hle_mscms_GetStandardColorSpaceProfileW(uint32_t id, char16_t* out_path, uint32_t* inout_bytes);
+
+} // namespace recomp::gui

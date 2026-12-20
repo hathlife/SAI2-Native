@@ -8,60 +8,60 @@ import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.InputMethodManager
 
 /**
- * Lightweight Android InputConnection -> Win32 IMM32 bridge (WP2.5).
+ * Lightweight Android InputConnection -> Win32 IMM32 bridge (WP2.4 / Appendix B.3.1).
  *
- * Replaces AGDK GameTextInput so desktop Win32 text fields (layer rename, brush size,
- * save dialogs) receive direct WM_IME_COMPOSITION / WM_CHAR events without fullscreen
- * Android extract editors obscuring the canvas.
+ * Uses `fullEditor = false` to disable Android's full-document Editable snapshot model
+ * (avoiding GameTextInput's Chinese IME duplication/cursor drift bugs on large Win32 documents).
  */
 class Win32InputConnection(
     private val hostView: View,
-) : BaseInputConnection(hostView, true) {
+) : BaseInputConnection(hostView, false) {
 
     interface NativeImeListener {
+        fun onSetComposingText(text: String, cursorPos: Int)
         fun onCommitText(text: String)
-        fun onComposingText(text: String, cursorPos: Int)
         fun onFinishComposing()
-        fun onBackspace(count: Int)
+        fun onDeleteSurrounding(beforeLength: Int, afterLength: Int)
+        fun onHardwareKeyEvent(event: KeyEvent)
     }
 
     var listener: NativeImeListener? = null
+
+    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+        listener?.onSetComposingText(text?.toString().orEmpty(), newCursorPosition)
+        return true
+    }
 
     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
         val str = text?.toString().orEmpty()
         if (str.isNotEmpty()) {
             listener?.onCommitText(str)
         }
-        return super.commitText(text, newCursorPosition)
-    }
-
-    override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-        listener?.onComposingText(text?.toString().orEmpty(), newCursorPosition)
-        return super.setComposingText(text, newCursorPosition)
+        return true
     }
 
     override fun finishComposingText(): Boolean {
         listener?.onFinishComposing()
-        return super.finishComposingText()
+        return true
     }
 
     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-        if (beforeLength > 0) {
-            listener?.onBackspace(beforeLength)
+        if (beforeLength > 0 || afterLength > 0) {
+            listener?.onDeleteSurrounding(beforeLength.coerceAtLeast(0), afterLength.coerceAtLeast(0))
         }
-        return super.deleteSurroundingText(beforeLength, afterLength)
+        return true
     }
 
     override fun sendKeyEvent(event: KeyEvent?): Boolean {
-        if (event != null && event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) {
-            listener?.onBackspace(1)
+        if (event != null) {
+            listener?.onHardwareKeyEvent(event)
         }
-        return super.sendKeyEvent(event)
+        return true
     }
 
     /**
-     * Reports the Win32 logical caret rectangle so the Android floating IME candidate bar
-     * tracks the active SAI 2 text input box.
+     * Reports Win32 logical caret coordinates (scaled to SurfaceView physical pixels)
+     * so Android's floating IME candidate bar tracks the active text field.
      */
     fun updateCaretAnchor(leftPx: Float, topPx: Float, bottomPx: Float) {
         val imm = hostView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
