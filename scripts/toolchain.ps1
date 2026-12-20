@@ -196,6 +196,11 @@ function Resolve-Sai2Toolchain {
         (& $pickCfg 'TargetPeFile'),
         $env:SAI2_TARGET_PE
     )
+    $wineSrcDir = Find-FirstExistingPath @(
+        (& $pickCfg 'WineSrcDir'),
+        $env:WINE_SRC_DIR,
+        (Join-Path $parentDir 'wine')
+    )
 
     $pyModules = [ordered]@{}
     foreach ($mod in @('capstone', 'pefile', 'unicorn')) {
@@ -226,6 +231,18 @@ function Resolve-Sai2Toolchain {
         if ($LASTEXITCODE -eq 0 -and $shaOut) { $gitSha = "$shaOut".Trim() }
         $brOut = & $gitExe -C $RepoRoot -c core.fsmonitor=false rev-parse --abbrev-ref HEAD 2>$null
         if ($LASTEXITCODE -eq 0 -and $brOut) { $gitBranch = "$brOut".Trim() }
+        $ErrorActionPreference = $prev
+    }
+
+    $wineGitRef = $null
+    $wineGitSha = $null
+    if ($gitExe -and $wineSrcDir -and (Test-Path -LiteralPath (Join-Path $wineSrcDir '.git'))) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $wTag = & $gitExe -C $wineSrcDir -c core.fsmonitor=false describe --tags --exact-match 2>$null
+        if ($LASTEXITCODE -eq 0 -and $wTag) { $wineGitRef = "$wTag".Trim() }
+        $wSha = & $gitExe -C $wineSrcDir -c core.fsmonitor=false rev-parse --short HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $wSha) { $wineGitSha = "$wSha".Trim() }
         $ErrorActionPreference = $prev
     }
 
@@ -261,6 +278,9 @@ function Resolve-Sai2Toolchain {
         PythonExe        = $pythonExe
         PythonModules    = $pyModules
         AdbExe           = $adbExe
+        WineSrcDir       = $wineSrcDir
+        WineGitRef       = $wineGitRef
+        WineGitSha       = $wineGitSha
         TargetPeFile     = $targetPeFile
         GitExe           = $gitExe
     }

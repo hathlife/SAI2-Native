@@ -88,7 +88,8 @@ function Invoke-Doctor {
         [PSCustomObject]@{ Component = 'CMake'; Required = 'P0'; Status = $(if ($tc.CmakeExe) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.CmakeExe) { (Get-ToolVersionLine $tc.CmakeExe @('--version')) } else { 'Install CMake 3.22+' }) },
         [PSCustomObject]@{ Component = 'Ninja'; Required = 'P0 (WP0.1 / WP4.4)'; Status = $(if ($tc.NinjaExe) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.NinjaExe) { (Get-ToolVersionLine $tc.NinjaExe @('--version')) } else { 'Install ninja.exe into PATH or tools\ninja\' }) },
         [PSCustomObject]@{ Component = 'ccache'; Required = 'Optional (P0/P4)'; Status = $(if ($tc.CcacheExe) { 'READY' } else { 'OPTIONAL' }); Detail = $(if ($tc.CcacheExe) { (Get-ToolVersionLine $tc.CcacheExe @('--version')) } else { 'Install ccache.exe for fast incremental rebuilds' }) },
-        [PSCustomObject]@{ Component = 'adb'; Required = 'P0 (device gate)'; Status = $(if ($tc.AdbExe) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.AdbExe) { (Get-ToolVersionLine $tc.AdbExe @('version')) } else { 'Missing platform-tools\adb.exe' }) }
+        [PSCustomObject]@{ Component = 'adb'; Required = 'P0 (device gate)'; Status = $(if ($tc.AdbExe) { 'READY' } else { 'MISSING' }); Detail = $(if ($tc.AdbExe) { (Get-ToolVersionLine $tc.AdbExe @('version')) } else { 'Missing platform-tools\adb.exe' }) },
+        [PSCustomObject]@{ Component = 'Wine Source'; Required = 'P0/D-03 (Wine PE)'; Status = $(if ($tc.WineSrcDir -and $tc.WineGitRef -eq 'wine-12.0-rc3') { 'READY' } elseif ($tc.WineSrcDir) { 'WARN' } else { 'MISSING' }); Detail = $(if ($tc.WineSrcDir) { "$($tc.WineGitRef) @ $($tc.WineGitSha) (expected wine-12.0-rc3)" } else { 'Shallow-clone wine-mirror/wine tag wine-12.0-rc3 to ..\wine or set WINE_SRC_DIR' }) }
     )
 
     Write-Host "=== SAI2-Native P0 Windows x64 Toolchain Preflight ===" -ForegroundColor Yellow

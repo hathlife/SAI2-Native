@@ -13,5 +13,6 @@
     CcacheBin      = '' # path to ccache.exe
     PythonExe      = '' # path to python.exe
     AdbExe         = '' # defaults to <AndroidSdkRoot>\platform-tools\adb.exe
+    WineSrcDir     = '' # optional Wine checkout pinned to wine-12.0-rc3 (defaults to $env:WINE_SRC_DIR or ..\wine)
     TargetPeFile   = '' # optional path to target x64 PE (e.g. sai2.exe) for dynamic versionName extraction
 }

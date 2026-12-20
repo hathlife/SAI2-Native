@@ -6,6 +6,7 @@
   "android": {
     "applicationId": "jp.systemax.painttool.sai2",
     "appLabel": "PaintTool SAI Ver.2",
+    "shellRoute": "route_b_agdk_game_activity",
     "minSdk": 29,
     "targetSdk": 34,
     "versionNameSource": "pe_product_version",
@@ -23,6 +24,9 @@
   },
   "runtime": {
     "wineBuildPipeline": "controlled_llvm_with_metadata_sidecar",
+    "wineUpstreamRepo": "https://github.com/wine-mirror/wine.git",
+    "wineTag": "wine-12.0-rc3",
+    "wineCommit": "c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32",
     "recompiledWineDlls": [
       "ucrtbase.dll",
       "shlwapi.dll",
@@ -71,6 +75,7 @@
       "zh-tw"
     ],
     "localizationMode": "lpk_rdata_patch_and_ini_hle",
+    "lpkSourceStage": "build_time_extract_from_local_userenv_dll_testing_only",
     "codePages": [
       65001,
       1252,
