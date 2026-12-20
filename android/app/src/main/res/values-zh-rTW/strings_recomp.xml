@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recomp_hud_title">SAI2-Native</string>
+    <string name="recomp_hud_eraser">橡皮擦</string>
+    <string name="recomp_hud_clear">清空</string>
+    <string name="recomp_hud_ime">輸入法</string>
+    <string name="recomp_hud_open">開啟</string>
+    <string name="recomp_hud_save">儲存 .sai2</string>
+    <string name="recomp_hud_locale">語言: %1$s</string>
+    <string name="recomp_hud_diag">診斷</string>
+    <string name="recomp_diag_title">SAI2-Native 執行階段診斷</string>
+    <string name="recomp_dialog_ok">確定</string>
+    <string name="recomp_toast_opened">已開啟: %1$s</string>
+    <string name="recomp_toast_saved">已儲存: %1$s</string>
+</resources>

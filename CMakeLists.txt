@@ -67,6 +67,7 @@ if(EXISTS "${TARGET_APP_DIR}/overrides.cpp")
 endif()
 
 if(ANDROID)
+    list(APPEND RECOMP_RUNTIME_CORE_SRCS runtime/src/core/android_jni_bridge.cpp)
     add_library(recomp_runtime_core SHARED ${RECOMP_RUNTIME_CORE_SRCS})
 else()
     add_library(recomp_runtime_core STATIC ${RECOMP_RUNTIME_CORE_SRCS})

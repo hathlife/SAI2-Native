@@ -134,7 +134,23 @@ class SafDialogBridge(private val activity: Activity) {
         cb?.invoke(shadowWinPath)
     }
 
-    // WP2.6 JNI entry points backed by runtime/src/dialog/saf_lease_table.cpp
-    private external fun stageUriToShadowFile(uri: Uri, displayName: String): String?
-    private external fun registerEmptySaveShadow(uri: Uri, displayName: String): String?
+    // End-to-end SAF staging backed by runtime/src/dialog/saf_lease_table.cpp via RecompNativeBridge
+    private fun stageUriToShadowFile(uri: Uri, displayName: String): String? {
+        if (!RecompNativeBridge.loaded) return null
+        val bytes = try {
+            activity.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+        } catch (_: Exception) {
+            return null
+        }
+        val winPath = RecompNativeBridge.nativeLoadCanvasFromSafBytes(uri.toString(), displayName, bytes)
+        return winPath.ifEmpty { null }
+    }
+
+    private fun registerEmptySaveShadow(uri: Uri, displayName: String): String? {
+        if (!RecompNativeBridge.loaded) return null
+        val shadowHostPath = RecompNativeBridge.nativeSaveCanvasToSafLease(uri.toString(), displayName)
+        if (shadowHostPath.isEmpty()) return null
+        val flushed = flushShadowFileToUri(uri.toString(), shadowHostPath)
+        return if (flushed) displayName else null
+    }
 }

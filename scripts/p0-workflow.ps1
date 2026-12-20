@@ -6,6 +6,7 @@
 #   powershell -File scripts/p0-workflow.ps1 -Action resolve-app-meta -TargetApp sai2 -PeFile <path-to-sai2.exe>
 #   powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -Offline
 #   powershell -File scripts/p0-workflow.ps1 -Action android-kotlin -TargetApp sai2 -PeFile <path-to-sai2.exe> -Offline
+#   powershell -File scripts/p0-workflow.ps1 -Action build-debug-apk -TargetApp sai2 -Offline
 #   powershell -File scripts/p0-workflow.ps1 -Action p0-probe-build
 #   powershell -File scripts/p0-workflow.ps1 -Action verify-simd
 #   powershell -File scripts/p0-workflow.ps1 -Action disasm-hotspot -Binary build/bench_sai2_arm64 -Symbol f_00001000
@@ -13,7 +14,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('doctor', 'resolve-app-meta', 'android-kotlin', 'p0-probe-build', 'verify-simd', 'verify-eh', 'disasm-hotspot', 'symbolize')]
+    [ValidateSet('doctor', 'resolve-app-meta', 'android-kotlin', 'build-debug-apk', 'p0-probe-build', 'verify-simd', 'verify-eh', 'disasm-hotspot', 'symbolize')]
     [string]$Action = 'doctor',
     [switch]$Offline,
     [switch]$FastPmulhrsw,
@@ -400,10 +401,71 @@ function Invoke-Symbolize {
     Invoke-Checked -FilePath $tc.PythonExe -Arguments $symArgs -Label 'Symbolize ARM64 crash log to x64 RVA / Wine source'
 }
 
+function Invoke-BuildDebugApk {
+    if (-not $tc.GradleBat) { throw 'Gradle not found. Set GRADLE_HOME or scripts/toolchain.local.psd1.' }
+    if (-not $tc.AndroidSdkRoot) { throw 'Android SDK not found. Set ANDROID_HOME.' }
+    if (-not $tc.AndroidNdkHome) { throw 'Android NDK not found. Set ANDROID_NDK_HOME.' }
+    if (-not $tc.CmakeExe -or -not $tc.NinjaExe) { throw 'CMake and Ninja are required to build arm64-v8a runtime.' }
+
+    $app = if ([string]::IsNullOrWhiteSpace($TargetApp)) { 'sai2' } else { $TargetApp }
+    $meta = Resolve-TargetAppMeta -AppName $app -OverridePePath $PeFile
+    Write-Host "[META] targetApp=$app applicationId=$($meta.applicationId) versionName=$($meta.versionName) versionCode=$($meta.versionCode)" -ForegroundColor Green
+
+    $nativeBuildDir = Join-Path $tc.RepoRoot 'build\apk-arm64'
+    $jniLibsRoot = Join-Path $tc.RepoRoot 'build\apk-jniLibs'
+    $jniArm64 = Join-Path $jniLibsRoot 'arm64-v8a'
+    New-Item -ItemType Directory -Path $jniArm64 -Force | Out-Null
+
+    $env:ANDROID_NDK_HOME = $tc.AndroidNdkHome
+    $env:CCACHE_DIR = Join-Path $tc.RepoRoot 'build\apk-ccache'
+    $env:CCACHE_SLOPPINESS = 'pch_defines,time_macros,include_file_mtime,include_file_ctime'
+    $env:CCACHE_BASEDIR = $tc.RepoRoot
+
+    $toolchainFile = Join-Path $tc.AndroidNdkHome 'build\cmake\android.toolchain.cmake'
+    Invoke-Checked -FilePath $tc.CmakeExe -Arguments @(
+        '-S', $tc.RepoRoot, '-B', $nativeBuildDir, '-G', 'Ninja',
+        "-DCMAKE_TOOLCHAIN_FILE=$toolchainFile",
+        "-DCMAKE_MAKE_PROGRAM=$($tc.NinjaExe)",
+        "-DPython3_EXECUTABLE=$($tc.PythonExe)",
+        '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-34', '-DANDROID_STL=c++_shared',
+        '-DCMAKE_BUILD_TYPE=RelWithDebInfo', "-DTARGET_APP=$app",
+        '-DRECOMP_BUILD_CLI=OFF', '-DRECOMP_BUILD_TESTS=OFF', '-DRECOMP_STRIP_APK_SO=ON'
+    ) -Label "Configure arm64-v8a native runtime ($app)"
+
+    Invoke-Checked -FilePath $tc.NinjaExe -Arguments @('-C', $nativeBuildDir, 'recomp_runtime_core') -Label 'Build librecomp_runtime_core.so (arm64-v8a)'
+
+    $libcpp = Join-Path $tc.AndroidNdkHome 'toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\aarch64-linux-android\libc++_shared.so'
+    Copy-Item -LiteralPath $libcpp -Destination (Join-Path $jniArm64 'libc++_shared.so') -Force
+    Copy-Item -LiteralPath (Join-Path $nativeBuildDir 'librecomp_runtime_core.so') -Destination (Join-Path $jniArm64 'librecomp_runtime_core.so') -Force
+
+    $env:ANDROID_HOME = $tc.AndroidSdkRoot
+    $env:ANDROID_SDK_ROOT = $tc.AndroidSdkRoot
+    if ($tc.GradleUserHome) { $env:GRADLE_USER_HOME = $tc.GradleUserHome }
+    if ($tc.JavaHome) { $env:JAVA_HOME = $tc.JavaHome }
+
+    $androidDir = Join-Path $tc.RepoRoot 'android'
+    $gArgs = New-Object System.Collections.Generic.List[string]
+    $gArgs.Add('-p'); $gArgs.Add($androidDir)
+    $gArgs.Add("-PtargetApp=$app")
+    $gArgs.Add("-PversionName=$($meta.versionName)")
+    $gArgs.Add("-PversionCode=$($meta.versionCode)")
+    $gArgs.Add("-PprebuiltJniLibsDir=$($jniLibsRoot -replace '\\','/')")
+    $gArgs.Add(':app:assembleDebug')
+    $gArgs.Add('--no-daemon')
+    if ($Offline) { $gArgs.Add('--offline') }
+    Invoke-Checked -FilePath $tc.GradleBat -Arguments ($gArgs.ToArray()) -Label "Gradle assembleDebug ($app)"
+
+    $apkPath = Join-Path $androidDir 'app\build\outputs\apk\debug\app-debug.apk'
+    if (Test-Path -LiteralPath $apkPath) {
+        Write-Host "[OK  ] Signed Debug APK ready: $apkPath ($((Get-Item $apkPath).Length) bytes)" -ForegroundColor Green
+    }
+}
+
 switch ($Action) {
     'doctor'           { Invoke-Doctor }
     'resolve-app-meta' { Invoke-ResolveAppMeta }
     'android-kotlin'   { Invoke-AndroidKotlinCheck }
+    'build-debug-apk'  { Invoke-BuildDebugApk }
     'p0-probe-build'   { Invoke-P0ProbeBuild }
     'verify-simd'      { Invoke-VerifySimd }
     'verify-eh'        { Invoke-VerifyEh }

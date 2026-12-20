@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="recomp_hud_title">SAI2-Native</string>
+    <string name="recomp_hud_eraser">Eraser</string>
+    <string name="recomp_hud_clear">Clear</string>
+    <string name="recomp_hud_ime">IME</string>
+    <string name="recomp_hud_open">Open</string>
+    <string name="recomp_hud_save">Save .sai2</string>
+    <string name="recomp_hud_locale">Lang: %1$s</string>
+    <string name="recomp_hud_diag">Diag</string>
+    <string name="recomp_diag_title">SAI2-Native Runtime Diagnostics</string>
+    <string name="recomp_dialog_ok">OK</string>
+    <string name="recomp_toast_opened">Opened: %1$s</string>
+    <string name="recomp_toast_saved">Saved: %1$s</string>
+</resources>

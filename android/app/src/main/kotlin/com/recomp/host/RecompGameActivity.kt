@@ -1,12 +1,17 @@
 package com.recomp.host
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.Choreographer
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -14,27 +19,37 @@ import android.view.PointerIcon
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import org.ra3native.R
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * WP2.5 Route-B desktop host Activity shell (D-01: Restricted AGDK GameActivity track).
+ * WP2.5 / P4 End-to-End Interactive Route-B desktop host Activity shell (`jp.systemax.painttool.sai2`).
  *
- * Key "de-gamified" desktop behaviors:
- *  1. Event-driven presentation: zero continuous 60/120fps render loop while idle;
- *     `requestPresentFrame()` schedules a single Choreographer callback only when dirty.
- *  2. Custom `Win32InputConnection` (`fullEditor = false`, disabling GameTextInput).
+ * Key desktop behaviors wired directly to `librecomp_runtime_core.so`:
+ *  1. Event-driven `ANativeWindow` presentation from low-39-bit GDI top-down DIB (0% idle CPU spin).
+ *  2. Custom `Win32InputConnection` (`fullEditor = false`, disabling GameTextInput) -> native `ImeBridge`.
  *  3. Edge-gesture exclusion for stylus strokes (`systemGestureExclusionRects`, API 29+).
- *  4. Mouse right-click / stylus secondary button suppression against Android KEYCODE_BACK,
- *     plus physical mouse hover, wheel (`AXIS_VSCROLL`/`AXIS_HSCROLL`), and `PointerIcon`.
- *  5. `LocaleShellController` with live `hudContext` (`createConfigurationContext`) and
- *     graceful `WM_CLOSE -> ExitProcess + SAF flush -> restart` locale switching.
- *
- * TODO(WP2.5-AGDK): Switch superclass to `com.google.androidgamesdk.GameActivity` once
- * AndroidX + Prefab `androidx.games:games-activity` AAR is enabled in Gradle dependencies.
+ *  4. Mouse right-click / stylus secondary button suppression against Android `KEYCODE_BACK`.
+ *  5. Batched historical `MotionEvent` forwarding -> native `StylusInputRouter` + WinTab 1.4 SPSC ring.
+ *  6. Live `hudContext` (`createConfigurationContext`) localized toolbar (`en`/`ja`/`zh-cn`/`zh-tw`)
+ *     + real SAF Open/Save `.sai2` round-trip + live on-device hardware diagnostics dialog.
  */
 open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
+
+    companion object {
+        private const val TAG = "SAI2Native"
+    }
 
     lateinit var safDialogBridge: SafDialogBridge
         private set
@@ -46,9 +61,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         private set
 
     private var hostSurfaceView: SurfaceView? = null
+    private var statusTextView: TextView? = null
+    private var eraserBtn: Button? = null
+    private var localeBtn: Button? = null
     private var activeInputConnection: Win32InputConnection? = null
     private val presentScheduled = AtomicBoolean(false)
     private val surfaceReady = AtomicBoolean(false)
+
+    private var activeColorArgb: Int = 0xFF1F242D.toInt()
+    private var eraserEnabled: Boolean = false
+    private var latestImeText: String = ""
+    private var latestSafLabel: String = ""
 
     private val frameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -63,6 +86,35 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         localeController = LocaleShellController(this)
         hudContext = localeController.createHudContext()
 
+        val effLocale = localeController.resolveEffectiveLocale().tag
+        val sandboxRoot = File(filesDir, "sandbox_c").apply { mkdirs() }.absolutePath
+        val safRoot = File(filesDir, "saf_shadow").apply { mkdirs() }.absolutePath
+        if (RecompNativeBridge.loaded) {
+            val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale)
+            Log.i(TAG, "Init: $initSummary")
+        }
+
+        localeController.lifecycleHook = object : LocaleShellController.GuestLifecycleHook {
+            override fun postGuestWmClose() {
+                // Interactive shell reaches clean Guest exit & SAF flush immediately before recreating
+                localeController.onGuestExitProcessReached()
+            }
+
+            override fun flushPendingSafLeases(): Boolean =
+                if (RecompNativeBridge.loaded) RecompNativeBridge.nativeFlushSafLeases() else true
+
+            override fun onRestartReady(nextChoice: LocaleShellController.LocaleChoice) {
+                if (RecompNativeBridge.loaded) {
+                    RecompNativeBridge.nativeSetLocale(localeController.resolveEffectiveLocale(nextChoice).tag)
+                }
+                recreate()
+            }
+        }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#202227"))
+        }
+
         val sv = object : SurfaceView(this) {
             override fun onCheckIsTextEditor(): Boolean = true
 
@@ -70,8 +122,50 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
                 outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
                 val ic = Win32InputConnection(this)
+                ic.listener = object : Win32InputConnection.NativeImeListener {
+                    override fun onSetComposingText(text: String, cursorPos: Int) {
+                        if (RecompNativeBridge.loaded) {
+                            latestImeText = RecompNativeBridge.nativeOnImeEvent(0, text, cursorPos, 0, 0)
+                            refreshStatusStrip()
+                        }
+                    }
+
+                    override fun onCommitText(text: String) {
+                        if (RecompNativeBridge.loaded) {
+                            latestImeText = RecompNativeBridge.nativeOnImeEvent(1, text, 0, 0, 0)
+                            refreshStatusStrip()
+                        }
+                    }
+
+                    override fun onFinishComposing() {
+                        if (RecompNativeBridge.loaded) {
+                            latestImeText = RecompNativeBridge.nativeOnImeEvent(2, "", 0, 0, 0)
+                            refreshStatusStrip()
+                        }
+                    }
+
+                    override fun onDeleteSurrounding(beforeLength: Int, afterLength: Int) {
+                        if (RecompNativeBridge.loaded) {
+                            latestImeText = RecompNativeBridge.nativeOnImeEvent(3, "", 0, beforeLength, afterLength)
+                            refreshStatusStrip()
+                        }
+                    }
+
+                    override fun onHardwareKeyEvent(event: KeyEvent) {
+                        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) {
+                            if (RecompNativeBridge.loaded) {
+                                latestImeText = RecompNativeBridge.nativeOnImeEvent(3, "", 0, 1, 0)
+                                refreshStatusStrip()
+                            }
+                        }
+                    }
+                }
                 activeInputConnection = ic
                 return ic
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                return handleCanvasMotionEvent(event)
             }
         }
         sv.isFocusable = true
@@ -81,7 +175,315 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             applyEdgeGestureExclusion(v)
         }
         hostSurfaceView = sv
-        setContentView(sv)
+        root.addView(
+            sv,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        root.addView(buildTopToolbar())
+        root.addView(buildBottomStatusStrip())
+        setContentView(root)
+        refreshStatusStrip()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
+    private fun makeHudButton(label: String, bgHex: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            minHeight = dp(34)
+            minimumHeight = dp(34)
+            minWidth = 0
+            minimumWidth = 0
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(6).toFloat()
+            }
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            lp.setMargins(dp(4), 0, dp(4), 0)
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeSwatchButton(colorArgb: Int): View {
+        return View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(colorArgb)
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(2), Color.WHITE)
+            }
+            val lp = LinearLayout.LayoutParams(dp(28), dp(28))
+            lp.setMargins(dp(4), 0, dp(4), 0)
+            lp.gravity = Gravity.CENTER_VERTICAL
+            layoutParams = lp
+            setOnClickListener {
+                activeColorArgb = colorArgb
+                eraserEnabled = false
+                updateEraserStyle()
+                if (RecompNativeBridge.loaded) {
+                    RecompNativeBridge.nativeSetBrush(activeColorArgb, 8f, false)
+                }
+            }
+        }
+    }
+
+    private fun updateEraserStyle() {
+        val btn = eraserBtn ?: return
+        btn.background = GradientDrawable().apply {
+            setColor(if (eraserEnabled) Color.parseColor("#D97706") else Color.parseColor("#3B404C"))
+            cornerRadius = dp(6).toFloat()
+        }
+    }
+
+    private fun buildTopToolbar(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+        }
+
+        val title = TextView(this).apply {
+            text = hudContext.getString(R.string.recomp_hud_title)
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(4), 0, dp(10), 0)
+        }
+        row.addView(title)
+
+        // Color swatches (Ink, Crimson, Cobalt, Emerald)
+        row.addView(makeSwatchButton(0xFF1F242D.toInt()))
+        row.addView(makeSwatchButton(0xFFD93848.toInt()))
+        row.addView(makeSwatchButton(0xFF2563EB.toInt()))
+        row.addView(makeSwatchButton(0xFF059669.toInt()))
+
+        val erBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_eraser), "#3B404C") {
+            eraserEnabled = !eraserEnabled
+            updateEraserStyle()
+            if (RecompNativeBridge.loaded) {
+                RecompNativeBridge.nativeSetBrush(activeColorArgb, 8f, eraserEnabled)
+            }
+        }
+        eraserBtn = erBtn
+        row.addView(erBtn)
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_clear), "#3B404C") {
+                if (RecompNativeBridge.loaded) {
+                    RecompNativeBridge.nativeClearCanvas()
+                    requestPresentFrame()
+                    refreshStatusStrip()
+                }
+            },
+        )
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_ime), "#3B404C") {
+                val sv = hostSurfaceView ?: return@makeHudButton
+                sv.requestFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(sv, InputMethodManager.SHOW_IMPLICIT)
+            },
+        )
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_open), "#2E4A62") {
+                safDialogBridge.launchOpenDialog(".sai2") { winPath ->
+                    if (winPath != null) {
+                        latestSafLabel = winPath
+                        requestPresentFrame()
+                        refreshStatusStrip()
+                        Toast.makeText(
+                            this,
+                            hudContext.getString(R.string.recomp_toast_opened, winPath),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
+        )
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_save), "#2E4A62") {
+                safDialogBridge.launchSaveDialog("artwork.sai2", ".sai2") { savedName ->
+                    if (savedName != null) {
+                        latestSafLabel = savedName
+                        refreshStatusStrip()
+                        Toast.makeText(
+                            this,
+                            hudContext.getString(R.string.recomp_toast_saved, savedName),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
+        )
+
+        val locBtn = makeHudButton(
+            hudContext.getString(R.string.recomp_hud_locale, localeController.resolveEffectiveLocale().tag.uppercase()),
+            "#4338CA",
+        ) {
+            cycleNextLocale()
+        }
+        localeBtn = locBtn
+        row.addView(locBtn)
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_diag), "#0F766E") {
+                showLiveDiagnosticsDialog()
+            },
+        )
+
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor("#CC1B1E24"))
+            addView(row)
+        }
+        return scroll.apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP,
+            )
+        }
+    }
+
+    private fun buildBottomStatusStrip(): View {
+        val tv = TextView(this).apply {
+            setBackgroundColor(Color.parseColor("#CC1B1E24"))
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 11f
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            maxLines = 1
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            )
+        }
+        statusTextView = tv
+        return tv
+    }
+
+    private fun cycleNextLocale() {
+        val order = listOf(
+            LocaleShellController.LocaleChoice.EN,
+            LocaleShellController.LocaleChoice.JA,
+            LocaleShellController.LocaleChoice.ZH_CN,
+            LocaleShellController.LocaleChoice.ZH_TW,
+        )
+        val cur = localeController.resolveEffectiveLocale()
+        val next = order[(order.indexOf(cur) + 1) % order.size]
+        localeController.requestLocaleSwitch(next)
+    }
+
+    private fun showLiveDiagnosticsDialog() {
+        val report = if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeRunSelfDiagnostics()
+        } else {
+            "Native runtime core not loaded."
+        }
+        AlertDialog.Builder(this)
+            .setTitle(hudContext.getString(R.string.recomp_diag_title))
+            .setMessage(report)
+            .setPositiveButton(hudContext.getString(R.string.recomp_dialog_ok), null)
+            .show()
+    }
+
+    private fun refreshStatusStrip() {
+        runOnUiThread {
+            val tv = statusTextView ?: return@runOnUiThread
+            val base = if (RecompNativeBridge.loaded) {
+                RecompNativeBridge.nativeGetTelemetryLine()
+            } else {
+                "runtime=unloaded"
+            }
+            val safPart = if (latestSafLabel.isNotEmpty()) " | SAF=$latestSafLabel" else ""
+            val imePart = if (latestImeText.isNotEmpty()) " | IME=$latestImeText" else ""
+            tv.text = "$base$safPart$imePart"
+        }
+    }
+
+    private fun mapToolType(androidTool: Int): Int = when (androidTool) {
+        MotionEvent.TOOL_TYPE_STYLUS -> 1
+        MotionEvent.TOOL_TYPE_ERASER -> 2
+        MotionEvent.TOOL_TYPE_MOUSE -> 3
+        else -> 0
+    }
+
+    private fun mapAction(masked: Int): Int = when (masked) {
+        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
+        MotionEvent.ACTION_MOVE -> 1
+        MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> 2
+        MotionEvent.ACTION_CANCEL -> 3
+        MotionEvent.ACTION_HOVER_ENTER -> 4
+        MotionEvent.ACTION_HOVER_MOVE -> 5
+        MotionEvent.ACTION_HOVER_EXIT -> 6
+        else -> 1
+    }
+
+    private fun handleCanvasMotionEvent(ev: MotionEvent): Boolean {
+        if (!RecompNativeBridge.loaded) return false
+        val idx = ev.actionIndex.coerceIn(0, (ev.pointerCount - 1).coerceAtLeast(0))
+        val ptrId = ev.getPointerId(idx)
+        val tool = mapToolType(ev.getToolType(idx))
+        val action = mapAction(ev.actionMasked)
+        val tilt = ev.getAxisValue(MotionEvent.AXIS_TILT, idx)
+        val orient = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, idx)
+        val buttons =
+            (if ((ev.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0) 1 else 0) or
+                (if ((ev.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) 2 else 0)
+
+        val hCount = if (action == 1) ev.historySize else 0
+        var hx: FloatArray? = null
+        var hy: FloatArray? = null
+        var hp: FloatArray? = null
+        var ht: LongArray? = null
+        if (hCount > 0) {
+            hx = FloatArray(hCount)
+            hy = FloatArray(hCount)
+            hp = FloatArray(hCount)
+            ht = LongArray(hCount)
+            for (h in 0 until hCount) {
+                hx[h] = ev.getHistoricalX(idx, h)
+                hy[h] = ev.getHistoricalY(idx, h)
+                hp[h] = ev.getHistoricalPressure(idx, h)
+                ht[h] = ev.getHistoricalEventTime(h)
+            }
+        }
+
+        val dirty = RecompNativeBridge.nativeOnPointerEvent(
+            ev.deviceId,
+            ptrId,
+            tool,
+            action,
+            ev.getX(idx),
+            ev.getY(idx),
+            ev.getPressure(idx),
+            tilt,
+            orient,
+            buttons,
+            ev.eventTime,
+            hx,
+            hy,
+            hp,
+            ht,
+        )
+        if (dirty) {
+            requestPresentFrame()
+            refreshStatusStrip()
+        }
+        return true
     }
 
     /**
@@ -98,7 +500,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     protected open fun onEventDrivenPresent() {
-        // Native surface present hook (WP2.2 ANativeWindow blit when native library is attached).
+        val surface = hostSurfaceView?.holder?.surface ?: return
+        if (!surface.isValid || !RecompNativeBridge.loaded) return
+        RecompNativeBridge.nativePresentToSurface(surface)
+        refreshStatusStrip()
     }
 
     fun setWin32PointerIcon(androidIconType: Int) {
@@ -117,11 +522,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady.set(true)
+        val frame = holder.surfaceFrame
+        if (frame.width() > 0 && frame.height() > 0 && RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeResizeCanvas(frame.width(), frame.height(), resources.displayMetrics.density)
+        }
         requestPresentFrame()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         surfaceReady.set(true)
+        if (width > 0 && height > 0 && RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeResizeCanvas(width, height, resources.displayMetrics.density)
+        }
         requestPresentFrame()
     }
 
@@ -154,7 +566,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if ((ev.source and InputDevice.SOURCE_MOUSE) != 0 ||
+        if ((ev.source and InputDevice.SOURCE_STYLUS) != 0 ||
+            (ev.source and InputDevice.SOURCE_MOUSE) != 0 ||
             (ev.source and InputDevice.SOURCE_CLASS_POINTER) != 0
         ) {
             when (ev.actionMasked) {
@@ -164,7 +577,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     onMouseWheel(vScroll, hScroll, ev.x, ev.y, ev.eventTime)
                     return true
                 }
-                MotionEvent.ACTION_HOVER_MOVE -> {
+                MotionEvent.ACTION_HOVER_ENTER,
+                MotionEvent.ACTION_HOVER_MOVE,
+                MotionEvent.ACTION_HOVER_EXIT -> {
+                    handleCanvasMotionEvent(ev)
                     onMouseHover(ev.x, ev.y, ev.eventTime)
                     return true
                 }

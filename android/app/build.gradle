@@ -132,6 +132,7 @@ def deriveVersionCode = { String verName, int fallback ->
 
 // Declarative target app mode: -PtargetApp=sai2 reads apps/<targetApp>/manifest.json (Configuration Cache safe).
 def targetAppProp = providers.gradleProperty('targetApp').orNull
+def prebuiltJniLibsProp = providers.gradleProperty('prebuiltJniLibsDir').orNull
 def targetAppManifest = null
 def resolvedAppId = 'org.ra3native'
 def resolvedAppLabel = 'RA3 Native'
@@ -195,26 +196,42 @@ android {
         buildConfigField "String", "BUILD_ID", "\"${project.findProperty('buildId') ?: 'local'}\""
         buildConfigField "String", "TARGET_APP", "\"${targetAppProp ?: 'ra3_legacy'}\""
         buildConfigField "boolean", "STEAM", "false"
+        if (!prebuiltJniLibsProp) {
+            externalNativeBuild {
+                cmake {
+                    if (targetAppProp) {
+                        arguments "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+                                  "-DANDROID_STL=c++_shared",
+                                  "-DTARGET_APP=${targetAppProp}",
+                                  "-DRECOMP_BUILD_CLI=OFF",
+                                  "-DRECOMP_BUILD_TESTS=OFF"
+                    } else {
+                        arguments "-DCMAKE_BUILD_TYPE=Release", "-DLIFTED_DIR=" + (project.findProperty('liftedDir') ?: ''),
+                                  "-DLIFTED_DIR_113=" + (project.findProperty('liftedDir113') ?: ''),
+                                  "-DGLSLANG_DIR=" + (project.findProperty('glslangDir') ?: ''),
+                                  *(project.hasProperty('useCcache') ? ["-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DCMAKE_C_COMPILER_LAUNCHER=ccache"] : [])
+                        cppFlags '-std=c++17'
+                    }
+                }
+            }
+        }
+    }
+    sourceSets {
+        main {
+            if (targetAppProp) {
+                manifest.srcFile 'src/recomp/AndroidManifest.xml'
+            }
+            if (prebuiltJniLibsProp) {
+                jniLibs.srcDirs += [prebuiltJniLibsProp]
+            }
+            if (targetAppResDir) res.srcDirs += [targetAppResDir]
+            if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]
+        }
+    }
+    if (!prebuiltJniLibsProp) {
         externalNativeBuild {
-            cmake {
-                arguments "-DCMAKE_BUILD_TYPE=Release", "-DLIFTED_DIR=" + (project.findProperty('liftedDir') ?: ''),
-                          "-DLIFTED_DIR_113=" + (project.findProperty('liftedDir113') ?: ''),
-                          "-DGLSLANG_DIR=" + (project.findProperty('glslangDir') ?: ''),
-                          *(project.hasProperty('useCcache') ? ["-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DCMAKE_C_COMPILER_LAUNCHER=ccache"] : [])
-                cppFlags '-std=c++17'
-            }
+            cmake { path(targetAppProp ? '../../CMakeLists.txt' : 'src/main/cpp/CMakeLists.txt') }
         }
-    }
-    if (targetAppResDir || targetAppAssetsDir) {
-        sourceSets {
-            main {
-                if (targetAppResDir) res.srcDirs += [targetAppResDir]
-                if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]
-            }
-        }
-    }
-    externalNativeBuild {
-        cmake { path 'src/main/cpp/CMakeLists.txt' }
     }
     if (!targetAppProp) {
         // Legacy RA3 dual-flavor mode when -PtargetApp is not specified.
