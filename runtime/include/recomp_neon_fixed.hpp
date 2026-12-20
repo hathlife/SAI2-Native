@@ -1,5 +1,7 @@
 #pragma once
 
+#include "recomp_helpers.hpp"
+
 #include <cstdint>
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -43,8 +45,73 @@ namespace recomp::simd {
     return vreinterpretq_u8_u16(vmovl_high_u8(a));
 }
 
+// SSE4.1 sign/zero widening extensions
+[[gnu::always_inline]] inline uint8x16_t pmovzxbw(uint8x16_t a) noexcept { return punpcklbw_zero(a); }
+[[gnu::always_inline]] inline uint8x16_t pmovsxbw(uint8x16_t a) noexcept {
+    return vreinterpretq_u8_s16(vmovl_s8(vget_low_s8(vreinterpretq_s8_u8(a))));
+}
+[[gnu::always_inline]] inline uint8x16_t pmovzxwd(uint8x16_t a) noexcept {
+    return vreinterpretq_u8_u32(vmovl_u16(vget_low_u16(vreinterpretq_u16_u8(a))));
+}
+[[gnu::always_inline]] inline uint8x16_t pmovsxwd(uint8x16_t a) noexcept {
+    return vreinterpretq_u8_s32(vmovl_s16(vget_low_s16(vreinterpretq_s16_u8(a))));
+}
+[[gnu::always_inline]] inline uint8x16_t pmovzxdq(uint8x16_t a) noexcept {
+    return vreinterpretq_u8_u64(vmovl_u32(vget_low_u32(vreinterpretq_u32_u8(a))));
+}
+[[gnu::always_inline]] inline uint8x16_t pmovsxdq(uint8x16_t a) noexcept {
+    return vreinterpretq_u8_s64(vmovl_s32(vget_low_s32(vreinterpretq_s32_u8(a))));
+}
+
 // ============================================================================
-// 2. Fixed-point Multiply & Multiply-Add (pmaddwd / pmulhuw / pmulhw / pmullw / pmulhrsw)
+// 2. Bitwise, Lane Add/Sub, & Comparisons
+// ============================================================================
+[[gnu::always_inline]] inline uint8x16_t pxor(uint8x16_t a, uint8x16_t b) noexcept { return veorq_u8(a, b); }
+[[gnu::always_inline]] inline uint8x16_t pand(uint8x16_t a, uint8x16_t b) noexcept { return vandq_u8(a, b); }
+[[gnu::always_inline]] inline uint8x16_t pandn(uint8x16_t a, uint8x16_t b) noexcept { return vbicq_u8(b, a); }
+[[gnu::always_inline]] inline uint8x16_t por(uint8x16_t a, uint8x16_t b) noexcept { return vorrq_u8(a, b); }
+
+[[gnu::always_inline]] inline uint8x16_t paddb(uint8x16_t a, uint8x16_t b) noexcept { return vaddq_u8(a, b); }
+[[gnu::always_inline]] inline uint8x16_t paddw(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u16(vaddq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t paddd(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t paddq(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u64(vaddq_u64(vreinterpretq_u64_u8(a), vreinterpretq_u64_u8(b)));
+}
+
+[[gnu::always_inline]] inline uint8x16_t psubb(uint8x16_t a, uint8x16_t b) noexcept { return vsubq_u8(a, b); }
+[[gnu::always_inline]] inline uint8x16_t psubw(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u16(vsubq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t psubd(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u32(vsubq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t psubq(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u64(vsubq_u64(vreinterpretq_u64_u8(a), vreinterpretq_u64_u8(b)));
+}
+
+[[gnu::always_inline]] inline uint8x16_t pcmpeqb(uint8x16_t a, uint8x16_t b) noexcept { return vceqq_u8(a, b); }
+[[gnu::always_inline]] inline uint8x16_t pcmpeqw(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u16(vceqq_u16(vreinterpretq_u16_u8(a), vreinterpretq_u16_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t pcmpeqd(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u32(vceqq_u32(vreinterpretq_u32_u8(a), vreinterpretq_u32_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t pcmpgtb(uint8x16_t a, uint8x16_t b) noexcept {
+    return vcgtq_s8(vreinterpretq_s8_u8(a), vreinterpretq_s8_u8(b));
+}
+[[gnu::always_inline]] inline uint8x16_t pcmpgtw(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u16(vcgtq_s16(vreinterpretq_s16_u8(a), vreinterpretq_s16_u8(b)));
+}
+[[gnu::always_inline]] inline uint8x16_t pcmpgtd(uint8x16_t a, uint8x16_t b) noexcept {
+    return vreinterpretq_u8_u32(vcgtq_s32(vreinterpretq_s32_u8(a), vreinterpretq_s32_u8(b)));
+}
+
+// ============================================================================
+// 3. Fixed-point Multiply & Multiply-Add (pmaddwd / pmulhuw / pmulhw / pmullw / pmulhrsw)
 // ============================================================================
 [[gnu::always_inline]] inline uint8x16_t pmaddwd(uint8x16_t a, uint8x16_t b) noexcept {
     int16x8_t sa = vreinterpretq_s16_u8(a);
@@ -90,7 +157,7 @@ namespace recomp::simd {
 }
 
 // ============================================================================
-// 3. Saturating Packs (packuswb / packssdw / packsswb / packusdw)
+// 4. Saturating Packs (packuswb / packssdw / packsswb / packusdw)
 // ============================================================================
 [[gnu::always_inline]] inline uint8x16_t packuswb(uint8x16_t a, uint8x16_t b) noexcept {
     uint8x8_t lo = vqmovun_s16(vreinterpretq_s16_u8(a));
@@ -113,7 +180,7 @@ namespace recomp::simd {
 }
 
 // ============================================================================
-// 4. Byte Shuffle & SAD (pshufb / psadbw)
+// 5. Shuffles, Permutes & SAD (pshufb / pshuflw / pshufhw / pshufd / psadbw)
 // ============================================================================
 [[gnu::always_inline]] inline uint8x16_t pshufb(uint8x16_t a, uint8x16_t mask) noexcept {
     uint8x16_t idx = vandq_u8(mask, vdupq_n_u8(0x8Fu));
@@ -122,6 +189,40 @@ namespace recomp::simd {
 
 [[gnu::always_inline]] inline uint8x16_t pshufb_clean_mask(uint8x16_t a, uint8x16_t clean_mask) noexcept {
     return vqtbl1q_u8(a, clean_mask);
+}
+
+[[gnu::always_inline]] inline uint8x16_t pshufb_rev32(uint8x16_t a) noexcept {
+    return vrev32q_u8(a);
+}
+
+template <uint8_t Imm>
+[[gnu::always_inline]] inline uint8x16_t pshuflw(uint8x16_t a) noexcept {
+    uint16x8_t w = vreinterpretq_u16_u8(a);
+    constexpr int i0 = (Imm >> 0) & 3;
+    constexpr int i1 = (Imm >> 2) & 3;
+    constexpr int i2 = (Imm >> 4) & 3;
+    constexpr int i3 = (Imm >> 6) & 3;
+    return vreinterpretq_u8_u16(__builtin_shufflevector(w, w, i0, i1, i2, i3, 4, 5, 6, 7));
+}
+
+template <uint8_t Imm>
+[[gnu::always_inline]] inline uint8x16_t pshufhw(uint8x16_t a) noexcept {
+    uint16x8_t w = vreinterpretq_u16_u8(a);
+    constexpr int i4 = 4 + ((Imm >> 0) & 3);
+    constexpr int i5 = 4 + ((Imm >> 2) & 3);
+    constexpr int i6 = 4 + ((Imm >> 4) & 3);
+    constexpr int i7 = 4 + ((Imm >> 6) & 3);
+    return vreinterpretq_u8_u16(__builtin_shufflevector(w, w, 0, 1, 2, 3, i4, i5, i6, i7));
+}
+
+template <uint8_t Imm>
+[[gnu::always_inline]] inline uint8x16_t pshufd(uint8x16_t a) noexcept {
+    uint32x4_t d = vreinterpretq_u32_u8(a);
+    constexpr int i0 = (Imm >> 0) & 3;
+    constexpr int i1 = (Imm >> 2) & 3;
+    constexpr int i2 = (Imm >> 4) & 3;
+    constexpr int i3 = (Imm >> 6) & 3;
+    return vreinterpretq_u8_u32(__builtin_shufflevector(d, d, i0, i1, i2, i3));
 }
 
 [[gnu::always_inline]] inline uint8x16_t psadbw(uint8x16_t a, uint8x16_t b) noexcept {
@@ -133,7 +234,65 @@ namespace recomp::simd {
 }
 
 // ============================================================================
-// 5. Shifts & Saturating Arithmetic / Averages
+// 6. Scalar/Lane Moves, Extracts, Masks, and PTEST
+// ============================================================================
+[[gnu::always_inline]] inline uint8x16_t movd_from_u32(uint32_t v) noexcept {
+    return vreinterpretq_u8_u32(vsetq_lane_u32(v, vdupq_n_u32(0), 0));
+}
+[[gnu::always_inline]] inline uint32_t movd_to_u32(uint8x16_t a) noexcept {
+    return vgetq_lane_u32(vreinterpretq_u32_u8(a), 0);
+}
+[[gnu::always_inline]] inline uint8x16_t movq_from_u64(uint64_t v) noexcept {
+    return vreinterpretq_u8_u64(vsetq_lane_u64(v, vdupq_n_u64(0), 0));
+}
+[[gnu::always_inline]] inline uint64_t movq_to_u64(uint8x16_t a) noexcept {
+    return vgetq_lane_u64(vreinterpretq_u64_u8(a), 0);
+}
+
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint32_t pextrb(uint8x16_t a) noexcept {
+    return static_cast<uint32_t>(vgetq_lane_u8(a, static_cast<int>(Imm & 15u)));
+}
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint32_t pextrw(uint8x16_t a) noexcept {
+    return static_cast<uint32_t>(vgetq_lane_u16(vreinterpretq_u16_u8(a), static_cast<int>(Imm & 7u)));
+}
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint32_t pextrd(uint8x16_t a) noexcept {
+    return vgetq_lane_u32(vreinterpretq_u32_u8(a), static_cast<int>(Imm & 3u));
+}
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint64_t pextrq(uint8x16_t a) noexcept {
+    return vgetq_lane_u64(vreinterpretq_u64_u8(a), static_cast<int>(Imm & 1u));
+}
+
+[[gnu::always_inline]] inline uint32_t pmovmskb(uint8x16_t a) noexcept {
+    static constexpr uint8_t kBitWeights[16] = {
+        0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u, 0x40u, 0x80u,
+        0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x20u, 0x40u, 0x80u,
+    };
+    uint8x16_t sign_mask = vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a), 7));
+    uint8x16_t weighted = vandq_u8(sign_mask, vld1q_u8(kBitWeights));
+    const uint32_t lo = static_cast<uint32_t>(vaddv_u8(vget_low_u8(weighted)));
+    const uint32_t hi = static_cast<uint32_t>(vaddv_u8(vget_high_u8(weighted)));
+    return lo | (hi << 8);
+}
+
+[[gnu::always_inline]] inline void eval_ptest_rf(uint64_t& rf, uint8x16_t a, uint8x16_t b,
+                                                 uint64_t live) noexcept {
+    if (live == 0) return;
+    uint64_t f = 0;
+    if (live & kZF) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(vandq_u8(a, b))) == 0u) f |= kZF;
+    }
+    if (live & kCF) {
+        if (vmaxvq_u32(vreinterpretq_u32_u8(vbicq_u8(b, a))) == 0u) f |= kCF;
+    }
+    rf = (rf & ~live) | (f & live) | 0x2ULL;
+}
+
+// ============================================================================
+// 7. Shifts & Saturating Arithmetic / Averages
 // ============================================================================
 template <uint32_t Imm>
 [[gnu::always_inline]] inline uint8x16_t psrlw_imm(uint8x16_t a) noexcept {
@@ -163,6 +322,36 @@ template <uint32_t Imm>
         return vdupq_n_u8(0);
     else
         return vreinterpretq_u8_u16(vshlq_n_u16(vreinterpretq_u16_u8(a), Imm));
+}
+
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint8x16_t psrld_imm(uint8x16_t a) noexcept {
+    if constexpr (Imm == 0)
+        return a;
+    else if constexpr (Imm >= 32)
+        return vdupq_n_u8(0);
+    else
+        return vreinterpretq_u8_u32(vshrq_n_u32(vreinterpretq_u32_u8(a), Imm));
+}
+
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint8x16_t psrad_imm(uint8x16_t a) noexcept {
+    if constexpr (Imm == 0)
+        return a;
+    else if constexpr (Imm >= 31)
+        return vreinterpretq_u8_s32(vshrq_n_s32(vreinterpretq_s32_u8(a), 31));
+    else
+        return vreinterpretq_u8_s32(vshrq_n_s32(vreinterpretq_s32_u8(a), Imm));
+}
+
+template <uint32_t Imm>
+[[gnu::always_inline]] inline uint8x16_t pslld_imm(uint8x16_t a) noexcept {
+    if constexpr (Imm == 0)
+        return a;
+    else if constexpr (Imm >= 32)
+        return vdupq_n_u8(0);
+    else
+        return vreinterpretq_u8_u32(vshlq_n_u32(vreinterpretq_u32_u8(a), Imm));
 }
 
 [[gnu::always_inline]] inline uint8x16_t psrlw_var(uint8x16_t a, uint8x16_t cnt_xmm) noexcept {

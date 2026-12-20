@@ -13,6 +13,83 @@ GPR_BIT = lambda i: 1 << i
 XMM_BIT = lambda i: 1 << (16 + i)
 RSP_BIT = GPR_BIT(4)
 
+_READ_ONLY_MNEMS = frozenset(
+    {
+        "cmp",
+        "test",
+        "ucomisd",
+        "ucomiss",
+        "comisd",
+        "comiss",
+        "ptest",
+        "push",
+        "call",
+        "jmp",
+    }
+)
+
+_PURE_DEF_MNEMS = frozenset(
+    {
+        "mov",
+        "movabs",
+        "lea",
+        "movzx",
+        "movsx",
+        "movsxd",
+        "pop",
+        "movaps",
+        "movups",
+        "movdqa",
+        "movdqu",
+        "movd",
+        "movq",
+        "movss",
+        "movsd",
+        "pmovzxbw",
+        "pmovsxbw",
+        "pmovzxwd",
+        "pmovsxwd",
+        "pmovzxdq",
+        "pmovsxdq",
+        "pmovzxbd",
+        "pmovsxbd",
+        "pshuflw",
+        "pshufhw",
+        "pshufd",
+        "pextrb",
+        "pextrw",
+        "pextrd",
+        "pextrq",
+        "pmovmskb",
+        "cvttss2si",
+        "cvttsd2si",
+        "cvttps2dq",
+    }
+)
+
+_SCALAR_PRESERVE_HI_MNEMS = frozenset(
+    {
+        "addss",
+        "subss",
+        "mulss",
+        "divss",
+        "addsd",
+        "subsd",
+        "mulsd",
+        "divsd",
+        "minss",
+        "maxss",
+        "minsd",
+        "maxsd",
+        "sqrtss",
+        "sqrtsd",
+        "cvtsi2ss",
+        "cvtsi2sd",
+    }
+)
+
+_FLAG_EXPLICIT_MNEMS = frozenset({"pushfq", "popfq", "stc", "clc", "cmc", "cld", "std"})
+
 
 def analyze_insn_reg_rw(insn, reg_map):
     """Extract (use_mask, full_def_mask, partial_def_mask) for one x86_64 instruction.
@@ -49,29 +126,15 @@ def analyze_insn_reg_rw(insn, reg_map):
             return 0, bit, 0
         return bit, 0, bit
 
-    scalar_preserve_hi = mnem in (
-        "addss",
-        "subss",
-        "mulss",
-        "divss",
-        "addsd",
-        "subsd",
-        "mulsd",
-        "divsd",
-        "minss",
-        "maxss",
-        "minsd",
-        "maxsd",
-        "sqrtss",
-        "sqrtsd",
-        "cvtsi2ss",
-        "cvtsi2sd",
-    ) or (
+    scalar_preserve_hi = mnem in _SCALAR_PRESERVE_HI_MNEMS or (
         mnem in ("movss", "movsd")
         and len(ops) == 2
         and ops[0].type == X86_OP_REG
         and ops[1].type == X86_OP_REG
     )
+
+    is_one_op_muldiv = mnem in ("mul", "imul", "div", "idiv") and len(ops) == 1
+    is_three_op_imul = mnem == "imul" and len(ops) == 3
 
     for idx, op in enumerate(ops):
         if op.type == X86_OP_MEM:
@@ -85,33 +148,12 @@ def analyze_insn_reg_rw(insn, reg_map):
             b, is_full = reg_bit_and_kind(op.reg)
             if not b:
                 continue
-            is_dst = (idx == 0) and mnem not in (
-                "cmp",
-                "test",
-                "ucomisd",
-                "ucomiss",
-                "push",
-                "call",
-                "jmp",
-            )
-            is_rmw = is_dst and mnem not in (
-                "mov",
-                "movabs",
-                "lea",
-                "movzx",
-                "movsx",
-                "movsxd",
-                "pop",
-                "movaps",
-                "movups",
-                "movdqa",
-                "movdqu",
-                "movss",
-                "movsd",
-                "cvttss2si",
-                "cvttsd2si",
-                "cvttps2dq",
-            )
+            if mnem == "xchg":
+                use_m |= b
+                part_def |= b
+                continue
+            is_dst = (idx == 0) and (mnem not in _READ_ONLY_MNEMS) and (not is_one_op_muldiv)
+            is_rmw = is_dst and (mnem not in _PURE_DEF_MNEMS) and (not is_three_op_imul)
             if is_dst:
                 if is_rmw or not is_full or scalar_preserve_hi:
                     use_m |= b
@@ -128,7 +170,7 @@ def analyze_insn_reg_rw(insn, reg_map):
     if mnem in ("cdq", "cqo", "cdqe", "cwde"):
         use_m |= GPR_BIT(0)
         full_def |= GPR_BIT(0) | (GPR_BIT(2) if mnem in ("cdq", "cqo") else 0)
-    if mnem in ("mul", "imul", "div", "idiv") and len(ops) == 1:
+    if is_one_op_muldiv:
         use_m |= GPR_BIT(0) | (GPR_BIT(2) if mnem in ("div", "idiv") else 0)
         full_def |= GPR_BIT(0) | GPR_BIT(2)
     if mnem in ("shl", "sal", "shr", "sar", "rol", "ror") and len(ops) == 2:
@@ -140,12 +182,13 @@ def analyze_insn_reg_rw(insn, reg_map):
 class RegPromoteAnalysis:
     """Computes local promotion sets and minimal sync/reload bitmasks for a FunctionCFG."""
 
-    def __init__(self, cfg, image_base: int, reg_map: dict, try_ranges: list, trace_mode: str):
+    def __init__(self, cfg, image_base: int, reg_map: dict, try_ranges: list, trace_mode: str, has_ehandler: bool = False):
         self.cfg = cfg
         self.image_base = image_base
         self.reg_map = reg_map
         self.try_ranges = try_ranges  # [(begin_rva, end_rva), ...] from .xdata SCOPE_TABLE
         self.trace_mode = trace_mode
+        self.has_ehandler = has_ehandler
         self.touched_mask = 0
         self.touches_flags = False
         self.touches_gs = False
@@ -191,7 +234,11 @@ class RegPromoteAnalysis:
                 if is_call or (is_exit and insn.mnemonic != "ret"):
                     self.is_leaf = False
                 self.touched_mask |= (u | fd | pd)
-                if self.cfg.insn_live_out.get(rva, 0) != 0 or insn.mnemonic in ("pushfq", "popfq"):
+                if (
+                    self.cfg.insn_live_out.get(rva, 0) != 0
+                    or insn.mnemonic in _FLAG_EXPLICIT_MNEMS
+                    or insn.mnemonic.startswith(("j", "cmov", "set")) and insn.mnemonic != "jmp"
+                ):
                     self.touches_flags = True
                 for op in insn.operands:
                     if op.type == X86_OP_MEM and op.mem.segment and insn.reg_name(op.mem.segment) == "gs":
@@ -199,7 +246,7 @@ class RegPromoteAnalysis:
                 self.insn_rw[rva] = (u, fd, pd, is_call, is_exit, is_probe)
 
         self.entry_load_mask = self.touched_mask
-        if self.cfg.blocks:
+        if self.cfg.blocks and not self.has_ehandler:
             first_bb = next(iter(self.cfg.blocks.values()))
             seen_use_or_sync = 0
             killed_before_use = 0
@@ -235,9 +282,9 @@ class RegPromoteAnalysis:
                         live = self.touched_mask
                     else:
                         live = (u | pd) | (live & ~fd)
-                    if live != self.live_in[bb_rva]:
-                        self.live_in[bb_rva] = live
-                        changed = True
+                if live != self.live_in[bb_rva]:
+                    self.live_in[bb_rva] = live
+                    changed = True
 
     def _solve_forward_may_dirty(self):
         bb_order = list(self.cfg.blocks.keys())
@@ -276,44 +323,44 @@ class RegPromoteAnalysis:
                     changed = True
 
 
-def emit_prologue_loads(ana: RegPromoteAnalysis) -> list:
+def emit_prologue_loads(ana: RegPromoteAnalysis, indent: str = "    ") -> list:
     lines = []
     for i in range(16):
         if ana.touched_mask & GPR_BIT(i):
             init = f"ctx->gpr[{i}]" if (ana.entry_load_mask & GPR_BIT(i)) else "0ULL"
-            lines.append(f"    uint64_t r{i} = {init};")
+            lines.append(f"{indent}uint64_t r{i} = {init};")
     for i in range(16):
         if ana.touched_mask & XMM_BIT(i):
             init = f"recomp::rd_xmm(ctx, {i})" if (ana.entry_load_mask & XMM_BIT(i)) else "vdupq_n_u8(0)"
-            lines.append(f"    uint8x16_t x{i} = {init};")
+            lines.append(f"{indent}uint8x16_t x{i} = {init};")
     if ana.touches_flags:
-        lines.append("    uint64_t rf = ctx->rflags;")
+        lines.append(f"{indent}uint64_t rf = ctx->rflags;")
     if ana.touches_gs:
-        lines.append("    const uint64_t gs_base = ctx->gs_base;")
+        lines.append(f"{indent}const uint64_t gs_base = ctx->gs_base;")
     return lines
 
 
-def emit_flush_mask(mask: int, include_flags: bool) -> list:
+def emit_flush_mask(mask: int, include_flags: bool, indent: str = "    ") -> list:
     lines = []
     for i in range(16):
         if mask & GPR_BIT(i):
-            lines.append(f"    ctx->gpr[{i}] = r{i};")
+            lines.append(f"{indent}ctx->gpr[{i}] = r{i};")
     for i in range(16):
         if mask & XMM_BIT(i):
-            lines.append(f"    recomp::wr_xmm(ctx, {i}, x{i});")
+            lines.append(f"{indent}recomp::wr_xmm(ctx, {i}, x{i});")
     if include_flags:
-        lines.append("    ctx->rflags = rf;")
+        lines.append(f"{indent}ctx->rflags = rf;")
     return lines
 
 
-def emit_reload_mask(mask: int, include_flags: bool) -> list:
+def emit_reload_mask(mask: int, include_flags: bool, indent: str = "    ") -> list:
     lines = []
     for i in range(16):
         if mask & GPR_BIT(i):
-            lines.append(f"    r{i} = ctx->gpr[{i}];")
+            lines.append(f"{indent}r{i} = ctx->gpr[{i}];")
     for i in range(16):
         if mask & XMM_BIT(i):
-            lines.append(f"    x{i} = recomp::rd_xmm(ctx, {i});")
+            lines.append(f"{indent}x{i} = recomp::rd_xmm(ctx, {i});")
     if include_flags:
-        lines.append("    rf = ctx->rflags;")
+        lines.append(f"{indent}rf = ctx->rflags;")
     return lines

@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""SAI2-Native x64 PE32+ offline lifter (P1: .pdata/.xdata EH anchor & chunk codegen).
+"""SAI2-Native x64 PE32+ offline lifter (P1 EH anchors + P2B real ARM64/NEON codegen).
 
-Key WP1.2 invariants enforced:
+Key invariants enforced:
   1. Parses PE32+ .pdata (RUNTIME_FUNCTION, including indirect UnwindData & 1) and
-     .xdata (UNWIND_INFO, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER/UHANDLER, SCOPE_TABLE).
+     .xdata (UNWIND_INFO, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER/UHANDLER, SCOPE_TABLE),
+     plus discovers leaf functions without .pdata via entry_rva & recursive direct call targets.
   2. Emits double-stack GuestUnwindTransfer try/catch anchors + switch(resume_rva)
      landing-pad routers ONLY for functions with UNW_FLAG_EHANDLER (ordinary functions
      carry zero try/catch overhead).
-  3. Emits __try-scoped sigsetjmp fault probe wrappers ONLY for memory accesses inside
-     .xdata SCOPE_TABLE __try intervals.
-  4. Emits RVA-bucketed C++ chunks with Write-If-Changed (Ninja mtime safe), optional
-     #line <rva> DWARF directives, dispatch_table.cpp, chunk_manifest.cmake, and
-     eh_anchors_report.json.
+  3. Integrates RegPromoteAnalysis (--opt-promote=off/on): promotes intra-function
+     GPR/XMM/RFLAGS to unaddressed locals with exact MayDirty flush & LiveOut reload,
+     plus backward RFLAGS liveness DCE.
+  4. Implements all 4 Appendix G.3 ARM64 NEON peepholes:
+     - CFG-wide known_zero_xmm -> punpcklbw_zero / punpckhbw_zero (UXTL/UXTL2)
+     - .rdata 16B pshufb mask inspection -> pshufb_clean_mask (TBL) or pshufb_rev32 (VREV32)
+       (STRICTLY NEVER folds scalar .rdata [rip+disp] loads!)
+     - Immediate SIMD shifts -> psrlw_imm<Imm> / psraw_imm<Imm> / psllw_imm<Imm>
+     - pmulhrsw exact by default, single SQRDMULH when compiled with -DRECOMP_FAST_PMULHRSW.
+  5. Emits RVA-bucketed C++ chunks with Write-If-Changed (Ninja mtime safe), optional
+     #line <rva> DWARF directives, recomp_decls.hpp, dispatch_table.cpp,
+     chunk_manifest.cmake, and eh_anchors_report.json.
 """
 
 import argparse
+from collections import OrderedDict
 import json
 import os
 import struct
@@ -22,10 +31,85 @@ import sys
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pe_version import extract_pe_version_info
+from reg_promote_pass import (
+    GPR_BIT,
+    RSP_BIT,
+    XMM_BIT,
+    RegPromoteAnalysis,
+    emit_flush_mask,
+    emit_prologue_loads,
+    emit_reload_mask,
+)
 
 UNW_FLAG_EHANDLER = 0x01
 UNW_FLAG_UHANDLER = 0x02
 UNW_FLAG_CHAININFO = 0x04
+
+# RFLAGS bitmasks matching runtime/include/recomp_helpers.hpp
+K_CF = 1 << 0
+K_PF = 1 << 2
+K_AF = 1 << 4
+K_ZF = 1 << 6
+K_SF = 1 << 7
+K_DF = 1 << 10
+K_OF = 1 << 11
+K_ALL_ARITH = K_CF | K_PF | K_AF | K_ZF | K_SF | K_OF
+
+# Complete x86_64 GPR register name -> (CPUContext::gpr index, width_kind)
+REG_MAP: Dict[str, Tuple[int, str]] = {
+    "rax": (0, "64"), "eax": (0, "32"), "ax": (0, "16"), "al": (0, "8l"), "ah": (0, "8h"),
+    "rcx": (1, "64"), "ecx": (1, "32"), "cx": (1, "16"), "cl": (1, "8l"), "ch": (1, "8h"),
+    "rdx": (2, "64"), "edx": (2, "32"), "dx": (2, "16"), "dl": (2, "8l"), "dh": (2, "8h"),
+    "rbx": (3, "64"), "ebx": (3, "32"), "bx": (3, "16"), "bl": (3, "8l"), "bh": (3, "8h"),
+    "rsp": (4, "64"), "esp": (4, "32"), "sp": (4, "16"), "spl": (4, "8l"),
+    "rbp": (5, "64"), "ebp": (5, "32"), "bp": (5, "16"), "bpl": (5, "8l"),
+    "rsi": (6, "64"), "esi": (6, "32"), "si": (6, "16"), "sil": (6, "8l"),
+    "rdi": (7, "64"), "edi": (7, "32"), "di": (7, "16"), "dil": (7, "8l"),
+    "r8": (8, "64"), "r8d": (8, "32"), "r8w": (8, "16"), "r8b": (8, "8l"),
+    "r9": (9, "64"), "r9d": (9, "32"), "r9w": (9, "16"), "r9b": (9, "8l"),
+    "r10": (10, "64"), "r10d": (10, "32"), "r10w": (10, "16"), "r10b": (10, "8l"),
+    "r11": (11, "64"), "r11d": (11, "32"), "r11w": (11, "16"), "r11b": (11, "8l"),
+    "r12": (12, "64"), "r12d": (12, "32"), "r12w": (12, "16"), "r12b": (12, "8l"),
+    "r13": (13, "64"), "r13d": (13, "32"), "r13w": (13, "16"), "r13b": (13, "8l"),
+    "r14": (14, "64"), "r14d": (14, "32"), "r14w": (14, "16"), "r14b": (14, "8l"),
+    "r15": (15, "64"), "r15d": (15, "32"), "r15w": (15, "16"), "r15b": (15, "8l"),
+}
+
+# Condition suffix -> (C++ predicate name, RFLAGS bits read)
+CC_MAP: Dict[str, Tuple[str, int]] = {
+    "e": ("cc_e", K_ZF),
+    "z": ("cc_e", K_ZF),
+    "ne": ("cc_ne", K_ZF),
+    "nz": ("cc_ne", K_ZF),
+    "b": ("cc_b", K_CF),
+    "c": ("cc_b", K_CF),
+    "nae": ("cc_b", K_CF),
+    "ae": ("cc_ae", K_CF),
+    "nb": ("cc_ae", K_CF),
+    "nc": ("cc_ae", K_CF),
+    "be": ("cc_be", K_CF | K_ZF),
+    "na": ("cc_be", K_CF | K_ZF),
+    "a": ("cc_a", K_CF | K_ZF),
+    "nbe": ("cc_a", K_CF | K_ZF),
+    "s": ("cc_s", K_SF),
+    "ns": ("cc_ns", K_SF),
+    "o": ("cc_o", K_OF),
+    "no": ("cc_no", K_OF),
+    "p": ("cc_p", K_PF),
+    "pe": ("cc_p", K_PF),
+    "np": ("cc_np", K_PF),
+    "po": ("cc_np", K_PF),
+    "l": ("cc_l", K_SF | K_OF),
+    "nge": ("cc_l", K_SF | K_OF),
+    "ge": ("cc_ge", K_SF | K_OF),
+    "nl": ("cc_ge", K_SF | K_OF),
+    "le": ("cc_le", K_ZF | K_SF | K_OF),
+    "ng": ("cc_le", K_ZF | K_SF | K_OF),
+    "g": ("cc_g", K_ZF | K_SF | K_OF),
+    "nle": ("cc_g", K_ZF | K_SF | K_OF),
+}
+
+_REV32_MASK = bytes([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
 
 
 def _read_cstr(buf: bytes, off: int) -> str:
@@ -45,6 +129,21 @@ def _rva_to_off(sections: List[Dict[str, Any]], rva: int) -> Optional[int]:
             off = s["raw_ptr"] + (rva - vaddr)
             if off >= 0:
                 return off
+    return None
+
+
+def _read_rdata_16b(data: bytes, sections: List[Dict[str, Any]], rva: int) -> Optional[bytes]:
+    """Read 16 bytes ONLY if rva..rva+16 lies entirely inside a non-writable PE section (.rdata)."""
+    for s in sections:
+        chars = int(s["characteristics"], 16)
+        is_writable = bool(chars & 0x80000000)
+        if is_writable:
+            continue
+        vaddr = s["vaddr"]
+        if vaddr <= rva and rva + 16 <= vaddr + s["raw_size"]:
+            off = s["raw_ptr"] + (rva - vaddr)
+            if 0 <= off and off + 16 <= len(data):
+                return data[off:off + 16]
     return None
 
 
@@ -81,7 +180,6 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
         if begin_rva == 0 and end_rva == 0:
             continue
 
-        # Dereference indirect primary RUNTIME_FUNCTION chains (UnwindData & 1)
         is_indirect = bool(unwind_rva & 1)
         cur_begin, cur_end, cur_unwind = begin_rva, end_rva, unwind_rva
         hops = 0
@@ -92,7 +190,6 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             cur_begin, cur_end, cur_unwind = struct.unpack_from("<III", data, target_off)
             hops += 1
 
-        # Walk UNWIND_INFO and optional UNW_FLAG_CHAININFO to root descriptor
         flags = 0
         prolog_size = 0
         code_count = 0
@@ -131,7 +228,6 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             if (u_flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) and trail_off + 4 <= len(data):
                 handler_rva = struct.unpack_from("<I", data, trail_off)[0]
                 hdata_off = trail_off + 4
-                # Attempt to decode Win64 SEH SCOPE_TABLE (Count + ScopeRecord[Count])
                 if hdata_off + 4 <= len(data):
                     sc_count = struct.unpack_from("<I", data, hdata_off)[0]
                     if 0 < sc_count <= 256 and hdata_off + 4 + sc_count * 16 <= len(data):
@@ -178,6 +274,7 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             "scope_records": scope_records,
             "try_ranges": try_ranges,
             "landing_pads": sorted(landing_pads),
+            "from_pdata": True,
         })
     return funcs
 
@@ -297,111 +394,1137 @@ def _in_ranges(rva: int, ranges: List[Tuple[int, int]]) -> bool:
     return any(lo <= rva < hi for lo, hi in ranges)
 
 
-def _discover_internal_bb_rvas(
+def _exec_section_for_rva(sections: List[Dict[str, Any]], rva: int) -> Optional[Dict[str, Any]]:
+    for s in sections:
+        chars = int(s["characteristics"], 16)
+        if not (chars & 0x20000000):  # IMAGE_SCN_MEM_EXECUTE
+            continue
+        end = s["vaddr"] + min(s["vsize"] if s["vsize"] > 0 else s["raw_size"], s["raw_size"])
+        if s["vaddr"] <= rva < end:
+            return s
+    return None
+
+
+def _discover_all_functions(
     data: bytes,
     sections: List[Dict[str, Any]],
     image_base: int,
-    func: Dict[str, Any],
+    entry_rva: int,
+    pdata_funcs: List[Dict[str, Any]],
     md: Any,
-) -> Tuple[List[int], int]:
-    """Disassemble a function with Capstone to find internal call-return/branch BBs and __try mem ops."""
-    begin_rva = func["begin_rva"]
-    end_rva = func["end_rva"]
-    bb_rvas: Set[int] = {begin_rva}
-    bb_rvas.update(func["landing_pads"])
-    try_mem_ops = 0
+) -> List[Dict[str, Any]]:
+    """Combine .pdata functions with leaf functions discovered via entry_rva & direct call targets."""
+    by_begin: Dict[int, Dict[str, Any]] = {}
+    for f in pdata_funcs:
+        by_begin.setdefault(f["begin_rva"], f)
 
-    code_off = _rva_to_off(sections, begin_rva)
-    if code_off is None or md is None:
-        return sorted(bb_rvas), try_mem_ops
+    def make_leaf(rva: int) -> Dict[str, Any]:
+        return {
+            "begin_rva": rva,
+            "end_rva": 0,
+            "unwind_rva": 0,
+            "is_indirect": False,
+            "is_chained": False,
+            "flags": 0,
+            "has_ehandler": False,
+            "has_uhandler": False,
+            "prolog_size": 0,
+            "code_count": 0,
+            "frame_reg": 0,
+            "frame_off": 0,
+            "handler_rva": 0,
+            "scope_records": [],
+            "try_ranges": [],
+            "landing_pads": [],
+            "from_pdata": False,
+        }
 
-    size = max(0, end_rva - begin_rva)
-    code_slice = data[code_off:min(len(data), code_off + size)]
-    try_ranges = func["try_ranges"]
+    if entry_rva != 0 and entry_rva not in by_begin and _exec_section_for_rva(sections, entry_rva):
+        by_begin[entry_rva] = make_leaf(entry_rva)
 
-    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM
+    if md is None:
+        return [by_begin[k] for k in sorted(by_begin.keys())]
 
-    for insn in md.disasm(code_slice, image_base + begin_rva):
-        rva = insn.address - image_base
-        nxt_rva = rva + insn.size
-        mnem = insn.mnemonic
-        if try_ranges and _in_ranges(rva, try_ranges):
-            if any(op.type == X86_OP_MEM for op in insn.operands):
-                try_mem_ops += 1
-        if mnem == "call" and begin_rva < nxt_rva < end_rva:
-            # Conservative continuation target for C++ FuncInfo catch landing pads
-            if func["has_ehandler"] and not func["scope_records"]:
-                bb_rvas.add(nxt_rva)
-        elif mnem.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
-            tgt = insn.operands[0].imm - image_base
-            if begin_rva <= tgt < end_rva:
-                bb_rvas.add(tgt)
+    from capstone.x86_const import X86_OP_IMM
 
-    return sorted(bb_rvas), try_mem_ops
+    # Recursively scan code for direct call targets inside executable sections.
+    scanned: Set[int] = set()
+    queue: List[int] = sorted(by_begin.keys())
+    while queue:
+        fn_rva = queue.pop(0)
+        if fn_rva in scanned:
+            continue
+        scanned.add(fn_rva)
+        fn = by_begin[fn_rva]
+        sec = _exec_section_for_rva(sections, fn_rva)
+        if sec is None:
+            continue
+        sec_end = sec["vaddr"] + min(sec["vsize"] if sec["vsize"] > 0 else sec["raw_size"], sec["raw_size"])
+        limit_rva = fn["end_rva"] if fn["end_rva"] > fn_rva else sec_end
+        off = _rva_to_off(sections, fn_rva)
+        if off is None:
+            continue
+        code_slice = data[off:min(len(data), off + (limit_rva - fn_rva))]
+        max_branch_tgt = fn_rva
+        for insn in md.disasm(code_slice, image_base + fn_rva):
+            rva = insn.address - image_base
+            nxt = rva + insn.size
+            mnem = insn.mnemonic
+            if mnem == "call" and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt = insn.operands[0].imm - image_base
+                if tgt not in by_begin and _exec_section_for_rva(sections, tgt):
+                    by_begin[tgt] = make_leaf(tgt)
+                    queue.append(tgt)
+            elif mnem.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt = insn.operands[0].imm - image_base
+                if fn_rva <= tgt < limit_rva and tgt > max_branch_tgt:
+                    max_branch_tgt = tgt
+            if not fn["from_pdata"] and mnem in ("ret", "int3", "ud2") and nxt > max_branch_tgt:
+                # For non-.pdata leaf functions, stop scanning once past last reachable branch target.
+                if mnem == "int3":
+                    break
+
+    # Assign exact end_rva for every synthetic (non-.pdata) leaf function.
+    sorted_rvas = sorted(by_begin.keys())
+    for idx, rva in enumerate(sorted_rvas):
+        fn = by_begin[rva]
+        if fn["end_rva"] > rva:
+            continue
+        sec = _exec_section_for_rva(sections, rva)
+        if sec is None:
+            fn["end_rva"] = rva
+            continue
+        sec_end = sec["vaddr"] + min(sec["vsize"] if sec["vsize"] > 0 else sec["raw_size"], sec["raw_size"])
+        next_start = sorted_rvas[idx + 1] if (idx + 1) < len(sorted_rvas) else sec_end
+        cap = min(sec_end, next_start)
+        off = _rva_to_off(sections, rva)
+        if off is None:
+            fn["end_rva"] = cap
+            continue
+        code_slice = data[off:min(len(data), off + (cap - rva))]
+        end_rva = rva
+        max_tgt = rva
+        for insn in md.disasm(code_slice, image_base + rva):
+            irva = insn.address - image_base
+            nxt = irva + insn.size
+            mnem = insn.mnemonic
+            if mnem == "int3" and irva >= max_tgt:
+                break
+            if mnem.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt = insn.operands[0].imm - image_base
+                if rva <= tgt < cap and tgt > max_tgt:
+                    max_tgt = tgt
+            end_rva = nxt
+            if mnem == "ret" and nxt > max_tgt:
+                # Trim trailing alignment NOPs / INT3 after final ret.
+                break
+        fn["end_rva"] = max(rva, end_rva)
+
+    return [by_begin[k] for k in sorted_rvas]
+
+
+def _insn_flag_rw(insn: Any) -> Tuple[int, int]:
+    """Return (read_flags, write_flags) bitmasks for backward RFLAGS liveness analysis."""
+    from capstone.x86_const import X86_OP_IMM
+
+    mnem = insn.mnemonic
+    ops = insn.operands
+    if mnem in ("nop", "lea", "mov", "movabs", "movzx", "movsx", "movsxd", "xchg",
+                "push", "pop", "cdq", "cqo", "cdqe", "cwde", "jmp", "int3", "ud2"):
+        return 0, 0
+    if mnem in ("call", "ret"):
+        return 0, K_ALL_ARITH
+    if mnem == "pushfq":
+        return K_ALL_ARITH | K_DF, 0
+    if mnem == "popfq":
+        return 0, K_ALL_ARITH | K_DF
+    if mnem == "stc" or mnem == "clc":
+        return 0, K_CF
+    if mnem == "cmc":
+        return K_CF, K_CF
+    if mnem in ("cld", "std"):
+        return 0, K_DF
+    if mnem == "ptest":
+        return 0, K_ALL_ARITH
+    if mnem in ("add", "sub", "cmp", "neg"):
+        return 0, K_ALL_ARITH
+    if mnem in ("adc", "sbb"):
+        return K_CF, K_ALL_ARITH
+    if mnem in ("inc", "dec"):
+        return 0, K_PF | K_AF | K_ZF | K_SF | K_OF
+    if mnem in ("and", "or", "xor", "test"):
+        return 0, K_ALL_ARITH
+    if mnem in ("shl", "sal", "shr", "sar"):
+        if len(ops) >= 2 and ops[1].type == X86_OP_IMM:
+            cnt = ops[1].imm & (63 if ops[0].size == 8 else 31)
+            if cnt == 0:
+                return 0, 0
+            return 0, K_CF | K_PF | K_ZF | K_SF | (K_OF if cnt == 1 else 0)
+        # Variable count (CL) may be 0 at runtime -> preserves incoming flags!
+        return K_ALL_ARITH, 0
+    if mnem in ("mul", "imul"):
+        return 0, K_CF | K_OF
+    if mnem in ("div", "idiv"):
+        return 0, K_ALL_ARITH
+    if mnem in ("bsf", "bsr"):
+        return 0, K_ZF
+    if mnem.startswith("cmov"):
+        suf = mnem[4:]
+        if suf in CC_MAP:
+            return CC_MAP[suf][1], 0
+    if mnem.startswith("set"):
+        suf = mnem[3:]
+        if suf in CC_MAP:
+            return CC_MAP[suf][1], 0
+    if mnem.startswith("j") and mnem != "jmp":
+        suf = mnem[1:]
+        if suf in CC_MAP:
+            return CC_MAP[suf][1], 0
+    return 0, 0
+
+
+class FunctionCFG:
+    """Basic-block CFG + backward RFLAGS liveness + forward known-zero XMM analysis."""
+
+    def __init__(self, func: Dict[str, Any], insns: List[Any], image_base: int):
+        self.func = func
+        self.image_base = image_base
+        self.begin_rva = func["begin_rva"]
+        self.end_rva = func["end_rva"]
+        self.blocks: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
+        self.branch_targets: Set[int] = set(func["landing_pads"])
+        self.insn_live_out: Dict[int, int] = {}
+        self.known_zero_in: Dict[int, int] = {}
+        self.try_mem_ops = 0
+        self._build_blocks(insns)
+        self._solve_flag_liveness()
+        self._solve_known_zero_xmm()
+
+    def _build_blocks(self, insns: List[Any]) -> None:
+        from capstone.x86_const import X86_OP_IMM, X86_OP_MEM
+
+        if not insns:
+            return
+        valid_rvas = {insn.address - self.image_base for insn in insns}
+        bb_starts: Set[int] = {insns[0].address - self.image_base}
+        for lp in self.func["landing_pads"]:
+            if lp in valid_rvas:
+                bb_starts.add(lp)
+
+        try_ranges = self.func["try_ranges"]
+        for insn in insns:
+            rva = insn.address - self.image_base
+            nxt = rva + insn.size
+            mnem = insn.mnemonic
+            if try_ranges and _in_ranges(rva, try_ranges):
+                if any(op.type == X86_OP_MEM for op in insn.operands):
+                    self.try_mem_ops += 1
+            if mnem == "call" and self.func["has_ehandler"] and not self.func["scope_records"]:
+                if nxt in valid_rvas:
+                    bb_starts.add(nxt)
+                    self.branch_targets.add(nxt)
+            elif mnem.startswith("j"):
+                if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                    tgt = insn.operands[0].imm - self.image_base
+                    if tgt in valid_rvas:
+                        bb_starts.add(tgt)
+                        self.branch_targets.add(tgt)
+                if nxt in valid_rvas:
+                    bb_starts.add(nxt)
+            elif mnem in ("ret", "int3", "ud2"):
+                if nxt in valid_rvas:
+                    bb_starts.add(nxt)
+
+        sorted_starts = sorted(bb_starts)
+        rva_to_idx = {insn.address - self.image_base: i for i, insn in enumerate(insns)}
+
+        for b_idx, start_rva in enumerate(sorted_starts):
+            i0 = rva_to_idx[start_rva]
+            i1 = rva_to_idx[sorted_starts[b_idx + 1]] if (b_idx + 1) < len(sorted_starts) else len(insns)
+            bb_insns = insns[i0:i1]
+            self.blocks[start_rva] = {"insns": bb_insns, "succs": []}
+
+        for start_rva, bb in self.blocks.items():
+            bb_insns = bb["insns"]
+            if not bb_insns:
+                continue
+            last = bb_insns[-1]
+            last_rva = last.address - self.image_base
+            fall = last_rva + last.size
+            mnem = last.mnemonic
+            succs: List[int] = []
+            if mnem in ("ret", "int3", "ud2"):
+                pass
+            elif mnem == "jmp":
+                if last.operands and last.operands[0].type == X86_OP_IMM:
+                    tgt = last.operands[0].imm - self.image_base
+                    if tgt in self.blocks:
+                        succs.append(tgt)
+            elif mnem.startswith("j"):
+                if last.operands and last.operands[0].type == X86_OP_IMM:
+                    tgt = last.operands[0].imm - self.image_base
+                    if tgt in self.blocks:
+                        succs.append(tgt)
+                if fall in self.blocks and fall not in succs:
+                    succs.append(fall)
+            else:
+                if fall in self.blocks:
+                    succs.append(fall)
+            bb["succs"] = succs
+
+    def _solve_flag_liveness(self) -> None:
+        live_in: Dict[int, int] = {b: 0 for b in self.blocks}
+        changed = True
+        while changed:
+            changed = False
+            for b in reversed(list(self.blocks.keys())):
+                live = 0
+                for s in self.blocks[b]["succs"]:
+                    live |= live_in[s]
+                for insn in reversed(self.blocks[b]["insns"]):
+                    rva = insn.address - self.image_base
+                    self.insn_live_out[rva] = live
+                    rf, wf = _insn_flag_rw(insn)
+                    live = rf | (live & ~wf)
+                if live != live_in[b]:
+                    live_in[b] = live
+                    changed = True
+
+    def _solve_known_zero_xmm(self) -> None:
+        from capstone.x86_const import X86_OP_REG
+
+        if not self.blocks:
+            return
+        bb_order = list(self.blocks.keys())
+        entry_bb = bb_order[0]
+        preds: Dict[int, List[int]] = {b: [] for b in bb_order}
+        for b, bb in self.blocks.items():
+            for s in bb["succs"]:
+                preds[s].append(b)
+
+        zero_in: Dict[int, int] = {b: (0 if b == entry_bb else 0xFFFF) for b in bb_order}
+        zero_out: Dict[int, int] = {b: 0xFFFF for b in bb_order}
+
+        def step_zero(mask: int, insn: Any) -> int:
+            mnem = insn.mnemonic
+            ops = insn.operands
+            if mnem == "call":
+                return 0
+            if (
+                mnem in ("pxor", "xorps", "xorpd")
+                and len(ops) == 2
+                and ops[0].type == X86_OP_REG
+                and ops[1].type == X86_OP_REG
+                and ops[0].reg == ops[1].reg
+            ):
+                rn = insn.reg_name(ops[0].reg)
+                if rn.startswith("xmm"):
+                    return mask | (1 << int(rn[3:]))
+            if ops and ops[0].type == X86_OP_REG and mnem not in ("ptest", "ucomisd", "ucomiss", "comisd", "comiss"):
+                rn = insn.reg_name(ops[0].reg)
+                if rn.startswith("xmm"):
+                    return mask & ~(1 << int(rn[3:]))
+            return mask
+
+        changed = True
+        while changed:
+            changed = False
+            for b in bb_order:
+                if b == entry_bb:
+                    zin = 0
+                elif not preds[b]:
+                    zin = 0
+                else:
+                    zin = 0xFFFF
+                    for p in preds[b]:
+                        zin &= zero_out[p]
+                zero_in[b] = zin
+                cur = zin
+                for insn in self.blocks[b]["insns"]:
+                    cur = step_zero(cur, insn)
+                if cur != zero_out[b]:
+                    zero_out[b] = cur
+                    changed = True
+
+        self.known_zero_in = zero_in
+
+
+def _c_uint_type(size: int) -> str:
+    return {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}[size]
+
+
+def _c_sint_type(size: int) -> str:
+    return {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}[size]
+
+
+def _fmt_imm(imm: int, size: int) -> str:
+    if size == 1:
+        return f"uint8_t(0x{imm & 0xFF:02x}u)"
+    if size == 2:
+        return f"uint16_t(0x{imm & 0xFFFF:04x}u)"
+    if size == 4:
+        return f"uint32_t(0x{imm & 0xFFFFFFFF:08x}u)"
+    return f"0x{imm & 0xFFFFFFFFFFFFFFFF:x}ULL"
+
+
+class _RegEmitter:
+    """Unified register accessor supporting both --opt-promote=on (locals) and --opt-promote=off (ctx->)."""
+
+    def __init__(self, promote: bool, has_local_rf: bool = False):
+        self.promote = promote
+        self.has_local_rf = promote and has_local_rf
+
+    def gpr_lval(self, idx: int) -> str:
+        return f"r{idx}" if self.promote else f"ctx->gpr[{idx}]"
+
+    def rf_lval(self) -> str:
+        return "rf" if self.has_local_rf else "ctx->rflags"
+
+    def rd_gpr(self, idx: int, width: str) -> str:
+        lv = self.gpr_lval(idx)
+        return {
+            "64": lv,
+            "32": f"recomp::local::rd32({lv})",
+            "16": f"recomp::local::rd16({lv})",
+            "8l": f"recomp::local::rd8l({lv})",
+            "8h": f"recomp::local::rd8h({lv})",
+        }[width]
+
+    def wr_gpr(self, idx: int, width: str, val_expr: str) -> str:
+        lv = self.gpr_lval(idx)
+        return {
+            "64": f"recomp::local::wr64({lv}, {val_expr});",
+            "32": f"recomp::local::wr32({lv}, {val_expr});",
+            "16": f"recomp::local::wr16({lv}, {val_expr});",
+            "8l": f"recomp::local::wr8l({lv}, {val_expr});",
+            "8h": f"recomp::local::wr8h({lv}, {val_expr});",
+        }[width]
+
+    def rd_xmm(self, idx: int) -> str:
+        return f"x{idx}" if self.promote else f"recomp::rd_xmm(ctx, {idx})"
+
+    def wr_xmm(self, idx: int, val_expr: str) -> str:
+        if self.promote:
+            return f"x{idx} = {val_expr};"
+        return f"recomp::wr_xmm(ctx, {idx}, {val_expr});"
+
+
+def _emit_mem_ea(insn: Any, op: Any, rva: int, re: _RegEmitter) -> Tuple[str, Optional[int]]:
+    """Return (ea_cpp_expr, rip_relative_rva_or_None)."""
+    mem = op.mem
+    parts: List[str] = []
+    rip_rva: Optional[int] = None
+
+    if mem.segment:
+        seg = insn.reg_name(mem.segment)
+        if seg == "gs":
+            parts.append("gs_base" if re.promote else "ctx->gs_base")
+
+    if mem.base:
+        bname = insn.reg_name(mem.base)
+        if bname == "rip":
+            target_rva = (rva + insn.size + mem.disp) & 0xFFFFFFFFFFFFFFFF
+            rip_rva = target_rva
+            return f"(g_this_mod_base + 0x{target_rva:x}ULL)", rip_rva
+        bidx, bwidth = REG_MAP[bname]
+        if bwidth == "64":
+            parts.append(re.gpr_lval(bidx))
+        else:
+            parts.append(f"uint64_t({re.rd_gpr(bidx, bwidth)})")
+
+    if mem.index:
+        iname = insn.reg_name(mem.index)
+        iidx, iwidth = REG_MAP[iname]
+        ival = re.gpr_lval(iidx) if iwidth == "64" else f"uint64_t({re.rd_gpr(iidx, iwidth)})"
+        if mem.scale == 1:
+            parts.append(ival)
+        else:
+            parts.append(f"({ival} * {mem.scale}ULL)")
+
+    if mem.disp != 0 or not parts:
+        if mem.disp >= 0:
+            parts.append(f"0x{mem.disp:x}ULL")
+        else:
+            parts.append(f"0x{mem.disp & 0xFFFFFFFFFFFFFFFF:x}ULL")
+
+    expr = " + ".join(parts)
+    return f"({expr})", rip_rva
+
+
+def _emit_insn_cpp(
+    insn: Any,
+    rva: int,
+    cfg: FunctionCFG,
+    ana: Optional[RegPromoteAnalysis],
+    re: _RegEmitter,
+    known_fn_rvas: Set[int],
+    data: bytes,
+    sections: List[Dict[str, Any]],
+    known_zero_mask: int,
+    xmm_rdata_rva: Dict[int, int],
+    stats: Dict[str, int],
+    indent: str,
+) -> Tuple[List[str], int]:
+    """Lower one x86_64 instruction into C++20/NEON statements; return (lines, new_known_zero_mask)."""
+    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
+
+    mnem = insn.mnemonic
+    ops = insn.operands
+    nxt_rva = rva + insn.size
+    live = cfg.insn_live_out.get(rva, 0)
+    rf = re.rf_lval()
+    out: List[str] = []
+
+    def op_reg_info(op: Any) -> Tuple[str, int, str]:
+        rn = insn.reg_name(op.reg)
+        if rn.startswith("xmm"):
+            return "xmm", int(rn[3:]), "128"
+        if rn in REG_MAP:
+            idx, w = REG_MAP[rn]
+            return "gpr", idx, w
+        return "other", -1, ""
+
+    def read_int_op(op: Any, width_bytes: int) -> str:
+        if op.type == X86_OP_IMM:
+            return _fmt_imm(op.imm, width_bytes)
+        if op.type == X86_OP_REG:
+            _, idx, w = op_reg_info(op)
+            return re.rd_gpr(idx, w)
+        if op.type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, op, rva, re)
+            return f"recomp::mem_r<{_c_uint_type(width_bytes)}>({ea})"
+        raise ValueError(f"Unsupported int operand in {mnem}")
+
+    def read_xmm_op(op: Any) -> Tuple[str, Optional[int]]:
+        """Return (xmm_cpp_expr, optional_rdata_rva_if_known)."""
+        if op.type == X86_OP_REG:
+            _, idx, _ = op_reg_info(op)
+            return re.rd_xmm(idx), xmm_rdata_rva.get(idx)
+        if op.type == X86_OP_MEM:
+            ea, rip_rva = _emit_mem_ea(insn, op, rva, re)
+            return f"recomp::mem_r_xmm({ea})", rip_rva
+        raise ValueError(f"Unsupported xmm operand in {mnem}")
+
+    def write_gpr_op(op: Any, val_expr: str) -> str:
+        _, idx, w = op_reg_info(op)
+        return re.wr_gpr(idx, w, val_expr)
+
+    # Track known-zero and .rdata provenance updates for XMM destinations
+    def update_xmm_meta_write(dst_idx: int, is_zero: bool = False, rdata_src_rva: Optional[int] = None) -> int:
+        if rdata_src_rva is not None:
+            xmm_rdata_rva[dst_idx] = rdata_src_rva
+        else:
+            xmm_rdata_rva.pop(dst_idx, None)
+        if is_zero:
+            return known_zero_mask | (1 << dst_idx)
+        return known_zero_mask & ~(1 << dst_idx)
+
+    # ---- NOP / Trap ----
+    if mnem == "nop":
+        return out, known_zero_mask
+    if mnem in ("int3", "ud2"):
+        out.append(f"{indent}std::abort();")
+        return out, known_zero_mask
+
+    # ---- Flag toggles ----
+    if mnem == "stc":
+        out.append(f"{indent}{rf} |= recomp::kCF;")
+        return out, known_zero_mask
+    if mnem == "clc":
+        out.append(f"{indent}{rf} &= ~recomp::kCF;")
+        return out, known_zero_mask
+    if mnem == "cmc":
+        out.append(f"{indent}{rf} ^= recomp::kCF;")
+        return out, known_zero_mask
+    if mnem == "cld":
+        out.append(f"{indent}{rf} &= ~recomp::kDF;")
+        return out, known_zero_mask
+    if mnem == "std":
+        out.append(f"{indent}{rf} |= recomp::kDF;")
+        return out, known_zero_mask
+
+    # ---- Stack ops ----
+    if mnem == "push":
+        rsp = re.gpr_lval(4)
+        src = read_int_op(ops[0], 8)
+        out.append(f"{indent}{{ const uint64_t _pv = {src}; {rsp} -= 8ULL; recomp::mem_w<uint64_t>({rsp}, _pv); }}")
+        return out, known_zero_mask
+    if mnem == "pop":
+        rsp = re.gpr_lval(4)
+        out.append(f"{indent}{{ const uint64_t _pv = recomp::mem_r<uint64_t>({rsp}); {rsp} += 8ULL; {write_gpr_op(ops[0], '_pv')} }}")
+        return out, known_zero_mask
+    if mnem == "pushfq":
+        rsp = re.gpr_lval(4)
+        out.append(f"{indent}{rsp} -= 8ULL; recomp::mem_w<uint64_t>({rsp}, {rf} | 0x202ULL);")
+        return out, known_zero_mask
+    if mnem == "popfq":
+        rsp = re.gpr_lval(4)
+        out.append(f"{indent}{rf} = (recomp::mem_r<uint64_t>({rsp}) & 0x0000000000244FD5ULL) | 0x202ULL; {rsp} += 8ULL;")
+        return out, known_zero_mask
+
+    # ---- CALL / RET ----
+    if mnem == "call":
+        rsp = re.gpr_lval(4)
+        direct_target_rva: Optional[int] = None
+        if ops[0].type == X86_OP_IMM:
+            tgt_rva = ops[0].imm - cfg.image_base
+            if tgt_rva in known_fn_rvas:
+                direct_target_rva = tgt_rva
+        if direct_target_rva is None:
+            tgt_expr = read_int_op(ops[0], 8)
+            out.append(f"{indent}{{ const uint64_t _tgt = {tgt_expr};")
+            inner = indent + "    "
+        else:
+            inner = indent
+        out.append(f"{inner}{rsp} -= 8ULL;")
+        out.append(f"{inner}recomp::mem_w<uint64_t>({rsp}, g_this_mod_base + 0x{nxt_rva:08x}ULL);")
+        if ana is not None:
+            fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+            out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=inner))
+        if direct_target_rva is not None:
+            out.append(f"{inner}f_{direct_target_rva:08x}(ctx);")
+        else:
+            out.append(f"{inner}recomp::dispatch_indirect(ctx, _tgt);")
+        if ana is not None:
+            rmask = ana.call_reload_map.get(rva, 0)
+            out.extend(emit_reload_mask(rmask, ana.touches_flags, indent=inner))
+        if direct_target_rva is None:
+            out.append(f"{indent}}}")
+        xmm_rdata_rva.clear()
+        return out, 0
+
+    if mnem == "ret":
+        rsp = re.gpr_lval(4)
+        out.append(f"{indent}ctx->rip = recomp::mem_r<uint64_t>({rsp});")
+        pop_bytes = 8 + (ops[0].imm if ops and ops[0].type == X86_OP_IMM else 0)
+        out.append(f"{indent}{rsp} += {pop_bytes}ULL;")
+        if ana is not None:
+            fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+            out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent))
+        out.append(f"{indent}return;")
+        return out, known_zero_mask
+
+    # ---- Jumps ----
+    if mnem == "jmp":
+        if ops[0].type == X86_OP_IMM:
+            tgt_rva = ops[0].imm - cfg.image_base
+            if tgt_rva in cfg.blocks:
+                out.append(f"{indent}goto L_{tgt_rva:08x};")
+                return out, known_zero_mask
+            # Tail jump to another lifted function or external address
+            if ana is not None:
+                fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+                out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent))
+            if tgt_rva in known_fn_rvas:
+                out.append(f"{indent}f_{tgt_rva:08x}(ctx); return;")
+            else:
+                out.append(f"{indent}recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva:08x}ULL); return;")
+            return out, known_zero_mask
+        # Indirect tail jump (e.g., jmp qword ptr [rip + disp])
+        tgt_expr = read_int_op(ops[0], 8)
+        out.append(f"{indent}{{ const uint64_t _tgt = {tgt_expr};")
+        if ana is not None:
+            fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+            out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent + "    "))
+        out.append(f"{indent}    recomp::dispatch_indirect(ctx, _tgt); return; }}")
+        return out, known_zero_mask
+
+    if mnem.startswith("j") and mnem[1:] in CC_MAP:
+        cc_fn, _ = CC_MAP[mnem[1:]]
+        tgt_rva = ops[0].imm - cfg.image_base
+        out.append(f"{indent}if (recomp::local::{cc_fn}({rf})) goto L_{tgt_rva:08x};")
+        return out, known_zero_mask
+
+    # ---- Data movement ----
+    if mnem in ("mov", "movabs"):
+        w = ops[0].size
+        src = read_int_op(ops[1], w)
+        if ops[0].type == X86_OP_REG:
+            out.append(f"{indent}{write_gpr_op(ops[0], src)}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<{_c_uint_type(w)}>({ea}, {src});")
+        return out, known_zero_mask
+
+    if mnem == "lea":
+        ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+        dst_w = ops[0].size
+        val = f"static_cast<{_c_uint_type(dst_w)}>({ea})" if dst_w != 8 else ea
+        out.append(f"{indent}{write_gpr_op(ops[0], val)}")
+        return out, known_zero_mask
+
+    if mnem == "movzx":
+        src = read_int_op(ops[1], ops[1].size)
+        dst_t = _c_uint_type(ops[0].size)
+        out.append(f"{indent}{write_gpr_op(ops[0], f'static_cast<{dst_t}>({src})')}")
+        return out, known_zero_mask
+
+    if mnem in ("movsx", "movsxd"):
+        src = read_int_op(ops[1], ops[1].size)
+        src_st = _c_sint_type(ops[1].size)
+        dst_st = _c_sint_type(ops[0].size)
+        dst_ut = _c_uint_type(ops[0].size)
+        out.append(f"{indent}{write_gpr_op(ops[0], f'static_cast<{dst_ut}>(static_cast<{dst_st}>(static_cast<{src_st}>({src})))')}")
+        return out, known_zero_mask
+
+    if mnem == "cdqe":
+        rax = re.gpr_lval(0)
+        out.append(f"{indent}{rax} = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(recomp::local::rd32({rax}))));")
+        return out, known_zero_mask
+    if mnem == "cdq":
+        rax, rdx = re.gpr_lval(0), re.gpr_lval(2)
+        out.append(f"{indent}{rdx} = static_cast<uint32_t>(static_cast<int32_t>(recomp::local::rd32({rax})) >> 31);")
+        return out, known_zero_mask
+    if mnem == "cqo":
+        rax, rdx = re.gpr_lval(0), re.gpr_lval(2)
+        out.append(f"{indent}{rdx} = static_cast<uint64_t>(static_cast<int64_t>({rax}) >> 63);")
+        return out, known_zero_mask
+
+    # ---- CMOVcc (32-bit ALWAYS zero-extends dst even when condition is FALSE!) ----
+    if mnem.startswith("cmov") and mnem[4:] in CC_MAP:
+        cc_fn, _ = CC_MAP[mnem[4:]]
+        w = ops[0].size
+        src = read_int_op(ops[1], w)
+        _, didx, dw = op_reg_info(ops[0])
+        if dw == "32":
+            cur = re.rd_gpr(didx, "32")
+            out.append(f"{indent}{re.wr_gpr(didx, '32', f'(recomp::local::{cc_fn}({rf}) ? {src} : {cur})')}")
+        else:
+            out.append(f"{indent}if (recomp::local::{cc_fn}({rf})) {{ {re.wr_gpr(didx, dw, src)} }}")
+        return out, known_zero_mask
+
+    # ---- SETcc ----
+    if mnem.startswith("set") and mnem[3:] in CC_MAP:
+        cc_fn, _ = CC_MAP[mnem[3:]]
+        expr = f"uint8_t(recomp::local::{cc_fn}({rf}) ? 1u : 0u)"
+        if ops[0].type == X86_OP_REG:
+            out.append(f"{indent}{write_gpr_op(ops[0], expr)}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint8_t>({ea}, {expr});")
+        return out, known_zero_mask
+
+    # ---- Integer binary ALU ----
+    if mnem in ("add", "adc", "sub", "sbb", "and", "or", "xor"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        # Self-zeroing xor reg, reg fast path (still sets flags if live!)
+        src = read_int_op(ops[1], w)
+        fn_name = f"eval_{mnem}_rf<{ut}>"
+        if ops[0].type == X86_OP_REG:
+            _, didx, dw = op_reg_info(ops[0])
+            dst_cur = re.rd_gpr(didx, dw)
+            out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::{fn_name}({rf}, {dst_cur}, {src}, 0x{live:x}ULL)')}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(
+                f"{indent}{{ const uint64_t _ea = {ea}; "
+                f"const {ut} _cur = recomp::mem_r<{ut}>(_ea); "
+                f"recomp::mem_w<{ut}>(_ea, recomp::local::{fn_name}({rf}, _cur, {src}, 0x{live:x}ULL)); }}"
+            )
+        return out, known_zero_mask
+
+    if mnem in ("cmp", "test"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        lhs = read_int_op(ops[0], w)
+        rhs = read_int_op(ops[1], w)
+        out.append(f"{indent}recomp::local::eval_{mnem}_rf<{ut}>({rf}, {lhs}, {rhs}, 0x{live:x}ULL);")
+        return out, known_zero_mask
+
+    if mnem in ("inc", "dec", "neg", "not"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        if ops[0].type == X86_OP_REG:
+            _, didx, dw = op_reg_info(ops[0])
+            cur = re.rd_gpr(didx, dw)
+            if mnem == "not":
+                res = f"static_cast<{ut}>(~({cur}))"
+            else:
+                res = f"recomp::local::eval_{mnem}_rf<{ut}>({rf}, {cur}, 0x{live:x}ULL)"
+            out.append(f"{indent}{re.wr_gpr(didx, dw, res)}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            if mnem == "not":
+                out.append(f"{indent}{{ const uint64_t _ea = {ea}; recomp::mem_w<{ut}>(_ea, static_cast<{ut}>(~recomp::mem_r<{ut}>(_ea))); }}")
+            else:
+                out.append(
+                    f"{indent}{{ const uint64_t _ea = {ea}; "
+                    f"recomp::mem_w<{ut}>(_ea, recomp::local::eval_{mnem}_rf<{ut}>({rf}, recomp::mem_r<{ut}>(_ea), 0x{live:x}ULL)); }}"
+                )
+        return out, known_zero_mask
+
+    if mnem in ("shl", "sal", "shr", "sar"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        helper = "eval_shl_rf" if mnem in ("shl", "sal") else f"eval_{mnem}_rf"
+        if len(ops) == 1:
+            cnt_expr = "1u"
+        elif ops[1].type == X86_OP_IMM:
+            cnt_expr = f"{ops[1].imm & 0xFF}u"
+        else:
+            cnt_expr = f"static_cast<uint32_t>({re.rd_gpr(1, '8l')})"
+        if ops[0].type == X86_OP_REG:
+            _, didx, dw = op_reg_info(ops[0])
+            cur = re.rd_gpr(didx, dw)
+            out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::{helper}<{ut}>({rf}, {cur}, {cnt_expr}, 0x{live:x}ULL)')}")
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(
+                f"{indent}{{ const uint64_t _ea = {ea}; "
+                f"recomp::mem_w<{ut}>(_ea, recomp::local::{helper}<{ut}>({rf}, recomp::mem_r<{ut}>(_ea), {cnt_expr}, 0x{live:x}ULL)); }}"
+            )
+        return out, known_zero_mask
+
+    if mnem in ("bsf", "bsr"):
+        w = ops[0].size
+        ut = _c_uint_type(w)
+        _, didx, dw = op_reg_info(ops[0])
+        dst_cur = re.rd_gpr(didx, dw)
+        src = read_int_op(ops[1], w)
+        out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::eval_{mnem}_rf<{ut}>({rf}, {dst_cur}, {src}, 0x{live:x}ULL)')}")
+        return out, known_zero_mask
+
+    if mnem == "mul":
+        w = ops[0].size
+        src = read_int_op(ops[0], w)
+        rax, rdx = re.gpr_lval(0), re.gpr_lval(2)
+        if w == 8:
+            out.append(f"{indent}recomp::local::eval_mul64_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+        elif w == 4:
+            out.append(f"{indent}recomp::local::eval_mul32_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+        else:
+            raise ValueError(f"Unsupported mul width {w}")
+        return out, known_zero_mask
+
+    if mnem == "imul":
+        if len(ops) == 1:
+            w = ops[0].size
+            src = read_int_op(ops[0], w)
+            rax, rdx = re.gpr_lval(0), re.gpr_lval(2)
+            if w == 8:
+                out.append(f"{indent}recomp::local::eval_imul64_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+            elif w == 4:
+                out.append(f"{indent}recomp::local::eval_imul32_rf({rf}, {rax}, {rdx}, {src}, 0x{live:x}ULL);")
+            else:
+                raise ValueError(f"Unsupported 1-op imul width {w}")
+        elif len(ops) == 2:
+            w = ops[0].size
+            ut = _c_uint_type(w)
+            _, didx, dw = op_reg_info(ops[0])
+            lhs = re.rd_gpr(didx, dw)
+            rhs = read_int_op(ops[1], w)
+            out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::eval_imul_trunc_rf<{ut}>({rf}, {lhs}, {rhs}, 0x{live:x}ULL)')}")
+        else:
+            w = ops[0].size
+            ut = _c_uint_type(w)
+            _, didx, dw = op_reg_info(ops[0])
+            lhs = read_int_op(ops[1], w)
+            rhs = read_int_op(ops[2], w)
+            out.append(f"{indent}{re.wr_gpr(didx, dw, f'recomp::local::eval_imul_trunc_rf<{ut}>({rf}, {lhs}, {rhs}, 0x{live:x}ULL)')}")
+        return out, known_zero_mask
+
+    if mnem in ("div", "idiv"):
+        w = ops[0].size
+        src = read_int_op(ops[0], w)
+        rax, rdx = re.gpr_lval(0), re.gpr_lval(2)
+        if w == 8:
+            out.append(f"{indent}recomp::local::eval_{mnem}64({rax}, {rdx}, {src});")
+        elif w == 4:
+            out.append(f"{indent}recomp::local::eval_{mnem}32({rax}, {rdx}, {src});")
+        else:
+            raise ValueError(f"Unsupported {mnem} width {w}")
+        return out, known_zero_mask
+
+    # ---- SIMD Data Movement ----
+    if mnem in ("movaps", "movups", "movdqa", "movdqu"):
+        if ops[0].type == X86_OP_REG:
+            _, didx, _ = op_reg_info(ops[0])
+            src_expr, src_rdata = read_xmm_op(ops[1])
+            src_is_zero = False
+            if ops[1].type == X86_OP_REG:
+                _, sidx, _ = op_reg_info(ops[1])
+                src_is_zero = bool(known_zero_mask & (1 << sidx))
+            out.append(f"{indent}{re.wr_xmm(didx, src_expr)}")
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=src_is_zero, rdata_src_rva=src_rdata)
+        else:
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            src_expr, _ = read_xmm_op(ops[1])
+            out.append(f"{indent}recomp::mem_w_xmm({ea}, {src_expr});")
+        return out, known_zero_mask
+
+    if mnem == "movd":
+        if ops[0].type == X86_OP_REG and op_reg_info(ops[0])[0] == "xmm":
+            _, didx, _ = op_reg_info(ops[0])
+            src32 = read_int_op(ops[1], 4)
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::movd_from_u32({src32})')}")
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            val32 = f"recomp::simd::movd_to_u32({re.rd_xmm(sidx)})"
+            if ops[0].type == X86_OP_REG:
+                out.append(f"{indent}{write_gpr_op(ops[0], val32)}")
+            else:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                out.append(f"{indent}recomp::mem_w<uint32_t>({ea}, {val32});")
+        return out, known_zero_mask
+
+    if mnem == "movq":
+        if ops[0].type == X86_OP_REG and op_reg_info(ops[0])[0] == "xmm":
+            _, didx, _ = op_reg_info(ops[0])
+            if ops[1].type == X86_OP_REG and op_reg_info(ops[1])[0] == "xmm":
+                _, sidx, _ = op_reg_info(ops[1])
+                src64 = f"recomp::simd::movq_to_u64({re.rd_xmm(sidx)})"
+            else:
+                src64 = read_int_op(ops[1], 8)
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::movq_from_u64({src64})')}")
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        else:
+            _, sidx, _ = op_reg_info(ops[1])
+            val64 = f"recomp::simd::movq_to_u64({re.rd_xmm(sidx)})"
+            if ops[0].type == X86_OP_REG:
+                out.append(f"{indent}{write_gpr_op(ops[0], val64)}")
+            else:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                out.append(f"{indent}recomp::mem_w<uint64_t>({ea}, {val64});")
+        return out, known_zero_mask
+
+    # ---- SIMD Peephole #1: pxor self-zero & punpcklbw/punpckhbw_zero (UXTL / UXTL2) ----
+    if mnem in ("pxor", "xorps", "xorpd"):
+        _, didx, _ = op_reg_info(ops[0])
+        if ops[1].type == X86_OP_REG and op_reg_info(ops[1])[1] == didx:
+            out.append(f"{indent}{re.wr_xmm(didx, 'vdupq_n_u8(0)')}")
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=True)
+        else:
+            src_expr, _ = read_xmm_op(ops[1])
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::pxor({re.rd_xmm(didx)}, {src_expr})')}")
+            known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    if mnem in ("punpcklbw", "punpckhbw"):
+        _, didx, _ = op_reg_info(ops[0])
+        if ops[1].type == X86_OP_REG and (known_zero_mask & (1 << op_reg_info(ops[1])[1])):
+            stats["peephole_punpck_zero"] += 1
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}_zero({re.rd_xmm(didx)})')}")
+        else:
+            src_expr, _ = read_xmm_op(ops[1])
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD Peephole #2: .rdata 16B pshufb clean-mask / rev32 ----
+    if mnem == "pshufb":
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, mask_rdata_rva = read_xmm_op(ops[1])
+        mask_bytes = _read_rdata_16b(data, sections, mask_rdata_rva) if mask_rdata_rva is not None else None
+        if mask_bytes == _REV32_MASK:
+            stats["peephole_pshufb_rev32"] += 1
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::pshufb_rev32({re.rd_xmm(didx)})')}")
+        elif mask_bytes is not None and all((b & 0x70) == 0 for b in mask_bytes):
+            stats["peephole_pshufb_clean"] += 1
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::pshufb_clean_mask({re.rd_xmm(didx)}, {src_expr})')}")
+        else:
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::pshufb({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD Peephole #3: Immediate vs Variable Shifts ----
+    if mnem in ("psrlw", "psraw", "psllw", "psrld", "psrad", "pslld", "psrldq", "pslldq"):
+        _, didx, _ = op_reg_info(ops[0])
+        if ops[1].type == X86_OP_IMM:
+            stats["peephole_imm_shift"] += 1
+            imm = ops[1].imm & 0xFF
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}_imm<{imm}u>({re.rd_xmm(didx)})')}")
+        else:
+            src_expr, _ = read_xmm_op(ops[1])
+            out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}_var({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD Shuffles with Immediate ----
+    if mnem in ("pshuflw", "pshufhw", "pshufd"):
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        imm = ops[2].imm & 0xFF
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}<0x{imm:02x}u>({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD SSE4.1 Widening Extensions (safe 8-byte mem load!) ----
+    if mnem in ("pmovzxbw", "pmovsxbw", "pmovzxwd", "pmovsxwd", "pmovzxdq", "pmovsxdq"):
+        _, didx, _ = op_reg_info(ops[0])
+        if ops[1].type == X86_OP_MEM:
+            ea, _ = _emit_mem_ea(insn, ops[1], rva, re)
+            src_expr = f"recomp::simd::movq_from_u64(recomp::mem_r<uint64_t>({ea}))"
+        else:
+            src_expr, _ = read_xmm_op(ops[1])
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # ---- SIMD Extracts, Mask & PTEST ----
+    if mnem in ("pextrb", "pextrw", "pextrd", "pextrq"):
+        _, sidx, _ = op_reg_info(ops[1])
+        imm = ops[2].imm & 0xFF
+        val = f"recomp::simd::{mnem}<{imm}u>({re.rd_xmm(sidx)})"
+        if ops[0].type == X86_OP_REG:
+            out.append(f"{indent}{write_gpr_op(ops[0], val)}")
+        else:
+            w = {"pextrb": 1, "pextrw": 2, "pextrd": 4, "pextrq": 8}[mnem]
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<{_c_uint_type(w)}>({ea}, static_cast<{_c_uint_type(w)}>({val}));")
+        return out, known_zero_mask
+
+    if mnem == "pmovmskb":
+        _, sidx, _ = op_reg_info(ops[1])
+        out.append(f"{indent}{write_gpr_op(ops[0], f'recomp::simd::pmovmskb({re.rd_xmm(sidx)})')}")
+        return out, known_zero_mask
+
+    if mnem == "ptest":
+        lhs_expr, _ = read_xmm_op(ops[0])
+        rhs_expr, _ = read_xmm_op(ops[1])
+        out.append(f"{indent}recomp::simd::eval_ptest_rf({rf}, {lhs_expr}, {rhs_expr}, 0x{live:x}ULL);")
+        return out, known_zero_mask
+
+    # ---- General Binary SIMD ops ----
+    _BIN_SIMD = {
+        "pand", "pandn", "por",
+        "paddb", "paddw", "paddd", "paddq",
+        "psubb", "psubw", "psubd", "psubq",
+        "paddusw", "psubusw", "paddsw", "psubsw", "pavgb", "pavgw",
+        "pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd",
+        "punpcklwd", "punpckhwd", "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
+        "pmaddwd", "pmulhuw", "pmulhw", "pmullw", "pmulhrsw",
+        "packuswb", "packssdw", "packsswb", "packusdw",
+        "psadbw",
+    }
+    if mnem in _BIN_SIMD:
+        _, didx, _ = op_reg_info(ops[0])
+        src_expr, _ = read_xmm_op(ops[1])
+        out.append(f"{indent}{re.wr_xmm(didx, f'recomp::simd::{mnem}({re.rd_xmm(didx)}, {src_expr})')}")
+        known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
+        return out, known_zero_mask
+
+    # Unsupported opcode (recorded in stats; never silently skipped!)
+    stats["unsupported_insns"] += 1
+    stats["unsupported_mnems"].add(mnem)
+    out.append(f"{indent}// UNSUPPORTED x64 insn 0x{rva:08x}: {mnem} {insn.op_str}")
+    out.append(f"{indent}std::abort();")
+    return out, known_zero_mask
 
 
 def _emit_function_cpp(
     pe_name: str,
     func: Dict[str, Any],
-    bb_rvas: List[int],
-    try_mem_ops: int,
+    cfg: FunctionCFG,
+    ana: Optional[RegPromoteAnalysis],
+    opt_promote: bool,
+    known_fn_rvas: Set[int],
+    data: bytes,
+    sections: List[Dict[str, Any]],
     emit_lines: bool,
     trace_mode: str,
+    stats: Dict[str, int],
 ) -> str:
     begin_rva = func["begin_rva"]
     fn_name = f"f_{begin_rva:08x}"
+    has_eh = func["has_ehandler"]
+    re = _RegEmitter(promote=opt_promote, has_local_rf=(ana.touches_flags if ana is not None else False))
     out: List[str] = []
 
     if emit_lines:
         out.append(f'#line {begin_rva} "{pe_name}.x64"')
 
-    if not func["has_ehandler"]:
-        # WP1.2 invariant: ordinary functions (90%+) have ZERO try/catch anchor overhead.
-        out.append(f"void {fn_name}(recomp::CPUContext* __restrict ctx) {{")
-        out.append("    using namespace recomp;")
+    out.append(f"void {fn_name}(recomp::CPUContext* __restrict ctx) {{")
+    out.append("    using namespace recomp;")
+
+    if not cfg.blocks:
         out.append(f"    ctx->rip = g_this_mod_base + 0x{begin_rva:08x}ULL;")
-        if trace_mode != "off":
-            out.append("    (void)recomp::trace::fnv1a_hash_context(*ctx);")
-        out.append("    // Plain x64 function body (zero try/catch overhead)")
         out.append("}")
         return "\n".join(out)
 
-    # WP1.2 invariant: ONLY functions with UNW_FLAG_EHANDLER receive double-stack anchor + landing-pad switch.
-    landing_rvas = sorted(set(func["landing_pads"]) | ({r for r in bb_rvas if r != begin_rva} if not func["scope_records"] else set()))
-    out.append(f"void {fn_name}(recomp::CPUContext* __restrict ctx) {{")
-    out.append("    using namespace recomp;")
-    out.append("    const uint64_t my_entry_rsp = ctx->gpr[4];")
-    out.append("    uint32_t resume_rva = 0;")
-    out.append("    for (;;) {")
-    out.append("        try {")
-    out.append("            if (resume_rva != 0) [[unlikely]] {")
-    out.append("                switch (resume_rva) {")
-    for lp in landing_rvas:
-        out.append(f"                case 0x{lp:08x}u:")
-        out.append("                    resume_rva = 0;")
-        out.append(f"                    goto L_{lp:08x};")
-    out.append("                default:")
-    out.append("                    std::abort();")
-    out.append("                }")
-    out.append("            }")
-    out.append(f"            // Entry RVA 0x{begin_rva:08x}")
-    out.append(f"            ctx->rip = g_this_mod_base + 0x{begin_rva:08x}ULL;")
-    if trace_mode != "off":
-        out.append("            (void)recomp::trace::fnv1a_hash_context(*ctx);")
-    if try_mem_ops > 0:
-        out.append(f"            // __try protected memory ops discovered in .xdata SCOPE_TABLE: {try_mem_ops}")
-    out.append("            return;")
-    for lp in landing_rvas:
-        if emit_lines:
-            out.append(f'#line {lp} "{pe_name}.x64"')
-        out.append(f"        L_{lp:08x}:")
-        out.append(f"            ctx->rip = g_this_mod_base + 0x{lp:08x}ULL;")
+    if opt_promote and ana is not None:
+        out.extend(emit_prologue_loads(ana, indent="    "))
+
+    landing_rvas = (
+        sorted(
+            set(func["landing_pads"])
+            | ({b for b in cfg.blocks if b != begin_rva and b in cfg.branch_targets} if not func["scope_records"] else set())
+        )
+        if has_eh
+        else []
+    )
+    landing_rvas = [lp for lp in landing_rvas if lp in cfg.blocks]
+
+    body_indent = "    "
+    if has_eh:
+        out.append("    const uint64_t my_entry_rsp = ctx->gpr[4];")
+        out.append("    uint32_t resume_rva = 0;")
+        out.append("    for (;;) {")
+        out.append("        try {")
+        out.append("            if (resume_rva != 0) [[unlikely]] {")
+        out.append("                switch (resume_rva) {")
+        for lp in landing_rvas:
+            out.append(f"                case 0x{lp:08x}u:")
+            out.append("                    resume_rva = 0;")
+            out.append(f"                    goto L_{lp:08x};")
+        out.append("                default:")
+        out.append("                    std::abort();")
+        out.append("                }")
+        out.append("            }")
+        body_indent = "            "
+
+    needed_labels = set(cfg.branch_targets) | set(landing_rvas)
+
+    for bb_rva, bb in cfg.blocks.items():
+        if bb_rva in needed_labels:
+            if emit_lines:
+                out.append(f'#line {bb_rva} "{pe_name}.x64"')
+            out.append(f"{body_indent[:-4] if len(body_indent) >= 4 else ''}L_{bb_rva:08x}:")
+        elif emit_lines and bb_rva != begin_rva:
+            out.append(f'#line {bb_rva} "{pe_name}.x64"')
+
+        if trace_mode == "bb":
+            out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
+
+        kz = cfg.known_zero_in.get(bb_rva, 0)
+        xmm_rdata: Dict[int, int] = {}
+        for insn in bb["insns"]:
+            irva = insn.address - cfg.image_base
+            stats["lifted_insns"] += 1
+            if trace_mode == "insn":
+                out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
+            if opt_promote and ana is not None:
+                _, _, _, _, _, is_probe = ana.insn_rw[irva]
+                if is_probe:
+                    fmask = ana.sync_flush_map.get(irva, 0)
+                    out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=body_indent))
+            ilines, kz = _emit_insn_cpp(
+                insn=insn,
+                rva=irva,
+                cfg=cfg,
+                ana=ana if opt_promote else None,
+                re=re,
+                known_fn_rvas=known_fn_rvas,
+                data=data,
+                sections=sections,
+                known_zero_mask=kz,
+                xmm_rdata_rva=xmm_rdata,
+                stats=stats,
+                indent=body_indent,
+            )
+            out.extend(ilines)
+
+    if has_eh:
         out.append("            return;")
-    out.append("        } catch (const recomp::eh::GuestUnwindTransfer& u) {")
-    out.append("            if (u.target_entry_rsp != my_entry_rsp) throw;")
-    out.append("            resume_rva = u.target_rva;")
-    out.append("        }")
-    out.append("    }")
+        out.append("        } catch (const recomp::eh::GuestUnwindTransfer& u) {")
+        out.append("            if (u.target_entry_rsp != my_entry_rsp) throw;")
+        if opt_promote and ana is not None:
+            out.extend(emit_reload_mask(ana.touched_mask, ana.touches_flags, indent="            "))
+        out.append("            resume_rva = u.target_rva;")
+        out.append("        }")
+        out.append("    }")
+
     out.append("}")
     return "\n".join(out)
 
@@ -412,18 +1535,16 @@ def emit_recompiled_module(
     emit_lines: bool,
     trace_mode: str,
     cmake_manifest_path: str,
+    opt_promote: bool = True,
     max_functions: int = 0,
 ) -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     data = info["_data"]
     sections = info["sections"]
     image_base = info["image_base_int"]
+    entry_rva = info["entry_rva_int"]
     pe_name = info["input"]
-    funcs = info["_pdata_funcs"]
-    if max_functions > 0:
-        funcs = funcs[:max_functions]
 
-    # Optional Capstone instance for internal BB + __try memory access counting
     md = None
     try:
         from capstone import CS_ARCH_X86, CS_MODE_64, Cs
@@ -433,16 +1554,38 @@ def emit_recompiled_module(
     except ImportError:
         md = None
 
+    funcs = _discover_all_functions(data, sections, image_base, entry_rva, info["_pdata_funcs"], md)
+    if max_functions > 0:
+        funcs = funcs[:max_functions]
+
     # Deduplicate by begin_rva and partition into fixed 64 KiB RVA buckets for incremental builds
     seen_begin: Set[int] = set()
+    ordered_funcs: List[Dict[str, Any]] = []
     buckets: Dict[int, List[Dict[str, Any]]] = {}
     for f in funcs:
         rva = f["begin_rva"]
         if rva in seen_begin:
             continue
         seen_begin.add(rva)
-        b = rva >> 16
-        buckets.setdefault(b, []).append(f)
+        ordered_funcs.append(f)
+        buckets.setdefault(rva >> 16, []).append(f)
+
+    known_fn_rvas: Set[int] = set(seen_begin)
+
+    # Emit shared forward declarations header for intra-module direct calls
+    decl_lines = [
+        "#pragma once",
+        '#include "recomp_helpers.hpp"',
+        "",
+        "extern uintptr_t g_this_mod_base;",
+        "",
+        "namespace recomp::gen {",
+    ]
+    for rva in sorted(known_fn_rvas):
+        decl_lines.append(f"void f_{rva:08x}(recomp::CPUContext* __restrict ctx);")
+    decl_lines.append("} // namespace recomp::gen")
+    decl_lines.append("")
+    _write_if_changed(os.path.join(out_dir, "recomp_decls.hpp"), "\n".join(decl_lines))
 
     chunk_files: List[str] = []
     written_chunks = 0
@@ -450,32 +1593,82 @@ def emit_recompiled_module(
     total_emitted_landing_pads = 0
     plain_count = 0
     ehandler_count = 0
+    leaf_promoted_count = 0
     all_fn_rvas: List[int] = []
+    stats: Dict[str, Any] = {
+        "lifted_insns": 0,
+        "unsupported_insns": 0,
+        "unsupported_mnems": set(),
+        "peephole_punpck_zero": 0,
+        "peephole_pshufb_clean": 0,
+        "peephole_pshufb_rev32": 0,
+        "peephole_imm_shift": 0,
+    }
 
     for bucket_id in sorted(buckets.keys()):
         b_funcs = buckets[bucket_id]
         lines = [
+            '#include "recomp_decls.hpp"',
             '#include "guest_unwind.hpp"',
             '#include "recomp_helpers.hpp"',
+            '#include "recomp_neon_fixed.hpp"',
             '#include "recomp_trace.hpp"',
             "#include <cstdlib>",
-            "",
-            "extern uintptr_t g_this_mod_base;",
             "",
             "namespace recomp::gen {",
             "",
         ]
         for f in b_funcs:
-            bb_rvas, try_mems = _discover_internal_bb_rvas(data, sections, image_base, f, md)
-            total_try_mem_ops += try_mems
+            insns: List[Any] = []
+            code_off = _rva_to_off(sections, f["begin_rva"])
+            if md is not None and code_off is not None and f["end_rva"] > f["begin_rva"]:
+                code_slice = data[code_off:min(len(data), code_off + (f["end_rva"] - f["begin_rva"]))]
+                insns = list(md.disasm(code_slice, image_base + f["begin_rva"]))
+
+            cfg = FunctionCFG(f, insns, image_base)
+            total_try_mem_ops += cfg.try_mem_ops
+            ana = (
+                RegPromoteAnalysis(
+                    cfg=cfg,
+                    image_base=image_base,
+                    reg_map=REG_MAP,
+                    try_ranges=f["try_ranges"],
+                    trace_mode=trace_mode,
+                    has_ehandler=f["has_ehandler"],
+                )
+                if opt_promote and cfg.blocks
+                else None
+            )
+            if ana is not None and ana.is_leaf:
+                leaf_promoted_count += 1
+
             if f["has_ehandler"]:
                 ehandler_count += 1
-                lps = set(f["landing_pads"]) | ({r for r in bb_rvas if r != f["begin_rva"]} if not f["scope_records"] else set())
-                total_emitted_landing_pads += len(lps)
+                lps = set(f["landing_pads"]) | (
+                    {b for b in cfg.blocks if b != f["begin_rva"] and b in cfg.branch_targets}
+                    if not f["scope_records"]
+                    else set()
+                )
+                total_emitted_landing_pads += len([lp for lp in lps if lp in cfg.blocks])
             else:
                 plain_count += 1
+
             all_fn_rvas.append(f["begin_rva"])
-            lines.append(_emit_function_cpp(pe_name, f, bb_rvas, try_mems, emit_lines, trace_mode))
+            lines.append(
+                _emit_function_cpp(
+                    pe_name=pe_name,
+                    func=f,
+                    cfg=cfg,
+                    ana=ana,
+                    opt_promote=opt_promote,
+                    known_fn_rvas=known_fn_rvas,
+                    data=data,
+                    sections=sections,
+                    emit_lines=emit_lines,
+                    trace_mode=trace_mode,
+                    stats=stats,
+                )
+            )
             lines.append("")
         lines.append("} // namespace recomp::gen")
         lines.append("")
@@ -489,44 +1682,42 @@ def emit_recompiled_module(
     # Emit dispatch_table.cpp
     all_fn_rvas.sort()
     disp_lines = [
+        '#include "recomp_decls.hpp"',
         '#include "module_manager.hpp"',
         "#include <algorithm>",
         "#include <cstdint>",
         "",
         "uintptr_t g_this_mod_base = 0;",
         "",
-        "namespace recomp::gen {",
+        "namespace {",
+        "struct RvaEntry { uint32_t rva; recomp::RecompFn fn; };",
+        "constexpr RvaEntry kDispatchTable[] = {",
     ]
     for rva in all_fn_rvas:
-        disp_lines.append(f"void f_{rva:08x}(recomp::CPUContext* __restrict ctx);")
-    disp_lines.append("} // namespace recomp::gen")
-    disp_lines.append("")
-    disp_lines.append("namespace {")
-    disp_lines.append("struct RvaEntry { uint32_t rva; recomp::RecompFn fn; };")
-    disp_lines.append("constexpr RvaEntry kDispatchTable[] = {")
-    for rva in all_fn_rvas:
         disp_lines.append(f"    {{0x{rva:08x}u, &recomp::gen::f_{rva:08x}}},")
-    disp_lines.append("};")
-    disp_lines.append("")
-    disp_lines.append("recomp::RecompFn lookup_rva_impl(uint32_t rva) noexcept {")
-    disp_lines.append("    const auto* beg = kDispatchTable;")
-    disp_lines.append("    const auto* end = kDispatchTable + (sizeof(kDispatchTable) / sizeof(kDispatchTable[0]));")
-    disp_lines.append("    const auto* it = std::lower_bound(beg, end, rva,")
-    disp_lines.append("        [](const RvaEntry& e, uint32_t target) { return e.rva < target; });")
-    disp_lines.append("    return (it != end && it->rva == rva) ? it->fn : nullptr;")
-    disp_lines.append("}")
-    disp_lines.append("")
-    disp_lines.append("const recomp::ldr::RecompModuleDesc kModuleDesc = {")
-    disp_lines.append("    1u,")
-    disp_lines.append("    &lookup_rva_impl,")
-    disp_lines.append("    &g_this_mod_base,")
-    disp_lines.append("};")
-    disp_lines.append("} // namespace")
-    disp_lines.append("")
-    disp_lines.append('extern "C" const recomp::ldr::RecompModuleDesc* recomp_get_module_desc() noexcept {')
-    disp_lines.append("    return &kModuleDesc;")
-    disp_lines.append("}")
-    disp_lines.append("")
+    disp_lines.extend([
+        "};",
+        "",
+        "recomp::RecompFn lookup_rva_impl(uint32_t rva) noexcept {",
+        "    const auto* beg = kDispatchTable;",
+        "    const auto* end = kDispatchTable + (sizeof(kDispatchTable) / sizeof(kDispatchTable[0]));",
+        "    const auto* it = std::lower_bound(beg, end, rva,",
+        "        [](const RvaEntry& e, uint32_t target) { return e.rva < target; });",
+        "    return (it != end && it->rva == rva) ? it->fn : nullptr;",
+        "}",
+        "",
+        "const recomp::ldr::RecompModuleDesc kModuleDesc = {",
+        "    1u,",
+        "    &lookup_rva_impl,",
+        "    &g_this_mod_base,",
+        "};",
+        "} // namespace",
+        "",
+        'extern "C" const recomp::ldr::RecompModuleDesc* recomp_get_module_desc() noexcept {',
+        "    return &kModuleDesc;",
+        "}",
+        "",
+    ])
 
     disp_path = os.path.join(out_dir, "dispatch_table.cpp")
     _write_if_changed(disp_path, "\n".join(disp_lines))
@@ -538,11 +1729,22 @@ def emit_recompiled_module(
 
     report = {
         "input": pe_name,
+        "opt_promote": "on" if opt_promote else "off",
         "emitted_functions": len(all_fn_rvas),
         "plain_zero_try_functions": plain_count,
         "ehandler_anchored_functions": ehandler_count,
+        "leaf_functions_promoted": leaf_promoted_count,
         "emitted_landing_pads": total_emitted_landing_pads,
         "probed_try_memory_ops": total_try_mem_ops,
+        "lifted_insns": stats["lifted_insns"],
+        "unsupported_insns": stats["unsupported_insns"],
+        "unsupported_mnems": sorted(stats["unsupported_mnems"]),
+        "peepholes": {
+            "punpck_zero": stats["peephole_punpck_zero"],
+            "pshufb_clean_mask": stats["peephole_pshufb_clean"],
+            "pshufb_rev32": stats["peephole_pshufb_rev32"],
+            "imm_shift": stats["peephole_imm_shift"],
+        },
         "chunk_count": len(chunk_files),
         "chunks_written_this_run": written_chunks,
         "dispatch_table": os.path.basename(disp_path),
@@ -555,7 +1757,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    ap = argparse.ArgumentParser(description="SAI2-Native x64 PE32+ offline lifter (P1 EH anchor + chunk codegen)")
+    ap = argparse.ArgumentParser(description="SAI2-Native x64 PE32+ offline lifter (P1 EH + P2B ARM64/NEON codegen)")
     ap.add_argument("--input", required=True, help="Input x64 PE32+ (.exe or .dll)")
     ap.add_argument("--out-dir", default="", help="Output directory for generated C++ chunks")
     ap.add_argument("--emit-trace-hooks", choices=["off", "bb", "insn"], default="off")
@@ -585,6 +1787,7 @@ def main() -> int:
         emit_lines=args.emit_line_directives,
         trace_mode=args.emit_trace_hooks,
         cmake_manifest_path=args.emit_cmake_manifest,
+        opt_promote=(args.opt_promote == "on"),
         max_functions=args.max_functions,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))

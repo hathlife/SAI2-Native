@@ -54,17 +54,50 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
     if (size == 0) return 0;
     const size_t aligned = static_cast<size_t>(align_up(size, kWinAllocGranularity));
 #if defined(__linux__) || defined(__ANDROID__)
-    void* hint = desired_addr ? reinterpret_cast<void*>(static_cast<uintptr_t>(desired_addr & ~0xFFFFULL))
-                              : reinterpret_cast<void*>(0x120000000ULL);
     const int pprot = (alloc_type & kMemCommit) ? win_protect_to_posix(protect) : PROT_NONE;
-    void* p = mmap(hint, aligned, pprot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return 0;
-    const uint64_t va = reinterpret_cast<uint64_t>(p);
-    if (((va + aligned - 1ULL) >> kGuestVaBits) != 0) {
-        munmap(p, aligned);
-        return 0;
-    }
     std::lock_guard<std::mutex> lk(mu_);
+
+    auto overlaps_existing = [&](uint64_t base, size_t len) noexcept -> bool {
+        const uint64_t end = base + len;
+        for (const auto& r : regions_) {
+            if (base < r.base + r.size && r.base < end) return true;
+        }
+        return false;
+    };
+
+    auto try_map_at = [&](uint64_t hint_va) noexcept -> uint64_t {
+        void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(hint_va)), aligned, pprot,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        const uint64_t va = reinterpret_cast<uint64_t>(p);
+        if (((va + aligned - 1ULL) >> kGuestVaBits) != 0) {
+            munmap(p, aligned);
+            return 0;
+        }
+        return va;
+    };
+
+    uint64_t va = 0;
+    if (desired_addr != 0) {
+        va = try_map_at(desired_addr & ~0xFFFFULL);
+    }
+    if (va == 0) {
+        // Step deterministically across low-39-bit VA space [0x200000000, 0x7000000000)
+        // avoiding any already-tracked VMA regions (PE images, Guest heap, previous VirtualAllocs).
+        static uint64_t s_next_hint = 0x200000000ULL;
+        const uint64_t step = std::max<uint64_t>(aligned, 0x04000000ULL);
+        for (int attempt = 0; attempt < 256; ++attempt) {
+            uint64_t cand = align_up(s_next_hint, kWinAllocGranularity);
+            if (cand + aligned >= 0x7000000000ULL) {
+                cand = 0x200000000ULL;
+            }
+            s_next_hint = cand + step;
+            if (overlaps_existing(cand, aligned)) continue;
+            va = try_map_at(cand);
+            if (va != 0) break;
+        }
+    }
+    if (va == 0) return 0;
     regions_.push_back(VmaRegion{va, aligned, protect, protect, alloc_type});
     return va;
 #else

@@ -30,6 +30,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/core/module_manager.cpp
     runtime/src/core/abi_thunks.cpp
+    runtime/src/core/pe_runner.cpp
     runtime/src/mem/guest_heap.cpp
     runtime/src/os/guest_thread.cpp
     runtime/src/os/guest_seh.cpp
@@ -117,4 +118,7 @@ if(RECOMP_BUILD_TESTS)
 
     add_executable(gui_p2a_tests tests/gui_p2a_tests.cpp)
     target_link_libraries(gui_p2a_tests PRIVATE recomp_runtime_core)
+
+    add_executable(p2b_wintab_tests tests/p2b_wintab_tests.cpp)
+    target_link_libraries(p2b_wintab_tests PRIVATE recomp_runtime_core)
 endif()

@@ -12,6 +12,7 @@
 
 namespace recomp::wintab {
 
+// WinTab 1.4 message & context constants
 inline constexpr uint32_t kWtDefBase = 0x7FF0u;
 inline constexpr uint32_t kWtPacketMsg = kWtDefBase + 0u;
 inline constexpr uint32_t kWtProximityMsg = kWtDefBase + 5u;
@@ -21,6 +22,30 @@ inline constexpr uint32_t kCxoMessages = 0x0004u;
 inline constexpr uint32_t kTpsProximity = 0x0001u;
 inline constexpr uint32_t kTpsInvert = 0x0010u;
 
+// WTInfoW categories & indices (Appendix E.2)
+inline constexpr uint32_t kWtiInterface = 1u;
+inline constexpr uint32_t kWtiDefContext = 3u;
+inline constexpr uint32_t kWtiDefSysCtx = 4u;
+inline constexpr uint32_t kWtiDevices = 100u;
+inline constexpr uint32_t kWtiCursors = 200u;
+
+inline constexpr uint32_t kDvcName = 1u;
+inline constexpr uint32_t kDvcPktRate = 6u;
+inline constexpr uint32_t kDvcPktData = 7u;
+inline constexpr uint32_t kDvcX = 12u;
+inline constexpr uint32_t kDvcY = 13u;
+inline constexpr uint32_t kDvcZ = 14u;
+inline constexpr uint32_t kDvcNPressure = 15u;
+inline constexpr uint32_t kDvcOrientation = 17u;
+
+inline constexpr uint32_t kCsrName = 1u;
+inline constexpr uint32_t kCsrActive = 2u;
+inline constexpr uint32_t kCsrPktData = 3u;
+inline constexpr uint32_t kCsrType = 8u;
+inline constexpr uint32_t kCsrTypeStylus = 0x0822u;
+inline constexpr uint32_t kCsrTypeEraser = 0x0802u;
+
+// PACKET field bitmask
 inline constexpr uint32_t kPkContext = 0x0001u;
 inline constexpr uint32_t kPkStatus = 0x0002u;
 inline constexpr uint32_t kPkTime = 0x0004u;
@@ -84,6 +109,28 @@ struct LogContextW {
 };
 static_assert(sizeof(LogContextW) == 212 && alignof(LogContextW) == 4);
 
+// Exact Win64 OSVERSIONINFOW (276 bytes) for GetVersionExW -> Windows 10 (0x0A00)
+struct OsVersionInfoW64 {
+    uint32_t dwOSVersionInfoSize;
+    uint32_t dwMajorVersion;
+    uint32_t dwMinorVersion;
+    uint32_t dwBuildNumber;
+    uint32_t dwPlatformId;
+    char16_t szCSDVersion[128];
+};
+static_assert(sizeof(OsVersionInfoW64) == 276);
+
+inline bool hle_GetVersionExW(OsVersionInfoW64* info) noexcept {
+    if (!info || info->dwOSVersionInfoSize < sizeof(OsVersionInfoW64)) return false;
+    // Report Windows 10 (10.0.19045 / 0x0A00) so SAI 2 bypasses Vista/Win7 CLSID_RealTimeStylus COM!
+    info->dwMajorVersion = 10u;
+    info->dwMinorVersion = 0u;
+    info->dwBuildNumber = 19045u;
+    info->dwPlatformId = 2u; // VER_PLATFORM_WIN32_NT
+    info->szCSDVersion[0] = 0;
+    return true;
+}
+
 struct RawStylusSample {
     uint32_t serial;
     uint32_t time_ms;
@@ -107,6 +154,7 @@ public:
         const size_t w = write_idx_.load(std::memory_order_relaxed);
         const size_t r = read_idx_.load(std::memory_order_acquire);
         const size_t free_slots = CapacityPow2 - (w - r);
+        // Reserve last 2 slots strictly for DOWN / UP / CANCEL edge packets so brush lifts never drop!
         if (free_slots == 0 || (!s.is_state_edge && free_slots <= 2)) {
             return false;
         }
@@ -122,6 +170,10 @@ public:
         out = buf_[r & (CapacityPow2 - 1)];
         read_idx_.store(r + 1, std::memory_order_release);
         return true;
+    }
+
+    size_t size_approx() const noexcept {
+        return write_idx_.load(std::memory_order_acquire) - read_idx_.load(std::memory_order_acquire);
     }
 
     bool empty() const noexcept {
@@ -210,10 +262,27 @@ struct WinTabContext {
     uint64_t hwnd = 0;
     uint32_t owner_tid = 0;
     bool enabled = false;
+    int32_t queue_size = 128;
     LogContextW lc{};
     LockFreeStylusRing<1024> ring;
     std::atomic<bool> wt_msg_pending{false};
     RawStylusSample last_popped{};
+    // Recent serial lookup ring backing WTPacket(hctx, wSerial, lpPkt)
+    std::mutex hist_mu;
+    std::array<RawStylusSample, 256> serial_history{};
+    void record_serial(const RawStylusSample& s) {
+        std::lock_guard<std::mutex> lk(hist_mu);
+        serial_history[s.serial & 255u] = s;
+    }
+    bool find_serial(uint32_t serial, RawStylusSample& out) {
+        std::lock_guard<std::mutex> lk(hist_mu);
+        const auto& slot = serial_history[serial & 255u];
+        if (slot.serial == serial) {
+            out = slot;
+            return true;
+        }
+        return false;
+    }
 };
 
 class WinTabManager {
@@ -224,14 +293,16 @@ public:
     }
 
     void set_logical_desktop(int32_t w, int32_t h) noexcept {
-        desktop_w_.store(w, std::memory_order_relaxed);
-        desktop_h_.store(h, std::memory_order_relaxed);
+        desktop_w_.store(w > 0 ? w : 1920, std::memory_order_relaxed);
+        desktop_h_.store(h > 0 ? h : 1080, std::memory_order_relaxed);
     }
 
     LogContextW make_default_context(bool system_ctx) const noexcept {
         const int32_t w = desktop_w_.load(std::memory_order_relaxed);
         const int32_t h = desktop_h_.load(std::memory_order_relaxed);
         LogContextW lc{};
+        static constexpr char16_t kCtxName[] = u"Android Stylus Context";
+        std::memcpy(lc.lcName, kCtxName, sizeof(kCtxName));
         lc.lcOptions = system_ctx ? (kCxoSystem | kCxoMessages) : kCxoMessages;
         lc.lcMsgBase = kWtDefBase;
         lc.lcPktRate = 240;
@@ -250,6 +321,88 @@ public:
         lc.lcSysSensX = 0x00010000u;
         lc.lcSysSensY = 0x00010000u;
         return lc;
+    }
+
+    // Complete WTInfoW supporting Appendix E.2 queries (DVC_NAME avoids "microsoft device")
+    uint32_t wt_info_w(uint32_t category, uint32_t index, void* out_buf) const noexcept {
+        auto write_bytes = [&](const void* src, size_t n) noexcept -> uint32_t {
+            if (out_buf) std::memcpy(out_buf, src, n);
+            return static_cast<uint32_t>(n);
+        };
+        const int32_t w = desktop_w_.load(std::memory_order_relaxed);
+        const int32_t h = desktop_h_.load(std::memory_order_relaxed);
+
+        if (category == kWtiDefContext || category == kWtiDefSysCtx) {
+            const LogContextW lc = make_default_context(category == kWtiDefSysCtx);
+            return write_bytes(&lc, sizeof(lc));
+        }
+        if (category == kWtiDevices) {
+            switch (index) {
+            case kDvcName: {
+                // Must NOT contain "microsoft device" so SAI 2 does not blacklist WinTab!
+                static constexpr char16_t kDevName[] = u"Android Stylus Digitizer";
+                return write_bytes(kDevName, sizeof(kDevName));
+            }
+            case kDvcPktRate: {
+                const uint32_t rate = 240u;
+                return write_bytes(&rate, sizeof(rate));
+            }
+            case kDvcPktData: {
+                const uint32_t pd = kSupportedPktData;
+                return write_bytes(&pd, sizeof(pd));
+            }
+            case kDvcX: {
+                const WinTabAxis ax{0, w * kSubpixelScale, 1u, 0x03E80000u};
+                return write_bytes(&ax, sizeof(ax));
+            }
+            case kDvcY: {
+                const WinTabAxis ax{0, h * kSubpixelScale, 1u, 0x03E80000u};
+                return write_bytes(&ax, sizeof(ax));
+            }
+            case kDvcNPressure: {
+                const WinTabAxis ax{0, kMaxPressure, 0u, 0u};
+                return write_bytes(&ax, sizeof(ax));
+            }
+            case kDvcOrientation: {
+                const WinTabAxis axes[3] = {
+                    {0, 3599, 3u, 0x000A0000u},    // orAzimuth
+                    {-900, 900, 3u, 0x000A0000u},  // orAltitude
+                    {0, 3599, 3u, 0x000A0000u},    // orTwist
+                };
+                return write_bytes(axes, sizeof(axes));
+            }
+            default:
+                return 0;
+            }
+        }
+        if (category == kWtiCursors || category == kWtiCursors + 1u) {
+            const bool is_eraser = (category == kWtiCursors + 1u);
+            switch (index) {
+            case kCsrName: {
+                if (is_eraser) {
+                    static constexpr char16_t kName[] = u"Eraser";
+                    return write_bytes(kName, sizeof(kName));
+                }
+                static constexpr char16_t kName[] = u"Stylus";
+                return write_bytes(kName, sizeof(kName));
+            }
+            case kCsrActive: {
+                const int32_t active = 1;
+                return write_bytes(&active, sizeof(active));
+            }
+            case kCsrPktData: {
+                const uint32_t pd = kSupportedPktData;
+                return write_bytes(&pd, sizeof(pd));
+            }
+            case kCsrType: {
+                const uint32_t ctype = is_eraser ? kCsrTypeEraser : kCsrTypeStylus;
+                return write_bytes(&ctype, sizeof(ctype));
+            }
+            default:
+                return 0;
+            }
+        }
+        return 0;
     }
 
     uint64_t wt_open_w(uint64_t hwnd, uint32_t owner_tid, const LogContextW* in_lc, bool enable) {
@@ -289,6 +442,64 @@ public:
         return true;
     }
 
+    bool wt_overlap(uint64_t hctx, bool to_top) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        if (it == contexts_.end()) return false;
+        if (to_top && it->second->enabled) active_ctx_ = it->second;
+        return true;
+    }
+
+    int32_t wt_queue_size_get(uint64_t hctx) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        return (it != contexts_.end()) ? it->second->queue_size : 0;
+    }
+
+    bool wt_queue_size_set(uint64_t hctx, int32_t n_pkts) {
+        if (n_pkts <= 0 || n_pkts > 1024) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        if (it == contexts_.end()) return false;
+        it->second->queue_size = n_pkts;
+        return true;
+    }
+
+    // Primary export #1 (WP2.6): WTPacket(hCtx, wSerial, lpPkt) — fetches single packet by serial
+    bool wt_packet(uint64_t hctx, uint32_t serial, void* lp_pkt) {
+        std::shared_ptr<WinTabContext> ctx;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = contexts_.find(hctx);
+            if (it == contexts_.end()) return false;
+            ctx = it->second;
+        }
+        // Drain matching sample from SPSC ring or history table
+        RawStylusSample sample{};
+        bool found = ctx->find_serial(serial, sample);
+        if (!found) {
+            RawStylusSample tmp{};
+            while (ctx->ring.try_pop(tmp)) {
+                ctx->last_popped = tmp;
+                ctx->record_serial(tmp);
+                if (tmp.serial == serial) {
+                    sample = tmp;
+                    found = true;
+                    break;
+                }
+            }
+            if (ctx->ring.empty()) {
+                ctx->wt_msg_pending.store(false, std::memory_order_release);
+            }
+        }
+        if (!found) return false;
+        if (lp_pkt) {
+            pack_wintab_packet(ctx->hctx, ctx->lc, sample, static_cast<uint8_t*>(lp_pkt));
+        }
+        return true;
+    }
+
+    // Primary export #2 (WP2.6): WTPacketsGet(hCtx, cMaxPkts, lpPkts) — batch SPSC drain
     int32_t wt_packets_get(uint64_t hctx, int32_t max_pkts, void* lp_pkts) {
         std::shared_ptr<WinTabContext> ctx;
         {
@@ -304,6 +515,7 @@ public:
         RawStylusSample sample{};
         while (count < max_pkts && ctx->ring.try_pop(sample)) {
             ctx->last_popped = sample;
+            ctx->record_serial(sample);
             if (dst) {
                 pack_wintab_packet(ctx->hctx, ctx->lc, sample, dst + count * stride);
             }
@@ -323,6 +535,12 @@ public:
     int32_t desktop_w() const noexcept { return desktop_w_.load(std::memory_order_relaxed); }
     int32_t desktop_h() const noexcept { return desktop_h_.load(std::memory_order_relaxed); }
 
+    void reset_for_tests() {
+        std::lock_guard<std::mutex> lk(mu_);
+        contexts_.clear();
+        active_ctx_.reset();
+    }
+
 private:
     std::mutex mu_;
     uint64_t next_hctx_ = 0x0000000060000100ULL;
@@ -330,6 +548,57 @@ private:
     std::atomic<int32_t> desktop_h_{1080};
     std::unordered_map<uint64_t, std::shared_ptr<WinTabContext>> contexts_;
     std::shared_ptr<WinTabContext> active_ctx_;
+};
+
+// Platform-neutral stylus input packet (fed by AGDK GameActivityMotionEvent, JNI, or unit tests)
+enum class InputToolType : uint8_t { Finger = 0, Stylus = 1, Eraser = 2, Mouse = 3 };
+enum class InputAction : uint8_t { Down = 0, Move = 1, Up = 2, Cancel = 3, HoverEnter = 4, HoverMove = 5, HoverExit = 6 };
+
+struct HistoricalPoint {
+    float phys_x = 0.0f;
+    float phys_y = 0.0f;
+    float pressure = 0.0f;
+    float tilt_rad = 0.0f;
+    float orient_rad = 0.0f;
+    uint32_t time_ms = 0;
+};
+
+struct NormalizedMotionPacket {
+    InputToolType tool = InputToolType::Stylus;
+    InputAction action = InputAction::Move;
+    int32_t device_id = 0;
+    int32_t pointer_id = 0;
+    uint32_t android_buttons = 0; // bit0=primary stylus btn, bit1=secondary stylus btn
+    float phys_x = 0.0f;
+    float phys_y = 0.0f;
+    float pressure = 0.0f;
+    float tilt_rad = 0.0f;
+    float orient_rad = 0.0f;
+    uint64_t time_ms = 0;
+    const HistoricalPoint* history = nullptr;
+    size_t history_count = 0;
+};
+
+// Implemented in runtime/src/input/agdk_stylus_bridge.cpp
+class StylusInputRouter {
+public:
+    static StylusInputRouter& instance();
+    void set_surface_metrics(float surface_w, float surface_h, float dpi_scale) noexcept;
+    // Returns true if event was routed/consumed, false if rejected (e.g., palm rejection / wrong session)
+    bool process_packet(const NormalizedMotionPacket& pkt);
+    void reset_for_tests() noexcept;
+
+private:
+    StylusInputRouter() = default;
+    float surface_w_ = 1920.0f;
+    float surface_h_ = 1080.0f;
+    float dpi_scale_ = 1.0f;
+    int32_t active_dev_id_ = -1;
+    int32_t active_ptr_id_ = -1;
+    bool stylus_down_ = false;
+    bool stylus_in_proximity_ = false;
+    uint64_t last_stylus_ms_ = 0;
+    std::atomic<uint32_t> next_serial_{1u};
 };
 
 } // namespace recomp::wintab

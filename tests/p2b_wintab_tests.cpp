@@ -1,0 +1,501 @@
+// WP2.6 verification suite (Appendix E.4): WinTab 1.4 HLE, GetVersionExW Win10,
+// PACKET 8-byte alignment, historical point expansion, 3-layer anti-double-fire defense,
+// palm rejection, eraser invert, and 1024-slot ring edge-packet preservation.
+
+#include "ime_bridge.hpp"
+#include "user32_queue.hpp"
+#include "wintab_hle.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace recomp::gui;
+using namespace recomp::wintab;
+
+namespace {
+
+uint32_t rd_u32(const uint8_t* p) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+int32_t rd_i32(const uint8_t* p) noexcept {
+    int32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+uint64_t rd_u64(const uint8_t* p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+// Decodes packet using kSupportedPktData layout (64 bytes, 8-byte aligned)
+struct DecodedPacket {
+    uint64_t hctx;
+    uint32_t status;
+    uint32_t time_ms;
+    uint32_t changed;
+    uint32_t serial;
+    uint32_t cursor;
+    uint32_t buttons;
+    int32_t x;
+    int32_t y;
+    int32_t z;
+    uint32_t pressure;
+    int32_t azimuth;
+    int32_t altitude;
+    int32_t twist;
+};
+
+DecodedPacket decode_supported_packet(const uint8_t* p) noexcept {
+    DecodedPacket d{};
+    size_t off = 0;
+    d.hctx = rd_u64(p + off); off += 8;
+    d.status = rd_u32(p + off); off += 4;
+    d.time_ms = rd_u32(p + off); off += 4;
+    d.changed = rd_u32(p + off); off += 4;
+    d.serial = rd_u32(p + off); off += 4;
+    d.cursor = rd_u32(p + off); off += 4;
+    d.buttons = rd_u32(p + off); off += 4;
+    d.x = rd_i32(p + off); off += 4;
+    d.y = rd_i32(p + off); off += 4;
+    d.z = rd_i32(p + off); off += 4;
+    d.pressure = rd_u32(p + off); off += 4;
+    d.azimuth = rd_i32(p + off); off += 4;
+    d.altitude = rd_i32(p + off); off += 4;
+    d.twist = rd_i32(p + off); off += 4;
+    return d;
+}
+
+bool test_wintab_info_alignment_and_win10() {
+    // 1. GetVersionExW returns Win10 (10.0.19045) so SAI 2 bypasses Vista/Win7 RTS COM
+    OsVersionInfoW64 osv{};
+    osv.dwOSVersionInfoSize = sizeof(osv);
+    if (!hle_GetVersionExW(&osv) || osv.dwMajorVersion != 10u || osv.dwMinorVersion != 0u ||
+        osv.dwBuildNumber < 19045u || osv.dwPlatformId != 2u) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: GetVersionExW unexpected version\n");
+        return false;
+    }
+
+    auto& wt = WinTabManager::instance();
+    wt.reset_for_tests();
+    wt.set_logical_desktop(2000, 1000);
+
+    // 2. WTInfoW DVC_NAME must NEVER contain "microsoft device"
+    char16_t dev_name[64]{};
+    const uint32_t name_bytes = wt.wt_info_w(kWtiDevices, kDvcName, dev_name);
+    if (name_bytes == 0) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: DVC_NAME empty\n");
+        return false;
+    }
+    std::string lower_name;
+    for (size_t i = 0; i < 64 && dev_name[i] != 0; ++i) {
+        lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(dev_name[i] & 0x7Fu))));
+    }
+    if (lower_name.find("microsoft device") != std::string::npos) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: DVC_NAME blacklisted: %s\n", lower_name.c_str());
+        return false;
+    }
+
+    // 3. Axes & Eraser cursor metadata
+    WinTabAxis ax_x{}, ax_p{}, ax_ori[3]{};
+    if (wt.wt_info_w(kWtiDevices, kDvcX, &ax_x) != sizeof(WinTabAxis) || ax_x.axMax != 2000 * kSubpixelScale) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: DVC_X mismatch\n");
+        return false;
+    }
+    if (wt.wt_info_w(kWtiDevices, kDvcNPressure, &ax_p) != sizeof(WinTabAxis) || ax_p.axMax != kMaxPressure) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: DVC_NPRESSURE mismatch\n");
+        return false;
+    }
+    if (wt.wt_info_w(kWtiDevices, kDvcOrientation, ax_ori) != sizeof(ax_ori) || ax_ori[1].axMin != -900) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: DVC_ORIENTATION mismatch\n");
+        return false;
+    }
+    uint32_t eraser_type = 0;
+    if (wt.wt_info_w(kWtiCursors + 1u, kCsrType, &eraser_type) != 4u || eraser_type != kCsrTypeEraser) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: eraser CSR_TYPE mismatch (0x%x)\n", eraser_type);
+        return false;
+    }
+
+    // 4. 8-byte alignment of PACKET with PK_CONTEXT + Y-axis top-down vs bottom-up mapping
+    const size_t stride = calc_packet_stride(kSupportedPktData);
+    if ((stride % 8u) != 0 || stride != 64u) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: expected 64B (8-byte aligned) stride, got %zu\n", stride);
+        return false;
+    }
+
+    // Top-down (lcOutExtY < 0) vs bottom-up (lcOutExtY > 0)
+    LogContextW lc_sys{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc_sys); // lcOutExtY = -16000
+    LogContextW lc_dig{};
+    wt.wt_info_w(kWtiDefContext, 0, &lc_dig); // lcOutExtY = +16000
+
+    RawStylusSample s{};
+    s.serial = 42;
+    s.norm_x = 0.5f;
+    s.norm_y = 0.25f;
+    s.pressure = 0.5f;
+    uint8_t buf_sys[64]{}, buf_dig[64]{};
+    pack_wintab_packet(0x60000100ULL, lc_sys, s, buf_sys);
+    pack_wintab_packet(0x60000100ULL, lc_dig, s, buf_dig);
+    const auto d_sys = decode_supported_packet(buf_sys);
+    const auto d_dig = decode_supported_packet(buf_dig);
+    if (d_sys.hctx != 0x60000100ULL || d_sys.pressure != 2048u ||
+        d_sys.x != 1000 * kSubpixelScale || d_sys.y != 250 * kSubpixelScale ||
+        d_dig.y != 750 * kSubpixelScale) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: coord/pressure pack mismatch (sys.y=%d dig.y=%d p=%u)\n",
+                     d_sys.y, d_dig.y, d_sys.pressure);
+        return false;
+    }
+    return true;
+}
+
+bool test_history_expansion_and_dual_exports() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiCanvas", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas", u"Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    // Drain initial WM_PAINT so queue is clean
+    WinMsg64 tmp{};
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoMessages; // CXO_SYSTEM off for pure WinTab batch check
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    // First DOWN at t=100
+    NormalizedMotionPacket down{};
+    down.tool = InputToolType::Stylus;
+    down.action = InputAction::Down;
+    down.device_id = 3;
+    down.pointer_id = 1;
+    down.phys_x = 100.0f;
+    down.phys_y = 200.0f;
+    down.pressure = 0.2f;
+    down.time_ms = 100;
+    router.process_packet(down);
+
+    // Next MOVE carries 6 historical points + 1 final point (7 new samples -> 8 total with DOWN)
+    std::array<HistoricalPoint, 6> hist{};
+    for (size_t i = 0; i < 6; ++i) {
+        hist[i].phys_x = 110.0f + static_cast<float>(i) * 10.0f;
+        hist[i].phys_y = 200.0f;
+        hist[i].pressure = 0.3f + static_cast<float>(i) * 0.1f;
+        hist[i].time_ms = 102u + static_cast<uint32_t>(i) * 2u;
+    }
+    NormalizedMotionPacket mv = down;
+    mv.action = InputAction::Move;
+    mv.phys_x = 170.0f;
+    mv.phys_y = 200.0f;
+    mv.pressure = 0.9f;
+    mv.time_ms = 114;
+    mv.history = hist.data();
+    mv.history_count = hist.size();
+    router.process_packet(mv);
+
+    // Coalesced WT_PACKET wake message must appear exactly once
+    int wt_msgs = 0;
+    int mouse_msgs = 0;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWtPacketMsg) ++wt_msgs;
+        if (tmp.message == kWmLButtonDown || tmp.message == kWmMouseMove || tmp.message == kWmLButtonUp) ++mouse_msgs;
+    }
+    if (wt_msgs != 1 || mouse_msgs != 0) {
+        std::fprintf(stderr, "[WP2.6-B] FAIL: expected 1 coalesced WT_PACKET and 0 mouse msgs, got wt=%d mouse=%d\n",
+                     wt_msgs, mouse_msgs);
+        return false;
+    }
+
+    // Primary export #2: WTPacketsGet drains all 8 chronological packets cleanly aligned at 64B stride
+    std::vector<uint8_t> raw(16 * 64u, 0);
+    const int32_t got = wt.wt_packets_get(hctx, 16, raw.data());
+    if (got != 8) {
+        std::fprintf(stderr, "[WP2.6-B] FAIL: expected 8 packets (1 down + 6 hist + 1 final), got %d\n", got);
+        return false;
+    }
+    uint32_t prev_serial = 0;
+    int32_t prev_x = -1;
+    uint32_t target_serial = 0;
+    int32_t target_x = 0;
+    for (int32_t i = 0; i < got; ++i) {
+        const auto d = decode_supported_packet(raw.data() + static_cast<size_t>(i) * 64u);
+        if (d.hctx != hctx || d.serial <= prev_serial || d.x <= prev_x) {
+            std::fprintf(stderr, "[WP2.6-B] FAIL: packet #%d ordering/alignment broken (serial=%u x=%d)\n",
+                         i, d.serial, d.x);
+            return false;
+        }
+        prev_serial = d.serial;
+        prev_x = d.x;
+        if (i == 3) {
+            target_serial = d.serial;
+            target_x = d.x;
+        }
+    }
+
+    // Primary export #1: WTPacket(hctx, serial, lpPkt) fetches exact packet by serial
+    uint8_t single[64]{};
+    if (!wt.wt_packet(hctx, target_serial, single)) {
+        std::fprintf(stderr, "[WP2.6-B] FAIL: WTPacket failed for serial %u\n", target_serial);
+        return false;
+    }
+    const auto ds = decode_supported_packet(single);
+    if (ds.serial != target_serial || ds.x != target_x) {
+        std::fprintf(stderr, "[WP2.6-B] FAIL: WTPacket mismatch (got serial=%u x=%d, want %u/%d)\n",
+                     ds.serial, ds.x, target_serial, target_x);
+        return false;
+    }
+    return true;
+}
+
+bool test_anti_double_fire_and_mi_wp_signature() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiCanvas2", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas2", u"Canvas2", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 tmp{};
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    // CXO_SYSTEM ON: historical points must NOT generate mouse msgs; final point gets MI_WP_SIGNATURE
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoSystem | kCxoMessages;
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    std::array<HistoricalPoint, 6> hist{};
+    for (size_t i = 0; i < 6; ++i) {
+        hist[i].phys_x = 300.0f + static_cast<float>(i) * 5.0f;
+        hist[i].phys_y = 300.0f;
+        hist[i].pressure = 0.5f;
+        hist[i].time_ms = 200u + static_cast<uint32_t>(i);
+    }
+    NormalizedMotionPacket mv{};
+    mv.tool = InputToolType::Stylus;
+    mv.action = InputAction::Move;
+    mv.device_id = 5;
+    mv.pointer_id = 0x2A;
+    mv.phys_x = 350.0f;
+    mv.phys_y = 300.0f;
+    mv.pressure = 0.6f;
+    mv.time_ms = 210;
+    mv.history = hist.data();
+    mv.history_count = hist.size();
+    router.process_packet(mv);
+
+    int mouse_moves = 0;
+    uint64_t seen_extra = 0;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWmMouseMove) {
+            ++mouse_moves;
+            seen_extra = hle_GetMessageExtraInfo();
+        }
+    }
+    const uint64_t expected_extra = 0x00000000FF515700ULL | 0x2AULL;
+    if (mouse_moves != 1 || seen_extra != expected_extra) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: mouse_moves=%d extra=0x%llx (want 1, 0x%llx)\n",
+                     mouse_moves, static_cast<unsigned long long>(seen_extra),
+                     static_cast<unsigned long long>(expected_extra));
+        return false;
+    }
+
+    // Confirm all 7 samples still went to WinTab
+    std::vector<uint8_t> raw(16 * 64u, 0);
+    if (wt.wt_packets_get(hctx, 16, raw.data()) != 7) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: expected 7 WinTab samples with CXO_SYSTEM on\n");
+        return false;
+    }
+
+    // Physical mouse move must NOT carry MI_WP_SIGNATURE
+    NormalizedMotionPacket mouse_pkt{};
+    mouse_pkt.tool = InputToolType::Mouse;
+    mouse_pkt.action = InputAction::Move;
+    mouse_pkt.phys_x = 400.0f;
+    mouse_pkt.phys_y = 400.0f;
+    mouse_pkt.time_ms = 300;
+    router.process_packet(mouse_pkt);
+    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
+        hle_GetMessageExtraInfo() != 0ULL) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: physical mouse mis-tagged with extra=0x%llx\n",
+                     static_cast<unsigned long long>(hle_GetMessageExtraInfo()));
+        return false;
+    }
+    return true;
+}
+
+bool test_palm_rejection_eraser_and_ring_edge_preservation() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiCanvas3", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas3", u"Canvas3", 0x10000000u, 0, 0, 1920, 1080, 0);
+
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoMessages;
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    // 1. Palm rejection during stylus hover & <150ms after hover exit
+    NormalizedMotionPacket hover{};
+    hover.tool = InputToolType::Stylus;
+    hover.action = InputAction::HoverEnter;
+    hover.device_id = 7;
+    hover.pointer_id = 1;
+    hover.phys_x = 500.0f;
+    hover.phys_y = 500.0f;
+    hover.time_ms = 1000;
+    if (!router.process_packet(hover)) return false;
+
+    NormalizedMotionPacket finger{};
+    finger.tool = InputToolType::Finger;
+    finger.action = InputAction::Down;
+    finger.phys_x = 900.0f;
+    finger.phys_y = 700.0f;
+    finger.time_ms = 1010;
+    if (router.process_packet(finger)) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: finger accepted during stylus proximity\n");
+        return false;
+    }
+
+    hover.action = InputAction::HoverExit;
+    hover.time_ms = 1050;
+    router.process_packet(hover);
+
+    finger.time_ms = 1150; // 100ms < 150ms post-hover guard
+    if (router.process_packet(finger)) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: finger accepted 100ms after hover exit\n");
+        return false;
+    }
+    finger.time_ms = 1205; // 155ms >= 150ms -> allowed
+    if (!router.process_packet(finger)) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: finger rejected 155ms after hover exit\n");
+        return false;
+    }
+
+    // 2. Session isolation: secondary stylus ignored while primary is DOWN
+    NormalizedMotionPacket s1{};
+    s1.tool = InputToolType::Stylus;
+    s1.action = InputAction::Down;
+    s1.device_id = 7;
+    s1.pointer_id = 1;
+    s1.phys_x = 600.0f;
+    s1.phys_y = 400.0f;
+    s1.pressure = 0.5f;
+    s1.time_ms = 1300;
+    if (!router.process_packet(s1)) return false;
+
+    NormalizedMotionPacket s2 = s1;
+    s2.pointer_id = 2;
+    s2.time_ms = 1305;
+    if (router.process_packet(s2)) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: secondary stylus accepted during active stroke\n");
+        return false;
+    }
+
+    // Lift primary stylus
+    s1.action = InputAction::Up;
+    s1.pressure = 0.0f;
+    s1.time_ms = 1310;
+    router.process_packet(s1);
+
+    // Drain ring before eraser check
+    std::vector<uint8_t> drain(1024 * 64u, 0);
+    wt.wt_packets_get(hctx, 1024, drain.data());
+
+    // 3. Eraser detection: cursor_id == 1, TPS_INVERT set, negative altitude
+    NormalizedMotionPacket er{};
+    er.tool = InputToolType::Eraser;
+    er.action = InputAction::Down;
+    er.device_id = 7;
+    er.pointer_id = 3;
+    er.phys_x = 700.0f;
+    er.phys_y = 500.0f;
+    er.pressure = 0.75f;
+    er.tilt_rad = 0.5235988f; // 30 deg -> altitude = -600
+    er.orient_rad = 1.5707963f; // 90 deg -> azimuth = 900
+    er.time_ms = 1400;
+    router.process_packet(er);
+
+    uint8_t epkt[64]{};
+    if (wt.wt_packets_get(hctx, 1, epkt) != 1) return false;
+    const auto de = decode_supported_packet(epkt);
+    if (de.cursor != 1u || (de.status & kTpsInvert) == 0u || de.altitude >= 0 || de.azimuth != 900) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: eraser packet invalid (csr=%u status=0x%x alt=%d az=%d)\n",
+                     de.cursor, de.status, de.altitude, de.azimuth);
+        return false;
+    }
+
+    // 4. Ring saturation edge-packet preservation: push 1100 MOVE + 1 UP into 1024-slot ring
+    for (int i = 0; i < 1100; ++i) {
+        NormalizedMotionPacket m = er;
+        m.action = InputAction::Move;
+        m.phys_x = 700.0f + static_cast<float>(i % 500);
+        m.pressure = 0.8f;
+        m.time_ms = 1401u + static_cast<uint64_t>(i);
+        router.process_packet(m);
+    }
+    NormalizedMotionPacket up = er;
+    up.action = InputAction::Up;
+    up.phys_x = 999.0f;
+    up.pressure = 0.0f;
+    up.time_ms = 3000;
+    router.process_packet(up);
+
+    const int32_t popped = wt.wt_packets_get(hctx, 1024, drain.data());
+    if (popped != 1023) {
+        // 1022 moves (leaving 2 reserved slots) + 1 UP edge = 1023 total!
+        std::fprintf(stderr, "[WP2.6-D] FAIL: expected 1023 ring packets (1022 moves + 1 UP), got %d\n", popped);
+        return false;
+    }
+    const auto last = decode_supported_packet(drain.data() + static_cast<size_t>(popped - 1) * 64u);
+    if (last.time_ms != 3000u || last.pressure != 0u || (last.buttons & 0x01u) != 0u) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: UP edge packet dropped under 1024-slot saturation (t=%u p=%u btn=%u)\n",
+                     last.time_ms, last.pressure, last.buttons);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main() {
+    uint32_t fail_mask = 0;
+    if (!test_wintab_info_alignment_and_win10()) fail_mask |= (1u << 0);
+    if (!test_history_expansion_and_dual_exports()) fail_mask |= (1u << 1);
+    if (!test_anti_double_fire_and_mi_wp_signature()) fail_mask |= (1u << 2);
+    if (!test_palm_rejection_eraser_and_ring_edge_preservation()) fail_mask |= (1u << 3);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s)\n",
+                fail_mask,
+                (fail_mask & 1u) ? "FAIL" : "PASS",
+                (fail_mask & 2u) ? "FAIL" : "PASS",
+                (fail_mask & 4u) ? "FAIL" : "PASS",
+                (fail_mask & 8u) ? "FAIL" : "PASS");
+    return static_cast<int>(fail_mask);
+}
