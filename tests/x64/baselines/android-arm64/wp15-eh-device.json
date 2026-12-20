@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "host_profile": "android-arm64",
+  "generated_utc": "2026-12-20T05:45:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "e5861c5",
+  "target_platform": {
+    "android_release": "16",
+    "api_level": 36,
+    "abi": "arm64-v8a",
+    "soc_model": "SM8750P",
+    "device_model": "OPD2413",
+    "host_page_bytes": 4096
+  },
+  "wp11_uwop_unit_tests": {
+    "all_10_uwops_ok": true,
+    "chained_unwind_ok": true,
+    "indirect_pdata_ok": true,
+    "partial_prolog_ok": true,
+    "epilogue_forward_sim_ok": true,
+    "leaf_fallback_ok": true
+  },
+  "eh_acceptance_suite": {
+    "exit_code": 0,
+    "fail_mask": "0x0",
+    "eh_flags_add_i64_max_ok": true,
+    "eh1": {
+      "trace": "FIMiEO",
+      "nonvol_gpr_xmm_ok": true,
+      "ok": true
+    },
+    "eh2": {
+      "caught_depth": 2,
+      "return_value": 202,
+      "unwind_finally_trace": "5432",
+      "ok": true
+    },
+    "eh3": {
+      "msvc_cxx_code": "0xE06D7363",
+      "log": "MOCD",
+      "polymorphic_base_tag": 742,
+      "nonvol_gpr_xmm_ok": true,
+      "ok": true
+    },
+    "eh4": {
+      "iterations": 100000,
+      "caught": 100000,
+      "host_sp_delta": 0,
+      "guest_rsp_delta": 0,
+      "ok": true
+    },
+    "eh5": {
+      "sigaltstack_handler_installed": true,
+      "sigsegv_access_violation_caught": 1,
+      "divide_by_zero_caught": 1,
+      "ok": true
+    }
+  },
+  "sai2_pdata_xdata_inspection": {
+    "total_functions": 14482,
+    "ehandler_functions": 468,
+    "uhandler_functions": 760,
+    "chained_functions": 5528,
+    "scope_table_records": 518,
+    "scope_landing_pads": 97,
+    "ehandler_ratio_pct": 3.23
+  }
+}

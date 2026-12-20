@@ -13,7 +13,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('doctor', 'resolve-app-meta', 'android-kotlin', 'p0-probe-build', 'verify-simd', 'disasm-hotspot', 'symbolize')]
+    [ValidateSet('doctor', 'resolve-app-meta', 'android-kotlin', 'p0-probe-build', 'verify-simd', 'verify-eh', 'disasm-hotspot', 'symbolize')]
     [string]$Action = 'doctor',
     [switch]$Offline,
     [switch]$FastPmulhrsw,
@@ -304,6 +304,68 @@ function Invoke-VerifySimd {
     Write-Host "[OK  ] Golden baseline archived to tests/x64/baselines/windows-native/wp04-golden.json (hash=$goldenHash)" -ForegroundColor Green
 }
 
+function Invoke-VerifyEh {
+    if (-not $tc.X64Clang) { throw 'LLVM-MinGW x86_64-w64-mingw32-clang.exe not found.' }
+    if (-not $tc.PythonExe) { throw 'Python 3 not found.' }
+
+    $x64ClangPp = Join-Path (Split-Path -Parent $tc.X64Clang) 'x86_64-w64-mingw32-clang++.exe'
+    if (-not (Test-Path -LiteralPath $x64ClangPp)) { throw "x86_64-w64-mingw32-clang++.exe not found beside $($tc.X64Clang)" }
+
+    $outDir = Join-Path $tc.RepoRoot 'build\p1'
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+    $sehSrc = Join-Path $tc.RepoRoot 'tests\eh_seh_ref.c'
+    $sehExe = Join-Path $outDir 'eh_seh_ref.exe'
+    Invoke-Checked -FilePath $tc.X64Clang -Arguments @('-O2', '-fms-extensions', $sehSrc, '-o', $sehExe) -Label 'Compile x64 eh_seh_ref.exe (EH-1/2/5)'
+
+    Write-Host "[RUN ] Execute native Windows x64 eh_seh_ref.exe" -ForegroundColor Cyan
+    $sehOut = & $sehExe
+    $sehRc = $LASTEXITCODE
+    $sehOut | ForEach-Object { Write-Host "  $_" }
+    if ($sehRc -ne 0) { throw "eh_seh_ref.exe failed (rc=$sehRc)" }
+
+    $cxxSrc = Join-Path $tc.RepoRoot 'tests\eh_win64_ref.cpp'
+    $cxxExe = Join-Path $outDir 'eh_win64_ref.exe'
+    Invoke-Checked -FilePath $x64ClangPp -Arguments @('-O2', '-std=c++20', '-static', $cxxSrc, '-o', $cxxExe) -Label 'Compile x64 eh_win64_ref.exe (EH-3/4)'
+
+    Write-Host "[RUN ] Execute native Windows x64 eh_win64_ref.exe" -ForegroundColor Cyan
+    $cxxOut = & $cxxExe
+    $cxxRc = $LASTEXITCODE
+    $cxxOut | ForEach-Object { Write-Host "  $_" }
+    if ($cxxRc -ne 0) { throw "eh_win64_ref.exe failed (rc=$cxxRc)" }
+
+    $lifter = Join-Path $tc.RepoRoot 'tools\lifter_x64.py'
+    $genDir = Join-Path $outDir 'gen_eh_seh_ref'
+    $manifestCmake = Join-Path $genDir 'chunk_manifest.cmake'
+    $liftOut = ((& $tc.PythonExe $lifter --input $sehExe --out-dir $genDir --emit-line-directives --emit-cmake-manifest $manifestCmake) -join "`n") | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'lifter_x64.py codegen failed for eh_seh_ref.exe' }
+
+    $baseDir = Join-Path $tc.RepoRoot 'tests\x64\baselines\windows-native'
+    New-Item -ItemType Directory -Path $baseDir -Force | Out-Null
+    $baseFile = Join-Path $baseDir 'wp15-eh-golden.json'
+    $report = [ordered]@{
+        schema_version  = 1
+        host_profile    = 'windows-native'
+        generated_utc   = (Get-Date).ToUniversalTime().ToString('o')
+        git_branch      = $tc.GitBranch
+        git_sha         = $tc.GitSha
+        os_version      = $tc.OsVersion
+        arch            = $tc.Architecture
+        compiler        = (Get-ToolVersionLine $tc.X64Clang @('--version'))
+        eh_seh_ref      = [ordered]@{
+            exit_code = $sehRc
+            lines     = @($sehOut)
+        }
+        eh_win64_ref    = [ordered]@{
+            exit_code = $cxxRc
+            lines     = @($cxxOut)
+        }
+        lifter_eh_check = $liftOut
+    }
+    $report | ConvertTo-Json -Depth 6 | Set-Content -Path $baseFile -Encoding UTF8
+    Write-Host "[OK  ] WP1.5 Windows EH golden baseline archived to tests/x64/baselines/windows-native/wp15-eh-golden.json" -ForegroundColor Green
+}
+
 function Invoke-DisasmHotspot {
     if (-not $tc.LlvmObjdump) { throw 'NDK llvm-objdump.exe not found.' }
     if ([string]::IsNullOrWhiteSpace($Binary) -or [string]::IsNullOrWhiteSpace($Symbol)) {
@@ -336,6 +398,7 @@ switch ($Action) {
     'android-kotlin'   { Invoke-AndroidKotlinCheck }
     'p0-probe-build'   { Invoke-P0ProbeBuild }
     'verify-simd'      { Invoke-VerifySimd }
+    'verify-eh'        { Invoke-VerifyEh }
     'disasm-hotspot'   { Invoke-DisasmHotspot }
     'symbolize'        { Invoke-Symbolize }
 }

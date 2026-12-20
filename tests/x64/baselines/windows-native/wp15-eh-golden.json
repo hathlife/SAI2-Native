@@ -1,0 +1,38 @@
+﻿{
+    "schema_version":  1,
+    "host_profile":  "windows-native",
+    "generated_utc":  "2026-12-20T05:44:50.6561995Z",
+    "git_branch":  "feature/x64-base",
+    "git_sha":  "e5861c5",
+    "os_version":  "Microsoft Windows NT 10.0.26300.0",
+    "arch":  "AMD64",
+    "compiler":  "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "eh_seh_ref":  {
+                       "exit_code":  0,
+                       "lines":  [
+                                     "[WIN-EH-1] trace=FIMiEO caught=1 ok=1",
+                                     "[WIN-EH-2] caught_depth=2 res=202 unwind=5432 ok=1",
+                                     "[WIN-EH-5] av_ok=1 divzero_ok=1 ok=1",
+                                     "[WIN-SEH-REF] fail_mask=0x0"
+                                 ]
+                   },
+    "eh_win64_ref":  {
+                         "exit_code":  0,
+                         "lines":  [
+                                       "[WIN-EH-3] log=TMOC caught_val=742 ok=1",
+                                       "[WIN-EH-4] iters=100000 caught=100000 sp_delta=0 ok=1",
+                                       "[WIN-CXX-REF] fail_mask=0x0"
+                                   ]
+                     },
+    "lifter_eh_check":  {
+                            "input":  "eh_seh_ref.exe",
+                            "emitted_functions":  26,
+                            "plain_zero_try_functions":  21,
+                            "ehandler_anchored_functions":  5,
+                            "emitted_landing_pads":  37,
+                            "probed_try_memory_ops":  1,
+                            "chunk_count":  1,
+                            "chunks_written_this_run":  1,
+                            "dispatch_table":  "dispatch_table.cpp"
+                        }
+}

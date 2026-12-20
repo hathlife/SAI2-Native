@@ -105,6 +105,7 @@ public:
 
     uint64_t load_library_a(const char* name);
     void register_module(LoadedModule* mod);
+    void unregister_module(const char* name);
 
 private:
     LoadedModule* find_by_base(uintptr_t base);
