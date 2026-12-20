@@ -1,0 +1,7 @@
+LIBRARY "mod_a.dll"
+EXPORTS
+    a_get_attach_count
+    a_ping_base
+    a_call_b_sum
+    fwd_add = mod_b.b_add
+    fwd_ord6 = mod_b.#6

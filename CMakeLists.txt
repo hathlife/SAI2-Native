@@ -31,9 +31,12 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/core/module_manager.cpp
     runtime/src/core/abi_thunks.cpp
     runtime/src/core/pe_runner.cpp
+    runtime/src/core/lpk_patcher.cpp
     runtime/src/mem/guest_heap.cpp
     runtime/src/os/guest_thread.cpp
     runtime/src/os/guest_seh.cpp
+    runtime/src/os/ntdll_kernel_hle.cpp
+    runtime/src/os/private_profile_ini.cpp
     runtime/src/os/ucrt_printf.cpp
     runtime/src/gui/user32_wm.cpp
     runtime/src/gui/gdi_skia.cpp
@@ -121,4 +124,7 @@ if(RECOMP_BUILD_TESTS)
 
     add_executable(p2b_wintab_tests tests/p2b_wintab_tests.cpp)
     target_link_libraries(p2b_wintab_tests PRIVATE recomp_runtime_core)
+
+    add_executable(p3_multimod_saf_tests tests/p3_multimod_saf_tests.cpp)
+    target_link_libraries(p3_multimod_saf_tests PRIVATE recomp_runtime_core)
 endif()

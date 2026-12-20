@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "host_profile": "android-arm64",
+  "generated_utc": "2026-12-20T06:43:00Z",
+  "git_branch": "feature/x64-base",
+  "git_sha": "9359e2d",
+  "target_platform": {
+    "android_release": "16",
+    "api_level": 36,
+    "abi": "arm64-v8a",
+    "soc_model": "SM8750P",
+    "device_model": "OPD2413",
+    "host_page_bytes": 4096
+  },
+  "p3_7gate_suite": {
+    "exit_code": 0,
+    "fail_mask": "0x0",
+    "gate1_multimodule_and_wine_pipeline": {
+      "cyclic_dll_load_ok": true,
+      "dllmain_attach_counts": [1, 1],
+      "export_forwarder_result": 117,
+      "ordinal_exports_2_and_6_ok": true,
+      "cross_dll_pdata_modules": 2,
+      "userenv_hijack_blocked": true,
+      "kernelbase_and_apiset_routed": true,
+      "wine_controlled_llvm_pe": {
+        "dll": "version.dll",
+        "wine_tag": "wine-12.0-rc3",
+        "wine_commit": "c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32",
+        "unstripped_bytes": 25600,
+        "runtime_pe_bytes": 8704,
+        "functions_lifted": 11,
+        "lifted_x64_insns": 954,
+        "unsupported_insns": 0,
+        "avx_insns": 0,
+        "x87_insns": 0,
+        "wine_dbg_calls": 0,
+        "forwarder_ver_language_name_w": "English (United States)"
+      },
+      "ok": true
+    },
+    "gate2_saf_open_sai2": {
+      "shadow_win_path": "S:\\saf\\1\\artwork.sai2",
+      "bytes_read": 28,
+      "inode_file_index_nonzero": true,
+      "owner_repaint_invalidated": true,
+      "ok": true
+    },
+    "gate3_saf_save_sai2": {
+      "sanitized_name": "test_art.sai2",
+      "bin_suffix_stripped": true,
+      "close_handle_flush_ok": true,
+      "movefileex_atomic_replace_flush_ok": true,
+      "total_flushes": 3,
+      "failure_rollback_and_recovery_ok": true,
+      "leaked_leases": 0,
+      "ok": true
+    },
+    "gate4_com_file_dialog_low39": {
+      "file_dialog_va": "0x180000400",
+      "file_dialog_vtbl_va": "0x1800002c0",
+      "shell_item_display_name_va": "0x180000970",
+      "all_pointers_low39_no_tbi": true,
+      "hkcr_clsid_locked_to_saf_hle": true,
+      "ok": true
+    },
+    "gate5_sai2_9_startup_hard_gates": {
+      "get_system_info_4k_64k": true,
+      "sse41_verified": true,
+      "get_version_ex_w_win10": true,
+      "advapi32_token_sid_low39": true,
+      "smbios_rsmb_bytes": 140,
+      "smbios_double_nul_strict_ok": true,
+      "ole_initialize_ok": true,
+      "ntdll_exports_ok": true,
+      "shell_folders_and_userenv_ok": true,
+      "oleaut32_ord_2_6_and_reg_fonts": 226,
+      "ok": true
+    },
+    "gate6_ntdll_kernel_and_cleanroom_ini": {
+      "open_handle_rename_replace0_collision_183": true,
+      "open_handle_rename_replace1_saf_flush_and_continued_io": true,
+      "writable_file_mapping_0x400B_ftruncate64_zero_sigbus": true,
+      "cleanroom_ini_utf16le_bom_and_line_preservation_ok": true,
+      "cleanroom_ini_hash_color_and_inline_semicolon_ok": true,
+      "cleanroom_ini_double_nul_truncation_ok": true,
+      "waitable_timer_and_device_io_control_ok": true,
+      "ok": true
+    },
+    "gate7_four_locales_and_lpk_rdata": {
+      "locales_verified": ["en", "ja", "zh-cn", "zh-tw"],
+      "codepages_verified": [65001, 1252, 932, 936, 950],
+      "sai2_ini_locale_interception_ok": true,
+      "recompiled_lpk_rdata_zh_cn_u16pair": "0x5c4256fe",
+      "recompiled_lpk_rdata_zh_tw_u16pair": "0x5c645716",
+      "bad_sha256_safe_fallback_u16pair": "0x0061004c",
+      "lpk_pool_low39_readonly_ok": true,
+      "ok": true
+    }
+  },
+  "android_kotlin_shell": {
+    "target_app_sai2_offline_compile_ok": true,
+    "main_activity_jni_5_signatures_ok": true
+  },
+  "regressions": {
+    "p1_eh_tests_exit_code": 0,
+    "p2a_gui_tests_exit_code": 0,
+    "p2b_wintab_tests_exit_code": 0,
+    "p2b_tier1_on_arm64_exit_code": 0,
+    "p2b_bench_on_exact_arm64_exit_code": 0,
+    "p2b_bench_on_exact_arm64_hash": "0x3C979C9DB88FA157",
+    "p2b_bench_on_exact_arm64_mpixels_per_s": 1574
+  }
+}

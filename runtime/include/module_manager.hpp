@@ -2,10 +2,9 @@
 
 #include "recomp_helpers.hpp"
 
-#include <algorithm>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -20,10 +19,21 @@ struct RecompModuleDesc {
     uintptr_t* mod_base_slot;
 };
 
+using HleThunkFn = void (*)(CPUContext* ctx);
+
 enum class ModKind : uint8_t { HleBuiltin, RecompiledPe, DataOnly };
+
+inline constexpr uint32_t kLoadLibraryAsDatafile = 0x00000002u;
+inline constexpr uint32_t kDllProcessDetach = 0u;
+inline constexpr uint32_t kDllProcessAttach = 1u;
+
+// Low-39-bit synthetic VA range for unified HLE thunks
+inline constexpr uint64_t kHleStubBase = 0x000000007F010000ULL;
+inline constexpr uint64_t kHleStubStride = 16ULL;
 
 struct LoadedModule {
     std::string name_lower;
+    std::string win_full_path;
     ModKind kind = ModKind::RecompiledPe;
     uintptr_t base = 0; // Low-39-bit 64 KiB aligned base (also HMODULE)
     uint32_t size_of_image = 0;
@@ -32,10 +42,24 @@ struct LoadedModule {
     uint32_t export_size = 0;
     uint32_t pdata_rva = 0;
     uint32_t pdata_size = 0;
+    uint32_t rsrc_rva = 0;
+    uint32_t rsrc_size = 0;
+    bool is_dll = false;
+    bool owns_vma = false;
+    bool relocs_stripped = false;
     int32_t ref_count = 1;
     bool dll_main_called = false;
+    bool initializing = false;
     void* host_so_handle = nullptr;
     RecompFn (*lookup_rva)(uint32_t) noexcept = nullptr;
+    uintptr_t* mod_base_slot = nullptr;
+};
+
+struct RegisteredRecompSource {
+    std::string pe_host_path;
+    std::string win_logical_path;
+    const RecompModuleDesc* desc = nullptr;
+    std::string host_so_path; // Optional dlopen path if desc == nullptr
 };
 
 class ModuleManager {
@@ -45,75 +69,92 @@ public:
         return inst;
     }
 
-    RecompFn resolve_code_va(uint64_t guest_rip) const noexcept {
-        for (const auto* m : sorted_code_mods_) {
-            if (guest_rip >= m->base && guest_rip < m->base + m->size_of_image) {
-                return m->lookup_rva ? m->lookup_rva(static_cast<uint32_t>(guest_rip - m->base)) : nullptr;
-            }
-        }
-        return nullptr;
-    }
+    // Normalize DLL/EXE name: strip directory prefix, lowercase, append .dll if no extension.
+    static std::string normalize_module_name(const char* raw_name);
 
-    uint64_t get_proc_address(uint64_t hmodule, const char* name_or_ord) {
-        LoadedModule* mod = find_by_base(hmodule);
-        if (!mod) return 0;
-        if (mod->kind == ModKind::HleBuiltin) {
-            return lookup_hle_stub_va(mod->name_lower, name_or_ord);
-        }
-        if (mod->export_rva == 0) return 0;
-        const auto* base = reinterpret_cast<const uint8_t*>(mod->base);
-        const uint8_t* exp = base + mod->export_rva;
-        const uint32_t ord_base = *reinterpret_cast<const uint32_t*>(exp + 16);
-        const uint32_t num_funcs = *reinterpret_cast<const uint32_t*>(exp + 20);
-        const uint32_t num_names = *reinterpret_cast<const uint32_t*>(exp + 24);
-        const auto* addr_tbl = reinterpret_cast<const uint32_t*>(base + *reinterpret_cast<const uint32_t*>(exp + 28));
-        const auto* name_tbl = reinterpret_cast<const uint32_t*>(base + *reinterpret_cast<const uint32_t*>(exp + 32));
-        const auto* ord_tbl = reinterpret_cast<const uint16_t*>(base + *reinterpret_cast<const uint32_t*>(exp + 36));
-        uint32_t func_rva = 0;
-        const uintptr_t raw_arg = reinterpret_cast<uintptr_t>(name_or_ord);
-        if ((raw_arg >> 16) == 0) {
-            const uint32_t idx = static_cast<uint32_t>(raw_arg) - ord_base;
-            if (idx >= num_funcs) return 0;
-            func_rva = addr_tbl[idx];
-        } else {
-            for (uint32_t i = 0; i < num_names; ++i) {
-                const char* sym = reinterpret_cast<const char*>(base + name_tbl[i]);
-                if (std::strcmp(sym, name_or_ord) == 0) {
-                    func_rva = addr_tbl[ord_tbl[i]];
-                    break;
-                }
-            }
-        }
-        if (func_rva == 0) return 0;
-        // Detect Export Forwarder (e.g. "NTDLL.RtlEnterCriticalSection")
-        if (func_rva >= mod->export_rva && func_rva < mod->export_rva + mod->export_size) {
-            std::string fwd(reinterpret_cast<const char*>(base + func_rva));
-            const size_t dot = fwd.find('.');
-            if (dot == std::string::npos) return 0;
-            const std::string target_dll = fwd.substr(0, dot) + ".dll";
-            const std::string target_sym = fwd.substr(dot + 1);
-            const uint64_t target_hmod = load_library_a(target_dll.c_str());
-            if (!target_hmod) return 0;
-            if (!target_sym.empty() && target_sym[0] == '#') {
-                const uintptr_t ord = static_cast<uintptr_t>(std::strtoul(target_sym.c_str() + 1, nullptr, 10));
-                return get_proc_address(target_hmod, reinterpret_cast<const char*>(ord));
-            }
-            return get_proc_address(target_hmod, target_sym.c_str());
-        }
-        return mod->base + func_rva;
-    }
+    // Apply API-set, kernelbase->kernel32, sechost->advapi32 routing.
+    static std::string route_canonical_name(const std::string& lower_name);
 
+    // Register a builtin HLE module (e.g. "kernel32.dll", "ntdll.dll", "userenv.dll") with pseudo HMODULE.
+    uint64_t register_hle_module(const char* dll_name, uint64_t pseudo_base = 0);
+
+    // Register an HLE export (by name and/or ordinal != 0); returns synthetic low-39-bit stub VA.
+    uint64_t register_hle_export(const char* dll_name, const char* sym_name, HleThunkFn fn, uint16_t ordinal = 0);
+
+    // Lookup HLE stub VA by DLL name and symbol name or ordinal ((uintptr_t)name_or_ord <= 0xFFFF).
+    uint64_t lookup_hle_stub_va(const std::string& dll_lower, const char* name_or_ord) const;
+
+    // Dispatch a synthetic HLE stub VA; returns true if handled (simulating Win64 RET).
+    bool try_dispatch_hle(CPUContext* ctx, uint64_t target_va) const;
+
+    // Register an offline-recompiled PE + RecompModuleDesc (or .so path) for LoadLibraryW/A discovery.
+    void register_recompiled_source(const char* dll_name, RegisteredRecompSource src);
+
+    // Mark a DLL name as blocked from disk hijack loading (always resolves to HleBuiltin, e.g. userenv.dll).
+    void block_hijack_dll(const char* dll_name);
+    bool is_hijack_blocked(const char* dll_name) const;
+
+    // Fast lock-free-friendly code VA lookup across all loaded RecompiledPe modules.
+    RecompFn resolve_code_va(uint64_t guest_rip) const noexcept;
+
+    // Resolve export by name or ordinal, transparently following PE Export Forwarders ("DLL.Sym" / "DLL.#Ord").
+    uint64_t get_proc_address(uint64_t hmodule, const char* name_or_ord);
+
+    // Load module with cyclic-dependency safety, DIR64 relocations, .pdata registration,
+    // cross-module IAT patching, and reverse-topological DllMain invocation outside locks.
     uint64_t load_library_a(const char* name);
+    uint64_t load_library_ex_a(const char* name, uint32_t flags);
+    uint64_t load_library_ex_w(const char16_t* name, uint32_t flags);
+    uint64_t get_module_handle_a(const char* name) const;
+    uint64_t get_module_handle_w(const char16_t* name) const;
+    bool free_library(uint64_t hmodule);
+
+    // Load a PE32+ file directly as DataOnly (LOAD_LIBRARY_AS_DATAFILE) from a host path.
+    uint64_t load_datafile_from_host_path(const char* logical_name, const char* host_path);
+
+    // Direct registration helpers (used by standalone PE runner / unit tests).
     void register_module(LoadedModule* mod);
     void unregister_module(const char* name);
+    std::string get_module_file_name(uint64_t hmodule) const;
+
+    // PE .rsrc resource access directly on low-39-bit mapped PE images (RecompiledPe or DataOnly).
+    bool find_resource_data(uint64_t hmodule, uint32_t type_id, uint32_t name_id, uint16_t lang_id,
+                            uint64_t* out_data_va, uint32_t* out_size) const;
+    bool load_string_w(uint64_t hmodule, uint32_t string_id, std::u16string& out_str) const;
+
+    // Optional pre-boot hook invoked after PE mapping/reloc and BEFORE DllMain/entry (e.g. .lpk .rdata patch).
+    using PreBootPatchFn = std::function<void(const LoadedModule&, const std::vector<uint8_t>&)>;
+    void set_pre_boot_patch_hook(PreBootPatchFn fn);
+
+    void reset_dynamic_modules_for_tests();
 
 private:
-    LoadedModule* find_by_base(uintptr_t base);
-    uint64_t lookup_hle_stub_va(const std::string& dll, const char* sym);
+    ModuleManager() = default;
 
-    std::mutex mu_;
+    LoadedModule* find_by_base_locked(uintptr_t base) const;
+    uint64_t load_internal(const std::string& canonical_name, uint32_t flags,
+                           std::vector<std::shared_ptr<LoadedModule>>& pending_dllmains);
+
+    struct HleStubRecord {
+        uint64_t stub_va = 0;
+        std::string dll_lower;
+        std::string sym_name;
+        uint16_t ordinal = 0;
+        HleThunkFn fn = nullptr;
+    };
+
+    mutable std::mutex mu_;
+    uint64_t next_hle_pseudo_base_ = 0x0000000070000000ULL;
+    std::vector<HleStubRecord> hle_stubs_;
+    std::unordered_map<std::string, uint64_t> hle_by_dll_sym_; // "dll!sym" -> stub_va
+    std::unordered_map<std::string, uint64_t> hle_by_dll_ord_; // "dll!#ord" -> stub_va
+    std::unordered_map<std::string, bool> blocked_hijack_;
+    std::unordered_map<std::string, RegisteredRecompSource> recomp_sources_;
+
+    std::unordered_map<std::string, std::shared_ptr<LoadedModule>> owned_mods_;
     std::unordered_map<std::string, LoadedModule*> by_name_;
     std::vector<LoadedModule*> sorted_code_mods_;
+    PreBootPatchFn pre_boot_patch_hook_;
 };
 
 } // namespace recomp::ldr

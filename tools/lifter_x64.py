@@ -386,6 +386,7 @@ def inspect_pe32plus(path: str) -> Dict[str, Any]:
         },
         "sections": sections,
         "_data": data,
+        "_data_dirs": data_dirs,
         "_pdata_funcs": pdata_funcs,
     }
 
@@ -412,16 +413,18 @@ def _discover_all_functions(
     entry_rva: int,
     pdata_funcs: List[Dict[str, Any]],
     md: Any,
+    companion_meta: Optional[Dict[str, Any]] = None,
+    data_dirs: Optional[List[Dict[str, int]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Combine .pdata functions with leaf functions discovered via entry_rva & direct call targets."""
+    """Combine .pdata, PE Export Directory code RVAs, companion metadata, entry_rva & direct call targets."""
     by_begin: Dict[int, Dict[str, Any]] = {}
     for f in pdata_funcs:
         by_begin.setdefault(f["begin_rva"], f)
 
-    def make_leaf(rva: int) -> Dict[str, Any]:
+    def make_leaf(rva: int, end_rva: int = 0) -> Dict[str, Any]:
         return {
             "begin_rva": rva,
-            "end_rva": 0,
+            "end_rva": end_rva,
             "unwind_rva": 0,
             "is_indirect": False,
             "is_chained": False,
@@ -437,10 +440,51 @@ def _discover_all_functions(
             "try_ranges": [],
             "landing_pads": [],
             "from_pdata": False,
+            "meta_name": "",
+            "meta_source_file": "",
+            "meta_source_line": 0,
+            "meta_line_map": {},
         }
+
+    # Merge deterministic function bounds & DWARF line maps from companion metadata (Appendix I.1.4 #4)
+    if companion_meta:
+        for mf in companion_meta.get("functions", []):
+            brva = int(mf["begin_rva"])
+            erva = int(mf.get("end_rva", 0))
+            if not _exec_section_for_rva(sections, brva):
+                continue
+            if brva not in by_begin:
+                by_begin[brva] = make_leaf(brva, erva)
+            fn = by_begin[brva]
+            fn["meta_name"] = mf.get("name", "")
+            fn["meta_source_file"] = mf.get("source_file", "")
+            fn["meta_source_line"] = int(mf.get("source_line", 0))
+            fn["meta_line_map"] = {int(k, 0): v for k, v in mf.get("line_map", {}).items()}
+            if erva > brva and fn["end_rva"] <= brva:
+                fn["end_rva"] = erva
 
     if entry_rva != 0 and entry_rva not in by_begin and _exec_section_for_rva(sections, entry_rva):
         by_begin[entry_rva] = make_leaf(entry_rva)
+
+    # Seed exported leaf code functions from PE Export Directory (Data Directory #0),
+    # skipping Export Forwarder strings and data exports (non-executable sections)!
+    if data_dirs and len(data_dirs) > 0 and data_dirs[0]["rva"] != 0 and data_dirs[0]["size"] >= 40:
+        exp_rva = data_dirs[0]["rva"]
+        exp_sz = data_dirs[0]["size"]
+        exp_off = _rva_to_off(sections, exp_rva)
+        if exp_off is not None and exp_off + 40 <= len(data):
+            num_funcs = struct.unpack_from("<I", data, exp_off + 20)[0]
+            addr_tbl_rva = struct.unpack_from("<I", data, exp_off + 28)[0]
+            addr_tbl_off = _rva_to_off(sections, addr_tbl_rva)
+            if addr_tbl_off is not None:
+                for i in range(min(num_funcs, 65536)):
+                    if addr_tbl_off + (i + 1) * 4 > len(data):
+                        break
+                    frva = struct.unpack_from("<I", data, addr_tbl_off + i * 4)[0]
+                    if frva == 0 or (exp_rva <= frva < exp_rva + exp_sz):
+                        continue  # Skip empty slot or Export Forwarder string
+                    if frva not in by_begin and _exec_section_for_rva(sections, frva):
+                        by_begin[frva] = make_leaf(frva)
 
     if md is None:
         return [by_begin[k] for k in sorted(by_begin.keys())]
@@ -922,7 +966,7 @@ def _emit_insn_cpp(
     # ---- NOP / Trap ----
     if mnem == "nop":
         return out, known_zero_mask
-    if mnem in ("int3", "ud2"):
+    if mnem in ("int3", "ud2", "int"):
         out.append(f"{indent}std::abort();")
         return out, known_zero_mask
 
@@ -1432,8 +1476,18 @@ def _emit_function_cpp(
     re = _RegEmitter(promote=opt_promote, has_local_rf=(ana.touches_flags if ana is not None else False))
     out: List[str] = []
 
+    meta_name = func.get("meta_name", "")
+    meta_src = func.get("meta_source_file", "")
+    meta_line = func.get("meta_source_line", 0)
+    meta_lmap = func.get("meta_line_map", {})
+
+    if meta_name:
+        out.append(f"// Symbol: {meta_name}")
     if emit_lines:
-        out.append(f'#line {begin_rva} "{pe_name}.x64"')
+        if meta_src and meta_line > 0:
+            out.append(f'#line {meta_line} "{meta_src}"')
+        else:
+            out.append(f'#line {begin_rva} "{pe_name}.x64"')
 
     out.append(f"void {fn_name}(recomp::CPUContext* __restrict ctx) {{")
     out.append("    using namespace recomp;")
@@ -1479,10 +1533,16 @@ def _emit_function_cpp(
     for bb_rva, bb in cfg.blocks.items():
         if bb_rva in needed_labels:
             if emit_lines:
-                out.append(f'#line {bb_rva} "{pe_name}.x64"')
+                if bb_rva in meta_lmap:
+                    out.append(f'#line {meta_lmap[bb_rva][1]} "{meta_lmap[bb_rva][0]}"')
+                else:
+                    out.append(f'#line {bb_rva} "{pe_name}.x64"')
             out.append(f"{body_indent[:-4] if len(body_indent) >= 4 else ''}L_{bb_rva:08x}:")
         elif emit_lines and bb_rva != begin_rva:
-            out.append(f'#line {bb_rva} "{pe_name}.x64"')
+            if bb_rva in meta_lmap:
+                out.append(f'#line {meta_lmap[bb_rva][1]} "{meta_lmap[bb_rva][0]}"')
+            else:
+                out.append(f'#line {bb_rva} "{pe_name}.x64"')
 
         if trace_mode == "bb":
             out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
@@ -1537,6 +1597,7 @@ def emit_recompiled_module(
     cmake_manifest_path: str,
     opt_promote: bool = True,
     max_functions: int = 0,
+    companion_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     os.makedirs(out_dir, exist_ok=True)
     data = info["_data"]
@@ -1554,7 +1615,16 @@ def emit_recompiled_module(
     except ImportError:
         md = None
 
-    funcs = _discover_all_functions(data, sections, image_base, entry_rva, info["_pdata_funcs"], md)
+    funcs = _discover_all_functions(
+        data,
+        sections,
+        image_base,
+        entry_rva,
+        info["_pdata_funcs"],
+        md,
+        companion_meta=companion_meta,
+        data_dirs=info.get("_data_dirs"),
+    )
     if max_functions > 0:
         funcs = funcs[:max_functions]
 
@@ -1770,8 +1840,12 @@ def main() -> int:
     args = ap.parse_args()
 
     info = inspect_pe32plus(args.input)
+    companion_meta = None
     if args.metadata:
         info["companion_metadata_exists"] = os.path.exists(args.metadata)
+        if os.path.exists(args.metadata):
+            with open(args.metadata, "r", encoding="utf-8") as mfp:
+                companion_meta = json.load(mfp)
 
     if args.inspect_only:
         pub = {k: v for k, v in info.items() if not k.startswith("_") and not k.endswith("_int")}
@@ -1789,6 +1863,7 @@ def main() -> int:
         cmake_manifest_path=args.emit_cmake_manifest,
         opt_promote=(args.opt_promote == "on"),
         max_functions=args.max_functions,
+        companion_meta=companion_meta,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

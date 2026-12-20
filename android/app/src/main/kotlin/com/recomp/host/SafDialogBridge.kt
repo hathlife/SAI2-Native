@@ -75,12 +75,12 @@ class SafDialogBridge(private val activity: Activity) {
 
         val expExt = pendingExpectedExt
         var displayName = queryDisplayName(uri) ?: "untitled${expExt.orEmpty()}"
-        if (!expExt.isNullOrEmpty() && displayName.endsWith("$expExt.bin", ignoreCase = true)) {
-            val fixedName = displayName.removeSuffix(".bin")
+        val sanitized = sanitizeSaveDisplayName(displayName, expExt)
+        if (sanitized != displayName) {
             try {
-                DocumentsContract.renameDocument(activity.contentResolver, uri, fixedName)?.let {
+                DocumentsContract.renameDocument(activity.contentResolver, uri, sanitized)?.let {
                     uri = it
-                    displayName = fixedName
+                    displayName = sanitized
                 }
             } catch (_: Exception) {
                 // Keep original URI if the document provider rejects rename
@@ -89,6 +89,32 @@ class SafDialogBridge(private val activity: Activity) {
         val shadowPath = registerEmptySaveShadow(uri, displayName)
         finish(shadowPath)
         return true
+    }
+
+    fun sanitizeSaveDisplayName(rawName: String, expectedExt: String?): String {
+        val ext = expectedExt?.let { if (it.startsWith(".")) it else ".$it" }.orEmpty()
+        if (ext.isNotEmpty() && rawName.endsWith("$ext.bin", ignoreCase = true)) {
+            return rawName.removeSuffix(".bin")
+        }
+        if (ext.isEmpty() && rawName.endsWith(".sai2.bin", ignoreCase = true)) {
+            return rawName.removeSuffix(".bin")
+        }
+        return rawName
+    }
+
+    fun flushShadowFileToUri(uriString: String, shadowHostPath: String): Boolean {
+        return try {
+            val uri = Uri.parse(uriString)
+            val src = java.io.File(shadowHostPath)
+            if (!src.isFile) return false
+            activity.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                src.inputStream().use { inp -> inp.copyTo(out) }
+                out.flush()
+            } ?: return false
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? =

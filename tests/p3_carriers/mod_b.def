@@ -1,0 +1,6 @@
+LIBRARY "mod_b.dll"
+EXPORTS
+    b_get_attach_count
+    b_add
+    b_ord2_mul @2
+    b_ord6_xor @6
