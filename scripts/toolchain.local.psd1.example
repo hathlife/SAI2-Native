@@ -1,0 +1,16 @@
+# Copy to scripts/toolchain.local.psd1 (gitignored) to pin machine-local tool paths.
+# Leave any entry empty or omitted to fall back to environment variables and auto-discovery.
+@{
+    LlvmMingwRoot  = '' # e.g. 'D:\tools\llvm-mingw' (must contain bin\x86_64-w64-mingw32-clang.exe)
+    AndroidSdkRoot = '' # defaults to $env:ANDROID_HOME / $env:ANDROID_SDK_ROOT
+    AndroidNdkHome = '' # defaults to $env:ANDROID_NDK_HOME or latest under <AndroidSdkRoot>\ndk
+    AndroidApi     = 34 # target API for aarch64-linux-android<Api>-clang++.cmd
+    GradleHome     = '' # directory containing bin\gradle.bat
+    GradleUserHome = '' # optional shared Gradle cache directory
+    JavaHome       = '' # JDK 17-21 home (defaults to $env:JAVA_HOME)
+    CmakeBin       = '' # path to cmake.exe
+    NinjaBin       = '' # path to ninja.exe
+    CcacheBin      = '' # path to ccache.exe
+    PythonExe      = '' # path to python.exe
+    AdbExe         = '' # defaults to <AndroidSdkRoot>\platform-tools\adb.exe
+}

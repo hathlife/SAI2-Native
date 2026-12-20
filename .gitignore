@@ -6,3 +6,11 @@ out*
 runtime/build_id.h
 runtime/steam_ifaces.inc
 tests/lift-stats.txt
+scripts/toolchain.local.psd1
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+__pycache__/
+*.pyc
