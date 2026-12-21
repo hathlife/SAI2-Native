@@ -74,6 +74,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var sai2LoadedSummary: String = ""
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
+    private lateinit var sai2InstallDir: File
 
     private val frameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -103,7 +104,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val sandboxRoot = File(filesDir, "sandbox_c").apply { mkdirs() }.absolutePath
         val safRoot = File(filesDir, "saf_shadow").apply { mkdirs() }.absolutePath
         ensureWindowsSandboxDirs(File(sandboxRoot))
-        val sai2InstallDir = File(sandboxRoot, "Program Files/PaintTool SAI Ver.2").apply { mkdirs() }
+        sai2InstallDir = File(sandboxRoot, "Program Files/PaintTool SAI Ver.2").apply { mkdirs() }
         extractBundledAssetsIfPresent("sai2", sai2InstallDir)
 
         if (RecompNativeBridge.loaded) {
@@ -457,6 +458,22 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
         bootSai2Btn = bootBtn
         row.addView(bootBtn)
+
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_add_cert), "#0E7490") {
+                // SAI scans <SAI install dir>\*.slc. This is the app's private
+                // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
+                // recompiled librecomp_sai2.so Guest image.
+                safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
+                    val message = if (certFile != null) {
+                        hudContext.getString(R.string.recomp_toast_cert_added, certFile.name)
+                    } else {
+                        hudContext.getString(R.string.recomp_toast_cert_failed, error ?: "cancelled")
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            },
+        )
 
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
