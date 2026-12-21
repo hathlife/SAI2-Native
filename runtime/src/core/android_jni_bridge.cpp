@@ -756,9 +756,16 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
             const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            if (act == InputAction::Down && hit_code == 20 /*HTCLOSE*/) {
+                wm.post_message_hwnd(nc_target, recomp::gui::kWmClose, 0ULL, 0LL);
+                return JNI_TRUE;
+            }
             if (act == InputAction::Down && hit_code == 2 /*HTCAPTION*/) {
                 recomp::gui::WinRect current{};
                 if (wm.get_window_rect(nc_target, &current)) {
+                    // Caption activation is also what paints SFL's focused
+                    // pane outline; publish it before the drag gesture starts.
+                    wm.request_focus_async(nc_target);
                     s.caption_drag = true;
                     s.nc_mouse_active = true;
                     s.nc_mouse_hwnd = nc_target;
