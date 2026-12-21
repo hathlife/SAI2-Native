@@ -99,6 +99,11 @@ struct InteractiveRuntimeState {
     uint32_t pointer_button_vk = 0;
     uint32_t pending_release_vk = 0;
     int64_t pending_release_ms = 0;
+    bool caption_drag = false;
+    int32_t caption_start_pointer_x = 0;
+    int32_t caption_start_pointer_y = 0;
+    int32_t caption_start_window_x = 0;
+    int32_t caption_start_window_y = 0;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -676,6 +681,21 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 (static_cast<uint32_t>(gy_frame & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
         };
         if (s.nc_mouse_active) {
+            if (s.caption_drag) {
+                if (act == InputAction::Up || act == InputAction::Cancel) {
+                    s.caption_drag = false;
+                    s.nc_mouse_active = false;
+                } else if (act == InputAction::Move || act == InputAction::HoverMove) {
+                    recomp::gui::WinRect current{};
+                    if (wm.get_window_rect(s.nc_mouse_hwnd, &current)) {
+                        wm.set_window_pos(s.nc_mouse_hwnd,
+                                          s.caption_start_window_x + gx - s.caption_start_pointer_x,
+                                          s.caption_start_window_y + gy_frame - s.caption_start_pointer_y,
+                                          0, 0, 0x0001u | 0x0004u /*NOSIZE|NOZORDER*/);
+                    }
+                }
+                return JNI_TRUE;
+            }
             if (s.native_scroll_drag) {
                 if (act == InputAction::Move || act == InputAction::HoverMove) {
                     const int32_t delta = gy_frame - s.native_scroll_last_y;
@@ -736,6 +756,20 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
             const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            if (act == InputAction::Down && hit_code == 2 /*HTCAPTION*/) {
+                recomp::gui::WinRect current{};
+                if (wm.get_window_rect(nc_target, &current)) {
+                    s.caption_drag = true;
+                    s.nc_mouse_active = true;
+                    s.nc_mouse_hwnd = nc_target;
+                    s.caption_start_pointer_x = gx;
+                    s.caption_start_pointer_y = gy_frame;
+                    s.caption_start_window_x = current.left;
+                    s.caption_start_window_y = current.top;
+                    wm.set_cursor_pos(gx, gy_frame);
+                    return JNI_TRUE;
+                }
+            }
             if (act == InputAction::Down && hit_code == 7) {
                 wm.set_cursor_pos(gx, gy_frame);
                 s.nc_mouse_active = true;
