@@ -104,6 +104,9 @@ struct InteractiveRuntimeState {
     bool nc_client_mode = false;
     int32_t nc_mouse_hit = 1;
     uint64_t nc_mouse_hwnd = 0;
+    bool native_scroll_drag = false;
+    int32_t native_scroll_last_y = 0;
+    int32_t native_scroll_accum = 0;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -665,6 +668,26 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 (static_cast<uint32_t>(gy_frame & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
         };
         if (s.nc_mouse_active) {
+            if (s.native_scroll_drag) {
+                if (act == InputAction::Move || act == InputAction::HoverMove) {
+                    const int32_t delta = gy_frame - s.native_scroll_last_y;
+                    s.native_scroll_last_y = gy_frame;
+                    s.native_scroll_accum += delta;
+                    constexpr int32_t kLineTravel = 8;
+                    while (s.native_scroll_accum >= kLineTravel) {
+                        wm.post_message_hwnd(s.nc_mouse_hwnd, 0x0115u, 1ULL /*SB_LINEDOWN*/, 0LL);
+                        s.native_scroll_accum -= kLineTravel;
+                    }
+                    while (s.native_scroll_accum <= -kLineTravel) {
+                        wm.post_message_hwnd(s.nc_mouse_hwnd, 0x0115u, 0ULL /*SB_LINEUP*/, 0LL);
+                        s.native_scroll_accum += kLineTravel;
+                    }
+                } else if (act == InputAction::Up || act == InputAction::Cancel) {
+                    s.native_scroll_drag = false;
+                    s.nc_mouse_active = false;
+                }
+                return JNI_TRUE;
+            }
             const uint64_t capture = wm.get_capture();
             const bool captured_by_other = capture != 0 && capture != s.nc_mouse_hwnd;
             const bool normal_mouse = captured_by_other || s.nc_client_mode;
@@ -705,6 +728,15 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
             const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            if (act == InputAction::Down && hit_code == 7) {
+                wm.set_cursor_pos(gx, gy_frame);
+                s.nc_mouse_active = true;
+                s.native_scroll_drag = true;
+                s.nc_mouse_hwnd = nc_target;
+                s.native_scroll_last_y = gy_frame;
+                s.native_scroll_accum = 0;
+                return JNI_TRUE;
+            }
             recomp::gui::WinRect captured_rect{};
             if (act == InputAction::Down && hit_code == 1 && wm.get_capture() == nc_target &&
                 wm.get_window_rect(nc_target, &captured_rect) &&
