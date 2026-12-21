@@ -2169,6 +2169,16 @@ void u32_GetFocus(CPUContext* c) { note_api(1, "user32!GetFocus"); c->gpr[0] = r
 void u32_SetCapture(CPUContext* c) { note_api(1, "user32!SetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().set_capture(a1(c)); }
 void u32_GetCapture(CPUContext* c) { note_api(1, "user32!GetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().get_capture(); }
 void u32_ReleaseCapture(CPUContext* c) { note_api(1, "user32!ReleaseCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().release_capture() ? 1ULL : 0ULL; }
+void u32_GetDlgItem(CPUContext* c) {
+    note_api(1, "user32!GetDlgItem");
+    c->gpr[0] = recomp::gui::WindowManager::instance().get_dlg_item(
+        a1(c), static_cast<int32_t>(static_cast<uint32_t>(a2(c))));
+}
+void u32_GetDlgCtrlID(CPUContext* c) {
+    note_api(1, "user32!GetDlgCtrlID");
+    c->gpr[0] = static_cast<uint64_t>(static_cast<uint32_t>(
+        recomp::gui::WindowManager::instance().get_dlg_ctrl_id(a1(c))));
+}
 void u32_SetCaretPos(CPUContext* c) {
     note_api(1, "user32!SetCaretPos");
     recomp::input::ImeBridge::instance().set_caret_pos(
@@ -3278,64 +3288,509 @@ void shlw_PathIsRelativeW(CPUContext* c) {
     const bool abs = s && ((s[0] == u'\\' || s[0] == u'/') || (s[0] != 0 && s[1] == u':'));
     c->gpr[0] = abs ? 0ULL : 1ULL;
 }
-// Minimal low-39-bit COM IShellFolder for SHGetDesktopFolder (ParseDisplayName + GetDisplayNameOf)
+// A path-aware IShellFolder/IEnumIDList for SAI's own Open browser. SAI walks
+// real shell PIDLs and calls shell32!SHGetDataFromIDListW for each entry; a
+// desktop-only placeholder leaves its path field, folder tree and file view blank.
+namespace shell_hle {
+
+constexpr uint16_t kPidlMagic = 0x5346u;
+constexpr uint16_t kItemComponent = 1u;
+constexpr uint16_t kItemDrive = 2u;
+constexpr uint16_t kItemUsersFiles = 3u;
+constexpr uint32_t kSfgaoFolder = 0x20000000u;
+constexpr uint32_t kSfgaoFileSystem = 0x40000000u;
+constexpr uint32_t kSfgaoHasSubfolder = 0x80000000u;
+
+struct PidlItemHeader {
+    uint16_t cb;
+    uint16_t magic;
+    uint16_t kind;
+    uint16_t name_chars; // including the NUL terminator
+};
+static_assert(sizeof(PidlItemHeader) == 8);
+
+struct PidlComponent {
+    uint16_t kind;
+    std::u16string name;
+};
+
+struct FolderState {
+    std::u16string path; // empty for the desktop; "C:\\" for a drive root
+};
+
+struct EnumState {
+    std::vector<std::u16string> names;
+    size_t cursor = 0;
+};
+
+std::mutex& shell_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<uint64_t, FolderState>& folders() {
+    static std::unordered_map<uint64_t, FolderState> f;
+    return f;
+}
+
+std::unordered_map<uint64_t, EnumState>& enums() {
+    static std::unordered_map<uint64_t, EnumState> e;
+    return e;
+}
+
+std::u16string lower_u16(std::u16string s) {
+    for (char16_t& ch : s) {
+        if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch - u'A' + u'a');
+    }
+    return s;
+}
+
+bool is_dir_host(const std::u16string& win_path, std::string* out_host = nullptr, struct stat* out_st = nullptr) {
+    const std::string host = resolve_win_path_to_host(recomp::io::utf16_to_utf8(win_path.c_str()), true);
+    struct stat st{};
+    if (stat(host.c_str(), &st) != 0) return false;
+    if (out_host) *out_host = host;
+    if (out_st) *out_st = st;
+    return S_ISDIR(st.st_mode);
+}
+
+std::u16string join_path(const std::u16string& base, const std::u16string& leaf) {
+    if (base.empty()) return leaf;
+    if (leaf.empty()) return base;
+    if (base.back() == u'\\') return base + leaf;
+    return base + u"\\" + leaf;
+}
+
+bool make_pidl(const std::vector<PidlComponent>& comps, uint64_t* out_va) {
+    if (!out_va) return false;
+    size_t bytes = 0;
+    for (const auto& comp : comps) {
+        // UTF-16 NUL included, DWORD aligned so the next SHITEMID is aligned.
+        const size_t cb = (sizeof(PidlItemHeader) + (comp.name.size() + 1u) * sizeof(char16_t) + 3u) & ~size_t(3u);
+        if (cb > 0xFFFFu) return false;
+        bytes += cb;
+    }
+    bytes += sizeof(uint16_t); // terminal cb == 0
+    auto* block = static_cast<uint8_t*>(recomp::mem::hle_calloc(1u, bytes));
+    if (!block) return false;
+    size_t pos = 0;
+    for (const auto& comp : comps) {
+        const size_t cb = (sizeof(PidlItemHeader) + (comp.name.size() + 1u) * sizeof(char16_t) + 3u) & ~size_t(3u);
+        PidlItemHeader h{};
+        h.cb = static_cast<uint16_t>(cb);
+        h.magic = kPidlMagic;
+        h.kind = comp.kind;
+        h.name_chars = static_cast<uint16_t>(comp.name.size() + 1u);
+        std::memcpy(block + pos, &h, sizeof(h));
+        std::memcpy(block + pos + sizeof(h), comp.name.data(), comp.name.size() * sizeof(char16_t));
+        pos += cb;
+    }
+    *out_va = reinterpret_cast<uintptr_t>(block);
+    return true;
+}
+
+bool decode_pidl(uint64_t pidl_va, const std::u16string& base, std::u16string* out_path,
+                 std::u16string* out_leaf = nullptr, bool* out_users_files = nullptr) {
+    std::u16string cur = base;
+    std::u16string leaf;
+    bool users_files = false;
+    if (!pidl_va) {
+        if (out_path) *out_path = cur;
+        if (out_leaf) *out_leaf = leaf;
+        if (out_users_files) *out_users_files = false;
+        return true;
+    }
+    const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pidl_va));
+    for (;;) {
+        PidlItemHeader h{};
+        std::memcpy(&h, p, sizeof(h));
+        if (h.cb == 0) break;
+        if (h.cb < sizeof(h) + sizeof(char16_t) || h.magic != kPidlMagic || h.kind < kItemComponent ||
+            h.kind > kItemUsersFiles || h.name_chars < 2u ||
+            sizeof(h) + static_cast<size_t>(h.name_chars) * sizeof(char16_t) > h.cb) return false;
+        std::u16string name(h.name_chars - 1u, u'\0');
+        std::memcpy(name.data(), p + sizeof(h), name.size() * sizeof(char16_t));
+        if (name.find(u'/') != std::u16string::npos || name.find(u'\\') != std::u16string::npos || name == u"." || name == u"..")
+            return false;
+        if (h.kind == kItemUsersFiles) {
+            cur = u"C:\\Users\\sai2";
+            leaf.clear();
+            users_files = true;
+        } else if (h.kind == kItemDrive) {
+            if (name.size() < 2u || name[1] != u':') return false;
+            cur = name.substr(0, 2) + u"\\";
+            leaf.clear();
+        } else {
+            cur = join_path(cur, name);
+            leaf = name;
+        }
+        p += h.cb;
+    }
+    if (out_path) *out_path = cur;
+    if (out_leaf) *out_leaf = leaf;
+    if (out_users_files) *out_users_files = users_files;
+    return true;
+}
+
+bool folder_path(uint64_t obj, std::u16string* out) {
+    std::lock_guard<std::mutex> lk(shell_mu());
+    auto it = folders().find(obj);
+    if (it == folders().end()) return false;
+    if (out) *out = it->second.path;
+    return true;
+}
+
+void split_absolute(const std::u16string& input, std::vector<PidlComponent>* comps) {
+    std::vector<std::u16string> parts;
+    std::u16string cur;
+    for (char16_t ch : input) {
+        if (ch == u'/' || ch == u'\\') {
+            if (!cur.empty()) { parts.push_back(cur); cur.clear(); }
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) parts.push_back(cur);
+    std::vector<std::u16string> stack;
+    for (auto& part : parts) {
+        if (part == u".") continue;
+        if (part == u"..") {
+            if (stack.size() > 1u) stack.pop_back();
+            continue;
+        }
+        if (stack.empty() && part.size() >= 2u && part[1] == u':') {
+            if (part[0] >= u'a' && part[0] <= u'z') part[0] = static_cast<char16_t>(part[0] - u'a' + u'A');
+        }
+        stack.push_back(part);
+    }
+    for (size_t i = 0; i < stack.size(); ++i)
+        comps->push_back(PidlComponent{i == 0 ? kItemDrive : kItemComponent, std::move(stack[i])});
+}
+
 void isf_QueryInterface(CPUContext* c) {
     if (a3(c)) *ptr_of<uint64_t>(a3(c)) = a1(c);
     c->gpr[0] = 0ULL; // S_OK
 }
 void isf_AddRefRelease(CPUContext* c) { c->gpr[0] = 1ULL; }
-void isf_ParseDisplayName(CPUContext* c) {
-    note_api(3, "IShellFolder::ParseDisplayName");
-    auto* pidl = static_cast<uint16_t*>(recomp::mem::hle_calloc(4, sizeof(uint16_t)));
-    if (pidl) {
-        pidl[0] = 4u; // SHITEMID.cb
-        pidl[1] = 1u;
-        pidl[2] = 0u; // terminator
-    }
-    if (a5(c)) *ptr_of<uint32_t>(a5(c)) = 0u;
-    if (a6(c)) *ptr_of<uint64_t>(a6(c)) = reinterpret_cast<uintptr_t>(pidl);
-    c->gpr[0] = pidl ? 0ULL : 0x8007000EULL;
-}
-void isf_GetDisplayNameOf(CPUContext* c) {
-    note_api(3, "IShellFolder::GetDisplayNameOf");
-    auto* sr = ptr_of<uint8_t>(a4(c));
-    if (!sr) { c->gpr[0] = 0x80070057ULL; return; }
-    std::memset(sr, 0, 272u);
-    const std::u16string path = u"C:\\Users\\sai2";
-    auto* dup = static_cast<char16_t*>(recomp::mem::hle_calloc(path.size() + 1u, sizeof(char16_t)));
-    if (dup) std::memcpy(dup, path.data(), path.size() * sizeof(char16_t));
-    // Win64 STRRET: uint32_t uType (0=STRRET_WSTR) at +0, LPWSTR pOleStr at +8
-    const uint32_t utype = 0u;
-    const uint64_t pstr = reinterpret_cast<uintptr_t>(dup);
-    std::memcpy(sr + 0, &utype, 4);
-    std::memcpy(sr + 8, &pstr, 8);
-    c->gpr[0] = 0ULL; // S_OK
-}
 void isf_NotImpl(CPUContext* c) { c->gpr[0] = 0x80004001ULL; }
+
+} // namespace shell_hle
+
+void isf_ParseDisplayName(CPUContext* c);
+void isf_BindToObject(CPUContext* c);
+void isf_EnumObjects(CPUContext* c);
+void isf_GetAttributesOf(CPUContext* c);
+void isf_GetDisplayNameOf(CPUContext* c);
+void isf_EnumNext(CPUContext* c);
+void isf_EnumNotImpl(CPUContext* c) { note_api(3, "IShellFolder::IEnumIDList_notimpl"); c->gpr[0] = 0x80004001ULL; }
+
+uint64_t get_shell_folder_vtable() {
+    static uint64_t vtbl = 0;
+    std::lock_guard<std::mutex> lk(shell_hle::shell_mu());
+    if (vtbl) return vtbl;
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto* v = static_cast<uint64_t*>(recomp::mem::hle_calloc(16, sizeof(uint64_t)));
+    if (!v) return 0;
+    for (int i = 0; i < 16; ++i) v[i] = mm.register_hle_export("shell32.dll", "__isf_NotImpl", &shell_hle::isf_NotImpl);
+    v[0] = mm.register_hle_export("shell32.dll", "__isf_QI", &shell_hle::isf_QueryInterface);
+    v[1] = mm.register_hle_export("shell32.dll", "__isf_AddRef", &shell_hle::isf_AddRefRelease);
+    v[2] = mm.register_hle_export("shell32.dll", "__isf_Release", &shell_hle::isf_AddRefRelease);
+    v[3] = mm.register_hle_export("shell32.dll", "__isf_ParseDisplayName", &isf_ParseDisplayName);
+    v[4] = mm.register_hle_export("shell32.dll", "__isf_EnumObjects", &isf_EnumObjects);
+    v[5] = mm.register_hle_export("shell32.dll", "__isf_BindToObject", &isf_BindToObject);
+    v[9] = mm.register_hle_export("shell32.dll", "__isf_GetAttributesOf", &isf_GetAttributesOf);
+    v[11] = mm.register_hle_export("shell32.dll", "__isf_GetDisplayNameOf", &isf_GetDisplayNameOf);
+    vtbl = reinterpret_cast<uintptr_t>(v);
+    return vtbl;
+}
+
+uint64_t get_shell_enum_vtable() {
+    static uint64_t vtbl = 0;
+    std::lock_guard<std::mutex> lk(shell_hle::shell_mu());
+    if (vtbl) return vtbl;
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto* v = static_cast<uint64_t*>(recomp::mem::hle_calloc(16, sizeof(uint64_t)));
+    if (!v) return 0;
+    for (int i = 0; i < 16; ++i) v[i] = mm.register_hle_export("shell32.dll", "__ienum_NotImpl", &isf_EnumNotImpl);
+    v[0] = mm.register_hle_export("shell32.dll", "__ienum_QI", &shell_hle::isf_QueryInterface);
+    v[1] = mm.register_hle_export("shell32.dll", "__ienum_AddRef", &shell_hle::isf_AddRefRelease);
+    v[2] = mm.register_hle_export("shell32.dll", "__ienum_Release", &shell_hle::isf_AddRefRelease);
+    v[3] = mm.register_hle_export("shell32.dll", "__ienum_Next", &isf_EnumNext);
+    vtbl = reinterpret_cast<uintptr_t>(v);
+    return vtbl;
+}
+
+uint64_t create_shell_folder(const std::u16string& path) {
+    auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
+    if (!obj) return 0;
+    obj[0] = get_shell_folder_vtable();
+    if (!obj[0]) { recomp::mem::hle_free(obj); return 0; }
+    std::lock_guard<std::mutex> lk(shell_hle::shell_mu());
+    shell_hle::folders()[reinterpret_cast<uintptr_t>(obj)] = shell_hle::FolderState{path};
+    return reinterpret_cast<uintptr_t>(obj);
+}
 
 uint64_t get_or_create_desktop_shell_folder() {
     static std::mutex mu;
     static uint64_t s_obj_va = 0;
     std::lock_guard<std::mutex> lk(mu);
-    if (s_obj_va != 0) return s_obj_va;
-    auto& mm = recomp::ldr::ModuleManager::instance();
-    const uint64_t fn_qi = mm.register_hle_export("shell32.dll", "__isf_QI", &isf_QueryInterface);
-    const uint64_t fn_ar = mm.register_hle_export("shell32.dll", "__isf_AddRef", &isf_AddRefRelease);
-    const uint64_t fn_pdn = mm.register_hle_export("shell32.dll", "__isf_ParseDisplayName", &isf_ParseDisplayName);
-    const uint64_t fn_gdn = mm.register_hle_export("shell32.dll", "__isf_GetDisplayNameOf", &isf_GetDisplayNameOf);
-    const uint64_t fn_ni = mm.register_hle_export("shell32.dll", "__isf_NotImpl", &isf_NotImpl);
-    auto* vtbl = static_cast<uint64_t*>(recomp::mem::hle_calloc(16, sizeof(uint64_t)));
-    auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
-    if (!vtbl || !obj) return 0;
-    for (int i = 0; i < 16; ++i) vtbl[i] = fn_ni;
-    vtbl[0] = fn_qi;
-    vtbl[1] = fn_ar;
-    vtbl[2] = fn_ar;
-    vtbl[3] = fn_pdn; // +0x18 ParseDisplayName
-    vtbl[11] = fn_gdn; // +0x58 GetDisplayNameOf
-    obj[0] = reinterpret_cast<uintptr_t>(vtbl);
-    s_obj_va = reinterpret_cast<uintptr_t>(obj);
+    if (s_obj_va == 0) s_obj_va = create_shell_folder(u"");
     return s_obj_va;
+}
+
+void isf_ParseDisplayName(CPUContext* c) {
+    note_api(3, "IShellFolder::ParseDisplayName");
+    using namespace shell_hle;
+    auto* ppidl = ptr_of<uint64_t>(a6(c));
+    if (ppidl) *ppidl = 0;
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    const auto* raw_name = ptr_of<const char16_t>(a4(c));
+    std::u16string input = raw_name ? std::u16string(raw_name) : std::u16string();
+    for (char16_t& ch : input) if (ch == u'/') ch = u'\\';
+    while (input.size() > 4u && input.rfind(u"\\\\?\\", 0) == 0u) input.erase(0, 4u);
+    while (input.size() > 4u && input.rfind(u"\\??\\", 0) == 0u) input.erase(0, 4u);
+    if (!ppidl) { c->gpr[0] = 0x80004003ULL; return; }
+    std::vector<PidlComponent> comps;
+    std::u16string target;
+    const std::u16string guid = u"::{59031A47-3F72-44A7-89C5-5595FE6B30EE}";
+    if (base.empty()) {
+        if (lower_u16(input).rfind(lower_u16(guid), 0) == 0u) {
+            comps.push_back(PidlComponent{kItemUsersFiles, guid});
+            target = u"C:\\Users\\sai2";
+            std::u16string rest = input.substr(guid.size());
+            while (!rest.empty() && rest.front() == u'\\') rest.erase(0, 1);
+            if (!rest.empty()) {
+                std::vector<PidlComponent> tail;
+                split_absolute(u"C:\\" + rest, &tail);
+                for (size_t i = 1; i < tail.size(); ++i) comps.push_back(std::move(tail[i]));
+                target = join_path(target, rest);
+            }
+        } else if (input.size() >= 2u && input[1] == u':') {
+            target = input;
+            split_absolute(input, &comps);
+        } else {
+            c->gpr[0] = 0x80070057ULL;
+            return;
+        }
+    } else {
+        std::u16string relative = input;
+        if (relative.size() >= 2u && relative[1] == u':') {
+            const std::u16string lower_base = lower_u16(base);
+            const std::u16string lower_input = lower_u16(relative);
+            if (lower_input.rfind(lower_base, 0) != 0u) { c->gpr[0] = 0x80070057ULL; return; }
+            relative = relative.substr(base.size());
+        }
+        while (!relative.empty() && relative.front() == u'\\') relative.erase(0, 1);
+        target = join_path(base, relative);
+        std::vector<PidlComponent> full;
+        split_absolute(target, &full);
+        std::vector<PidlComponent> base_parts;
+        split_absolute(base, &base_parts);
+        if (full.size() < base_parts.size() || base_parts.empty()) { c->gpr[0] = 0x80070057ULL; return; }
+        comps.assign(full.begin() + static_cast<long>(base_parts.size()), full.end());
+    }
+    if (comps.empty() || !is_dir_host(target)) {
+        c->gpr[0] = 0x80070002ULL;
+        return;
+    }
+    uint64_t pidl = 0;
+    if (!make_pidl(comps, &pidl)) { c->gpr[0] = 0x8007000EULL; return; }
+    if (a5(c)) *ptr_of<uint32_t>(a5(c)) = static_cast<uint32_t>(input.size());
+    if (a7(c)) *ptr_of<uint32_t>(a7(c)) = 0x10u; // FILE_ATTRIBUTE_DIRECTORY
+    *ppidl = pidl;
+    c->gpr[0] = 0ULL;
+}
+
+void isf_BindToObject(CPUContext* c) {
+    note_api(3, "IShellFolder::BindToObject");
+    using namespace shell_hle;
+    auto* ppv = ptr_of<uint64_t>(a5(c));
+    if (!ppv) { c->gpr[0] = 0x80004003ULL; return; }
+    *ppv = 0;
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!a2(c)) { *ppv = a1(c); c->gpr[0] = 0ULL; return; }
+    std::u16string target;
+    std::u16string leaf;
+    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!is_dir_host(target)) {
+        c->gpr[0] = 0x80070002ULL;
+        return;
+    }
+    const uint64_t obj = create_shell_folder(target);
+    if (!obj) { c->gpr[0] = 0x8007000EULL; return; }
+    *ppv = obj;
+    c->gpr[0] = 0ULL;
+}
+
+void isf_EnumObjects(CPUContext* c) {
+    note_api(3, "IShellFolder::EnumObjects");
+    using namespace shell_hle;
+    auto* ppenum = ptr_of<uint64_t>(a4(c));
+    if (!ppenum) { c->gpr[0] = 0x80004003ULL; return; }
+    *ppenum = 0;
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    const uint32_t flags = static_cast<uint32_t>(a3(c));
+    std::vector<std::u16string> names;
+    if (base.empty()) {
+        if (flags & 0x20u) { names.push_back(u"C:"); names.push_back(u"S:"); }
+    } else {
+        std::string host;
+        struct stat root_st{};
+        if (!is_dir_host(base, &host, &root_st)) { c->gpr[0] = 0x80070003ULL; return; }
+        DIR* dir = opendir(host.c_str());
+        if (!dir) { c->gpr[0] = 0x80070003ULL; return; }
+        while (struct dirent* ent = readdir(dir)) {
+            const std::string leaf = ent->d_name;
+            if (leaf == "." || leaf == "..") continue;
+            if (leaf[0] == '.' && !(flags & 0x80u)) continue;
+            const std::string full = host + "/" + leaf;
+            struct stat st{};
+            if (stat(full.c_str(), &st) != 0) continue;
+            const bool directory = S_ISDIR(st.st_mode);
+            if (directory && !(flags & 0x20u)) continue;
+            if (!directory && !(flags & 0x40u)) continue;
+            names.push_back(recomp::io::utf8_to_utf16(leaf));
+        }
+        closedir(dir);
+        std::sort(names.begin(), names.end(), [](const std::u16string& a, const std::u16string& b) {
+            return lower_u16(a) < lower_u16(b);
+        });
+    }
+    auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
+    if (!obj) { c->gpr[0] = 0x8007000EULL; return; }
+    obj[0] = get_shell_enum_vtable();
+    if (!obj[0]) { recomp::mem::hle_free(obj); c->gpr[0] = 0x8007000EULL; return; }
+    {
+        std::lock_guard<std::mutex> lk(shell_mu());
+        enums()[reinterpret_cast<uintptr_t>(obj)] = EnumState{names, 0};
+    }
+    *ppenum = reinterpret_cast<uintptr_t>(obj);
+    c->gpr[0] = 0ULL;
+}
+
+void isf_EnumNext(CPUContext* c) {
+    note_api(3, "IShellFolder::IEnumIDList::Next");
+    using namespace shell_hle;
+    const uint32_t celt = static_cast<uint32_t>(a2(c));
+    auto* rgelt = ptr_of<uint64_t>(a3(c));
+    auto* fetched = ptr_of<uint32_t>(a4(c));
+    if (fetched) *fetched = 0;
+    if (!rgelt && celt != 0) { c->gpr[0] = 0x80004003ULL; return; }
+    uint32_t produced = 0;
+    for (uint32_t i = 0; i < celt; ++i) rgelt[i] = 0;
+    {
+        std::lock_guard<std::mutex> lk(shell_mu());
+        auto it = enums().find(a1(c));
+        if (it == enums().end()) { c->gpr[0] = 0x80070057ULL; return; }
+        auto& state = it->second;
+        for (uint32_t i = 0; i < celt && state.cursor < state.names.size(); ++i) {
+            const std::u16string& leaf = state.names[state.cursor];
+            const uint16_t kind = (leaf.size() == 2u && leaf[1] == u':') ? kItemDrive : kItemComponent;
+            std::vector<PidlComponent> one{PidlComponent{kind, leaf}};
+            uint64_t pidl = 0;
+            if (!make_pidl(one, &pidl)) {
+                if (fetched) *fetched = produced;
+                c->gpr[0] = 0x8007000EULL;
+                return;
+            }
+            rgelt[i] = pidl;
+            ++state.cursor;
+            ++produced;
+        }
+    }
+    if (fetched) *fetched = produced;
+    c->gpr[0] = (produced == celt) ? 0ULL : 1ULL; // S_OK / S_FALSE
+}
+
+void isf_GetAttributesOf(CPUContext* c) {
+    note_api(3, "IShellFolder::GetAttributesOf");
+    using namespace shell_hle;
+    const uint32_t cidl = static_cast<uint32_t>(a2(c));
+    const auto* pidls = ptr_of<const uint64_t>(a3(c));
+    auto* mask = ptr_of<uint32_t>(a4(c));
+    if (!mask) { c->gpr[0] = 0x80004003ULL; return; }
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    uint32_t actual = cidl == 0 ? 0u : 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < cidl; ++i) {
+        if (!pidls || !pidls[i]) { actual = 0; break; }
+        std::u16string target;
+        if (!decode_pidl(pidls[i], base, &target, nullptr)) { actual = 0; break; }
+        std::string host;
+        struct stat st{};
+        const bool ok = is_dir_host(target, &host, &st);
+        (void)ok; // false for ordinary files; st still describes them
+        uint32_t bits = kSfgaoFileSystem;
+        if (stat(host.c_str(), &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                bits |= kSfgaoFolder;
+                // HASSUBFOLDER is advisory; reporting it for directories lets
+                // SAI request expansion without an extra synchronous probe.
+                bits |= kSfgaoHasSubfolder;
+            }
+        } else {
+            bits = 0;
+        }
+        actual &= bits;
+    }
+    *mask &= actual;
+    c->gpr[0] = 0ULL;
+}
+
+void isf_GetDisplayNameOf(CPUContext* c) {
+    note_api(3, "IShellFolder::GetDisplayNameOf");
+    using namespace shell_hle;
+    auto* sr = ptr_of<uint8_t>(a4(c));
+    if (!sr) { c->gpr[0] = 0x80070057ULL; return; }
+    std::memset(sr, 0, 272u);
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    std::u16string full, leaf;
+    if (!decode_pidl(a2(c), base, &full, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
+    const uint32_t flags = static_cast<uint32_t>(a3(c));
+    std::u16string value = ((flags & 0x8000u) != 0u && (flags & 1u) == 0u) || leaf.empty() ? full : leaf;
+    auto* dup = static_cast<char16_t*>(recomp::mem::hle_calloc(value.size() + 1u, sizeof(char16_t)));
+    if (!dup) { c->gpr[0] = 0x8007000EULL; return; }
+    std::memcpy(dup, value.data(), value.size() * sizeof(char16_t));
+    const uint32_t utype = 0u; // STRRET_WSTR
+    const uint64_t pstr = reinterpret_cast<uintptr_t>(dup);
+    std::memcpy(sr + 0, &utype, 4);
+    std::memcpy(sr + 8, &pstr, 8);
+    c->gpr[0] = 0ULL;
+}
+
+void sh32_SHGetDataFromIDListW(CPUContext* c) {
+    note_api(3, "shell32!SHGetDataFromIDListW");
+    using namespace shell_hle;
+    const uint32_t format = static_cast<uint32_t>(a3(c));
+    auto* out = ptr_of<Win32FindDataW>(a4(c));
+    const uint32_t cb = static_cast<uint32_t>(a5(c));
+    if (format != 1u || !out || cb < sizeof(Win32FindDataW)) { c->gpr[0] = 0x80070057ULL; return; }
+    std::u16string base;
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    std::u16string target, leaf;
+    if (!decode_pidl(a2(c), base, &target, &leaf) || leaf.empty()) { c->gpr[0] = 0x80070057ULL; return; }
+    const std::string host = resolve_win_path_to_host(recomp::io::utf16_to_utf8(target.c_str()), true);
+    struct stat st{};
+    if (stat(host.c_str(), &st) != 0) { c->gpr[0] = 0x80070002ULL; return; }
+    const size_t slash = host.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? host : host.substr(0, slash);
+    const std::string host_leaf = slash == std::string::npos ? host : host.substr(slash + 1);
+    find_mgr().fill_find_data(parent, host_leaf, out);
+    c->gpr[0] = 0ULL;
+}
+
+void sh32_SHGetPathFromIDListW(CPUContext* c) {
+    note_api(3, "shell32!SHGetPathFromIDListW");
+    using namespace shell_hle;
+    auto* dst = ptr_of<char16_t>(a2(c));
+    std::u16string path;
+    if (!dst || !a1(c) || !decode_pidl(a1(c), u"", &path)) { c->gpr[0] = 0ULL; return; }
+    copy_u16_to_guest(dst, 260, path);
+    c->gpr[0] = 1ULL;
 }
 
 void sh32_SHGetDesktopFolder(CPUContext* c) {
@@ -3657,8 +4112,8 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "SetParent", &u32_SetParent);
         reg("user32.dll", "IsChild", &u32_IsChild);
         reg("user32.dll", "GetAncestor", &u32_GetAncestor);
-        reg("user32.dll", "GetDlgCtrlID", &u32_ret_zero);
-        reg("user32.dll", "GetDlgItem", &u32_ret_zero);
+        reg("user32.dll", "GetDlgCtrlID", &u32_GetDlgCtrlID);
+        reg("user32.dll", "GetDlgItem", &u32_GetDlgItem);
         reg("user32.dll", "GetNextDlgTabItem", &u32_ret_zero);
         reg("user32.dll", "GetWindowThreadProcessId", &u32_GetWindowThreadProcessId);
         reg("user32.dll", "GetWindowTextW", &u32_GetWindowTextW);
@@ -3816,9 +4271,9 @@ void register_sai2_win32_iat_hle() {
         reg("shell32.dll", "DragFinish", &sh32_ret_zero);
         reg("shell32.dll", "DragQueryFileW", &sh32_ret_zero);
         reg("shell32.dll", "SHGetFileInfoW", &sh32_ret_zero);
-        reg("shell32.dll", "SHGetDataFromIDListW", &sh32_ret_e_noimpl);
+        reg("shell32.dll", "SHGetDataFromIDListW", &sh32_SHGetDataFromIDListW);
         reg("shell32.dll", "SHBrowseForFolderW", &sh32_ret_zero);
-        reg("shell32.dll", "SHGetPathFromIDListW", &sh32_ret_zero);
+        reg("shell32.dll", "SHGetPathFromIDListW", &sh32_SHGetPathFromIDListW);
         reg("shell32.dll", "SHGetDesktopFolder", &sh32_SHGetDesktopFolder);
         reg("shell32.dll", "SHGetSettings", &sh32_ret_zero);
         reg("shell32.dll", "SHFileOperationW", &sh32_ret_zero);

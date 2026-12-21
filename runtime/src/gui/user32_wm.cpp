@@ -804,6 +804,28 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
     return focus_hwnd_.load(std::memory_order_acquire);
 }
 
+uint64_t WindowManager::get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(parent_hwnd);
+    if (it == windows_.end() || !it->second) return 0ULL;
+    const uint32_t wanted = static_cast<uint32_t>(control_id);
+    for (uint64_t child_hwnd : it->second->children) {
+        auto cit = windows_.find(child_hwnd);
+        if (cit == windows_.end() || !cit->second || cit->second->destroyed) continue;
+        // For a child control the CreateWindowExW hMenu argument is its
+        // dialog control ID rather than a menu handle.
+        if (static_cast<uint32_t>(cit->second->hmenu) == wanted) return child_hwnd;
+    }
+    return 0ULL;
+}
+
+int32_t WindowManager::get_dlg_ctrl_id(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second || it->second->destroyed || it->second->parent_hwnd == 0) return 0;
+    return static_cast<int32_t>(static_cast<uint32_t>(it->second->hmenu));
+}
+
 uint32_t WindowManager::get_window_owner_tid(uint64_t hwnd) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
