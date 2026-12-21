@@ -104,10 +104,12 @@ struct InteractiveRuntimeState {
     int32_t caption_start_pointer_y = 0;
     int32_t caption_start_window_x = 0;
     int32_t caption_start_window_y = 0;
+    int32_t caption_pointer_id = -1;
     bool close_armed = false;
     uint64_t close_target = 0;
     int32_t close_start_x = 0;
     int32_t close_start_y = 0;
+    int32_t close_pointer_id = -1;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -426,6 +428,14 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     if (width <= 0 || height <= 0) return JNI_FALSE;
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
+    s.caption_drag = false;
+    s.caption_pointer_id = -1;
+    s.close_armed = false;
+    s.close_pointer_id = -1;
+    s.nc_mouse_active = false;
+    s.native_scroll_drag = false;
+    s.nc_client_mode = false;
+    s.nc_mouse_hwnd = 0;
 
     if (s.width == width && s.height == height && s.dib_va != 0) {
         return JNI_TRUE;
@@ -686,26 +696,32 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         };
         if (s.nc_mouse_active) {
             if (s.close_armed) {
+                if (pointer_id != s.close_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up) {
                     if (std::abs(gx - s.close_start_x) <= 24 && std::abs(gy_frame - s.close_start_y) <= 24) {
                         wm.post_message_hwnd(s.close_target, recomp::gui::kWmClose, 0ULL, 0LL);
                     }
                     s.close_armed = false;
+                    s.close_pointer_id = -1;
                     s.nc_mouse_active = false;
                 } else if (act == InputAction::Cancel) {
                     s.close_armed = false;
+                    s.close_pointer_id = -1;
                     s.nc_mouse_active = false;
                 } else if (act == InputAction::Move &&
                            (std::abs(gx - s.close_start_x) > 24 || std::abs(gy_frame - s.close_start_y) > 24)) {
                     // Dragging away before release cancels the close button.
                     s.close_armed = false;
+                    s.close_pointer_id = -1;
                     s.nc_mouse_active = false;
                 }
                 return JNI_TRUE;
             }
             if (s.caption_drag) {
+                if (pointer_id != s.caption_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up || act == InputAction::Cancel) {
                     s.caption_drag = false;
+                    s.caption_pointer_id = -1;
                     s.nc_mouse_active = false;
                 } else if (act == InputAction::Move || act == InputAction::HoverMove) {
                     recomp::gui::WinRect current{};
@@ -788,6 +804,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 s.close_armed = true;
                 s.nc_mouse_active = true;
                 s.close_target = nc_target;
+                s.close_pointer_id = pointer_id;
                 s.close_start_x = gx;
                 s.close_start_y = gy_frame;
                 return JNI_TRUE;
@@ -799,6 +816,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     // pane outline; publish it before the drag gesture starts.
                     wm.request_focus_async(nc_target);
                     s.caption_drag = true;
+                    s.caption_pointer_id = pointer_id;
                     s.nc_mouse_active = true;
                     s.nc_mouse_hwnd = nc_target;
                     s.caption_start_pointer_x = gx;
