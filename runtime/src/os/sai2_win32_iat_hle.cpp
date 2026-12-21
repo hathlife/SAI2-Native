@@ -1823,7 +1823,10 @@ void u32_CreateWindowExW(CPUContext* c) {
 void u32_DestroyWindow(CPUContext* c) {
     note_api(1, "user32!DestroyWindow");
     SAI2_LOGW("DestroyWindow(hwnd=0x%llx)\n", static_cast<unsigned long long>(a1(c)));
-    c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(a1(c)) ? 1ULL : 0ULL;
+    const uint64_t hwnd = a1(c);
+    c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
+    uint64_t expected = hwnd;
+    g_host_main_hwnd.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
 }
 void u32_ShowWindow(CPUContext* c) {
     note_api(1, "user32!ShowWindow");
@@ -2144,9 +2147,10 @@ void u32_DrawTextW(CPUContext* c) {
         r->bottom = r->top + total_h;
     } else {
         const uint32_t halign = fmt & 0x0003u;
+        const bool no_clip = (fmt & 0x0100u /*DT_NOCLIP*/) != 0;
         int32_t y = r->top;
         for (const auto& ln : lines) {
-            if (y + cy > r->bottom) break; // clip to caller's drawing rect
+            if (!no_clip && y + cy > r->bottom) break; // clip to caller's drawing rect
             int32_t x = r->left;
             if (halign == 1u) x = r->left + (avail_w - measure(txt + ln.first, static_cast<int32_t>(ln.second))) / 2;
             else if (halign == 2u) x = r->right - measure(txt + ln.first, static_cast<int32_t>(ln.second));
@@ -2154,7 +2158,7 @@ void u32_DrawTextW(CPUContext* c) {
             y += cy;
         }
     }
-    c->gpr[0] = static_cast<uint32_t>(calc_rect ? total_h : cy);
+    c->gpr[0] = static_cast<uint32_t>(total_h);
 }
 void u32_SetTimer(CPUContext* c) {
     note_api(1, "user32!SetTimer");
@@ -2342,16 +2346,26 @@ MenuItemState* find_menu_item(MenuState& menu, uint32_t item, bool by_position) 
     for (auto& mi : menu.items) {
         if (mi.wID == item) return &mi;
     }
+    // MF_BYCOMMAND searches the menu and its descendant popup items.
+    for (auto& mi : menu.items) {
+        if (!mi.hSubMenu) continue;
+        auto sub = u32_aux().menus.find(mi.hSubMenu);
+        if (sub == u32_aux().menus.end()) continue;
+        if (MenuItemState* found = find_menu_item(sub->second, item, false)) return found;
+    }
     return nullptr;
 }
 
 void copy_menu_text_out(MenuItemInfoW64& out, const std::u16string& text) {
-    out.cch = static_cast<uint32_t>(text.size());
-    if (out.dwTypeData == 0 || out.cch == 0) return;
+    const uint32_t cap = out.cch;
+    if (out.dwTypeData == 0) {
+        out.cch = static_cast<uint32_t>(text.size()); // required chars, excluding NUL
+        return;
+    }
+    if (cap == 0) return;
     auto* dst = ptr_of<char16_t>(out.dwTypeData);
     if (!dst) return;
-    const size_t cap = out.cch;
-    const size_t n = std::min(text.size(), cap - 1u);
+    const size_t n = std::min(text.size(), static_cast<size_t>(cap) - 1u);
     if (n) std::memcpy(dst, text.data(), n * sizeof(char16_t));
     dst[n] = 0;
     out.cch = static_cast<uint32_t>(n);
@@ -2365,6 +2379,14 @@ void u32_CreateMenu(CPUContext* c) {
     u32_aux().menus[h] = MenuState{};
     uint64_t expected = 0;
     g_host_menu_root.compare_exchange_strong(expected, h, std::memory_order_acq_rel);
+    c->gpr[0] = h;
+}
+void u32_GetSystemMenu(CPUContext* c) {
+    note_api(1, "user32!GetSystemMenu");
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    const uint64_t h = u32_aux().next_menu;
+    u32_aux().next_menu += 4ULL;
+    u32_aux().menus[h] = MenuState{};
     c->gpr[0] = h;
 }
 void u32_CreatePopupMenu(CPUContext* c) {
@@ -2502,8 +2524,13 @@ void u32_GetMenuItemInfoW(CPUContext* c) {
     note_api(1, "user32!GetMenuItemInfoW");
     auto* out_ptr = ptr_of<MenuItemInfoW64>(a4(c));
     if (!out_ptr) { c->gpr[0] = 0ULL; return; }
+    const uint32_t cb = out_ptr->cbSize;
+    if (cb < offsetof(MenuItemInfoW64, cch) + sizeof(uint32_t) || cb > sizeof(MenuItemInfoW64)) {
+        c->gpr[0] = 0ULL;
+        return;
+    }
     MenuItemInfoW64 out{};
-    std::memcpy(&out, out_ptr, sizeof(out));
+    std::memcpy(&out, out_ptr, cb);
     MenuItemState copy{};
     bool found = false;
     {
@@ -2530,7 +2557,7 @@ void u32_GetMenuItemInfoW(CPUContext* c) {
         (copy.fType & (kMftBitmap | kMftOwnerDraw | kMftSeparator)) == 0) {
         copy_menu_text_out(out, copy.text);
     }
-    std::memcpy(out_ptr, &out, sizeof(out));
+    std::memcpy(out_ptr, &out, cb);
     c->gpr[0] = 1ULL;
 }
 
@@ -2695,7 +2722,7 @@ bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
         const bool selected = next_ui.open_root == static_cast<int32_t>(i) ||
                               (next_ui.open_root < 0 && hover_root == static_cast<int32_t>(i));
         if (selected) fill(rc.x, 0, rc.w, kHostMenuBarH - 1, 0xFFE5E5E5u);
-        draw_label(cursor_x + kHostMenuItemPadX, 0, label, false, (item.fState & kMfsDisabled) == kMfsDisabled);
+    draw_label(cursor_x + kHostMenuItemPadX, 0, label, false, (item.fState & kMfsDisabled) != 0u);
         cursor_x += item_w;
         if (cursor_x + 36 >= logical_w) break;
     }
@@ -2742,7 +2769,7 @@ bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
                             if (hov) fill(row.x + 1, row.y, row.w - 2, row.h, 0xFF2F7FD8u);
                             std::u16string label = host_menu_label(item.text);
                             if (item.hSubMenu) label += u" >";
-                            draw_label(row.x + kHostMenuItemPadX, row.y, label, hov, (item.fState & kMfsDisabled) == kMfsDisabled);
+            draw_label(row.x + kHostMenuItemPadX, row.y, label, hov, (item.fState & kMfsDisabled) != 0u);
                         }
                         py += kHostMenuRowH;
                         if (py >= logical_h) break;
@@ -2785,11 +2812,11 @@ bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
     return true;
 }
 
-void host_menu_notify_popup_init(int32_t root_index) {
-    if (root_index < 0) return;
+bool host_menu_notify_popup_init(int32_t root_index) {
+    if (root_index < 0) return false;
     const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
     const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
-    if (!hwnd || !root_handle) return;
+    if (!hwnd || !root_handle) return false;
     uint64_t popup_handle = 0;
     {
         std::lock_guard<std::mutex> lk(u32_aux().mu);
@@ -2798,15 +2825,23 @@ void host_menu_notify_popup_init(int32_t root_index) {
             popup_handle = it->second.items[root_index].hSubMenu;
         }
     }
-    if (!popup_handle) return;
+    if (!popup_handle) return true;
     // A real Win32 menu sends these synchronously before painting a popup. SAI
     // uses them to call EnableMenuItem and grey out File/Open and Save As when
     // no real certificate is installed. Without them our Host-drawn POC showed
     // those commands as enabled and posted commands Windows would never send.
     auto& wm = recomp::gui::WindowManager::instance();
-    wm.send_message(hwnd, 0x0116u /*WM_INITMENU*/, root_handle, 0);
-    wm.send_message(hwnd, 0x0117u /*WM_INITMENUPOPUP*/, popup_handle,
-                    static_cast<int64_t>(static_cast<uint32_t>(root_index) & 0xFFFFu));
+    // Android UI-thread callers hold rt().mu while Guest may be blocked waiting
+    // for that same UI thread to start SAF. Never wait unbounded here: if Guest
+    // cannot answer promptly, leave the popup closed rather than ANR/deadlock.
+    int64_t ignored = 0;
+    if (!wm.try_send_message(hwnd, 0x0116u /*WM_INITMENU*/, root_handle, 0, &ignored, 100u))
+        return false;
+    if (!wm.try_send_message(hwnd, 0x0117u /*WM_INITMENUPOPUP*/, popup_handle,
+                             static_cast<int64_t>(static_cast<uint32_t>(root_index) & 0xFFFFu),
+                             &ignored, 100u))
+        return false;
+    return true;
 }
 
 bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t /*buttons*/) {
@@ -2838,7 +2873,10 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
                 ui.open_root = ui.hover_root = hit_root;
                 ui.hover_popup = -1;
                 ui.popup_rects.clear();
-                host_menu_notify_popup_init(ui.open_root);
+                if (!host_menu_notify_popup_init(ui.open_root)) {
+                    ui.open_root = ui.hover_root = ui.hover_popup = -1;
+                    ui.popup_rects.clear();
+                }
                 return true;
             }
             if (ui.hover_popup != hit_popup) { ui.hover_popup = hit_popup; changed = true; }
@@ -2855,7 +2893,10 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
             ui.hover_root = hit_root;
             ui.hover_popup = -1;
             ui.popup_rects.clear();
-            if (ui.open_root >= 0) host_menu_notify_popup_init(ui.open_root);
+            if (ui.open_root >= 0 && !host_menu_notify_popup_init(ui.open_root)) {
+                ui.open_root = ui.hover_root = ui.hover_popup = -1;
+                ui.popup_rects.clear();
+            }
             return true;
         }
         if (in_bar) {
@@ -2876,7 +2917,6 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
             const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
             uint32_t command_id = 0, state = 0;
             uint64_t submenu = 0;
-            std::u16string command_text;
             {
                 std::lock_guard<std::mutex> mlk(u32_aux().mu);
                 auto rit = u32_aux().menus.find(root_handle);
@@ -2885,16 +2925,17 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
                     if (mit != u32_aux().menus.end() && hit_popup < static_cast<int32_t>(mit->second.items.size())) {
                         const auto& mi = mit->second.items[hit_popup];
                         command_id = mi.wID; submenu = mi.hSubMenu; state = mi.fState;
-                        command_text = mi.text;
                     }
                 }
             }
-            if (submenu == 0 && command_id != 0 && (state & kMfsDisabled) != kMfsDisabled) {
+            if (submenu == 0 && command_id != 0 && (state & kMfsDisabled) == 0u) {
                 ui.open_root = ui.hover_root = ui.hover_popup = -1;
                 ui.popup_rects.clear();
                 const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
                 if (hwnd) recomp::gui::WindowManager::instance().post_message_hwnd(hwnd, 0x0111u /*WM_COMMAND*/, command_id, 0LL);
-                if (command_text.find(u"System ID") != std::u16string::npos) {
+                // Target-image command ID (stable across UI languages); the
+                // SetWindowText bridge independently validates that image.
+                if (command_id == 131557u) {
                     g_sysid_fill_value.store(true, std::memory_order_release);
                 }
             }
@@ -2962,6 +3003,26 @@ void u32_GetWindowTextW(CPUContext* c) {
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().send_message(
         hwnd, recomp::gui::kWmGetText, static_cast<uint64_t>(cap), static_cast<int64_t>(a2(c))));
 }
+// The recompiled Alpha.2026.12.06 image keeps its hardware code in a private
+// global. This bridge is only safe for that exact, non-relocated image; any
+// other build/version is left to its own formatter rather than reading junk.
+bool sai2_read_verified_hardware_code(uint32_t* out) noexcept {
+    if (!out) return false;
+    recomp::ldr::LoadedModule mod{};
+    if (!recomp::ldr::ModuleManager::instance().get_module_snapshot("sai2.exe", mod)) return false;
+    if (mod.base != 0x140000000ULL || mod.size_of_image != 0x534000u) return false;
+    static constexpr uint8_t kWriterSignature[] = {
+        0x44,0x89,0x1d,0x6f,0x40,0x1c,0x00,0x33,0xc0,0x48,0x81,0xc4,
+        0x40,0x02,0x00,0x00,0x5b,0xc3,0x83,0xc8,0xff,0x48,0x81,0xc4};
+    const uint64_t sig_va = mod.base + 0x002E9CB2ULL;
+    for (size_t i = 0; i < sizeof(kWriterSignature); ++i) {
+        if (recomp::mem_r<uint8_t>(sig_va + i) != kWriterSignature[i]) return false;
+    }
+    const uint32_t code = recomp::mem_r<uint32_t>(mod.base + 0x004ADD28ULL);
+    if (code == 0u) return false;
+    *out = code;
+    return true;
+}
 void u32_SetWindowTextW(CPUContext* c) {
     note_api(1, "user32!SetWindowTextW");
     const uint64_t hwnd = a1(c);
@@ -2974,16 +3035,19 @@ void u32_SetWindowTextW(CPUContext* c) {
         // its computed SHA-256 hardware code into it. The internal formatter
         // remains empty in this recompiled build, so populate the real control
         // from SAI's already-computed 32-bit hardware code via WM_SETTEXT.
-        const uint32_t hw_code = recomp::mem_r<uint32_t>(0x140000000ULL + 0x4ADD28ULL);
-        if (hw_code != 0) {
+        uint32_t hw_code = 0;
+        if (sai2_read_verified_hardware_code(&hw_code)) {
             char hex[16];
             std::snprintf(hex, sizeof(hex), "%08X", hw_code);
-            std::u16string wide;
-            for (const char* p = hex; *p; ++p) wide.push_back(static_cast<char16_t>(*p));
-            res = recomp::gui::WindowManager::instance().send_message(
-                hwnd, recomp::gui::kWmSetText, 0ULL,
-                static_cast<int64_t>(reinterpret_cast<uintptr_t>(wide.data())));
-            t = hex;
+            auto* wide = static_cast<char16_t*>(recomp::mem::hle_calloc(16u, sizeof(char16_t)));
+            if (wide) {
+                for (size_t i = 0; i < 8u; ++i) wide[i] = static_cast<char16_t>(hex[i]);
+                res = recomp::gui::WindowManager::instance().send_message(
+                    hwnd, recomp::gui::kWmSetText, 0ULL,
+                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(wide)));
+                recomp::mem::hle_free(wide);
+                t = hex;
+            }
         }
     }
     if (!t.empty()) {
@@ -3251,7 +3315,6 @@ void sh32_CommandLineToArgvW(CPUContext* c) {
     c->gpr[0] = reinterpret_cast<uintptr_t>(block);
 }
 void sh32_ret_zero(CPUContext* c) { note_api(3, "shell32!stub_zero"); c->gpr[0] = 0ULL; }
-void sh32_ret_e_noimpl(CPUContext* c) { note_api(3, "shell32!stub_enotimpl"); c->gpr[0] = 0x80004001ULL; }
 
 void ole_ret_s_ok(CPUContext* c) { note_api(3, "ole32!S_OK"); c->gpr[0] = 0ULL; }
 void ole_StringFromIID(CPUContext* c) {
@@ -3316,11 +3379,14 @@ struct PidlComponent {
 
 struct FolderState {
     std::u16string path; // empty for the desktop; "C:\\" for a drive root
+    uint32_t refs = 1;
+    bool immortal = false; // cached desktop singleton
 };
 
 struct EnumState {
     std::vector<std::u16string> names;
     size_t cursor = 0;
+    uint32_t refs = 1;
 };
 
 std::mutex& shell_mu() {
@@ -3345,11 +3411,18 @@ std::u16string lower_u16(std::u16string s) {
     return s;
 }
 
-bool is_dir_host(const std::u16string& win_path, std::string* out_host = nullptr, struct stat* out_st = nullptr) {
+bool stat_host_path(const std::u16string& win_path, std::string* out_host, struct stat* out_st) {
     const std::string host = resolve_win_path_to_host(recomp::io::utf16_to_utf8(win_path.c_str()), true);
     struct stat st{};
     if (stat(host.c_str(), &st) != 0) return false;
     if (out_host) *out_host = host;
+    if (out_st) *out_st = st;
+    return true;
+}
+
+bool is_dir_host(const std::u16string& win_path, std::string* out_host = nullptr, struct stat* out_st = nullptr) {
+    struct stat st{};
+    if (!stat_host_path(win_path, out_host, &st)) return false;
     if (out_st) *out_st = st;
     return S_ISDIR(st.st_mode);
 }
@@ -3402,10 +3475,13 @@ bool decode_pidl(uint64_t pidl_va, const std::u16string& base, std::u16string* o
     }
     const auto* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(pidl_va));
     for (;;) {
+        uint16_t cb = 0;
+        std::memcpy(&cb, p, sizeof(cb));
+        if (cb == 0) break;
+        if (cb < sizeof(PidlItemHeader) + sizeof(char16_t) || cb > 0xFFFFu) return false;
         PidlItemHeader h{};
         std::memcpy(&h, p, sizeof(h));
-        if (h.cb == 0) break;
-        if (h.cb < sizeof(h) + sizeof(char16_t) || h.magic != kPidlMagic || h.kind < kItemComponent ||
+        if (h.magic != kPidlMagic || h.kind < kItemComponent ||
             h.kind > kItemUsersFiles || h.name_chars < 2u ||
             sizeof(h) + static_cast<size_t>(h.name_chars) * sizeof(char16_t) > h.cb) return false;
         std::u16string name(h.name_chars - 1u, u'\0');
@@ -3469,9 +3545,51 @@ void split_absolute(const std::u16string& input, std::vector<PidlComponent>* com
 
 void isf_QueryInterface(CPUContext* c) {
     if (a3(c)) *ptr_of<uint64_t>(a3(c)) = a1(c);
+    {
+        std::lock_guard<std::mutex> lk(shell_mu());
+        auto fit = folders().find(a1(c));
+        if (fit != folders().end()) ++fit->second.refs;
+        else {
+            auto eit = enums().find(a1(c));
+            if (eit != enums().end()) ++eit->second.refs;
+        }
+    }
     c->gpr[0] = 0ULL; // S_OK
 }
-void isf_AddRefRelease(CPUContext* c) { c->gpr[0] = 1ULL; }
+void isf_AddRef(CPUContext* c) {
+    uint32_t refs = 0;
+    {
+        std::lock_guard<std::mutex> lk(shell_mu());
+        auto fit = folders().find(a1(c));
+        if (fit != folders().end()) refs = ++fit->second.refs;
+        else {
+            auto eit = enums().find(a1(c));
+            if (eit != enums().end()) refs = ++eit->second.refs;
+        }
+    }
+    c->gpr[0] = refs;
+}
+void isf_Release(CPUContext* c) {
+    uint32_t refs = 0;
+    bool release_object = false;
+    {
+        std::lock_guard<std::mutex> lk(shell_mu());
+        auto fit = folders().find(a1(c));
+        if (fit != folders().end()) {
+            if (fit->second.immortal) refs = 1;
+            else if (--fit->second.refs == 0) { folders().erase(fit); release_object = true; }
+            else refs = fit->second.refs;
+        } else {
+            auto eit = enums().find(a1(c));
+            if (eit != enums().end()) {
+                if (--eit->second.refs == 0) { enums().erase(eit); release_object = true; }
+                else refs = eit->second.refs;
+            }
+        }
+    }
+    if (release_object) recomp::mem::hle_free(reinterpret_cast<void*>(static_cast<uintptr_t>(a1(c))));
+    c->gpr[0] = refs;
+}
 void isf_NotImpl(CPUContext* c) { c->gpr[0] = 0x80004001ULL; }
 
 } // namespace shell_hle
@@ -3493,8 +3611,8 @@ uint64_t get_shell_folder_vtable() {
     if (!v) return 0;
     for (int i = 0; i < 16; ++i) v[i] = mm.register_hle_export("shell32.dll", "__isf_NotImpl", &shell_hle::isf_NotImpl);
     v[0] = mm.register_hle_export("shell32.dll", "__isf_QI", &shell_hle::isf_QueryInterface);
-    v[1] = mm.register_hle_export("shell32.dll", "__isf_AddRef", &shell_hle::isf_AddRefRelease);
-    v[2] = mm.register_hle_export("shell32.dll", "__isf_Release", &shell_hle::isf_AddRefRelease);
+    v[1] = mm.register_hle_export("shell32.dll", "__isf_AddRef", &shell_hle::isf_AddRef);
+    v[2] = mm.register_hle_export("shell32.dll", "__isf_Release", &shell_hle::isf_Release);
     v[3] = mm.register_hle_export("shell32.dll", "__isf_ParseDisplayName", &isf_ParseDisplayName);
     v[4] = mm.register_hle_export("shell32.dll", "__isf_EnumObjects", &isf_EnumObjects);
     v[5] = mm.register_hle_export("shell32.dll", "__isf_BindToObject", &isf_BindToObject);
@@ -3513,20 +3631,20 @@ uint64_t get_shell_enum_vtable() {
     if (!v) return 0;
     for (int i = 0; i < 16; ++i) v[i] = mm.register_hle_export("shell32.dll", "__ienum_NotImpl", &isf_EnumNotImpl);
     v[0] = mm.register_hle_export("shell32.dll", "__ienum_QI", &shell_hle::isf_QueryInterface);
-    v[1] = mm.register_hle_export("shell32.dll", "__ienum_AddRef", &shell_hle::isf_AddRefRelease);
-    v[2] = mm.register_hle_export("shell32.dll", "__ienum_Release", &shell_hle::isf_AddRefRelease);
+    v[1] = mm.register_hle_export("shell32.dll", "__ienum_AddRef", &shell_hle::isf_AddRef);
+    v[2] = mm.register_hle_export("shell32.dll", "__ienum_Release", &shell_hle::isf_Release);
     v[3] = mm.register_hle_export("shell32.dll", "__ienum_Next", &isf_EnumNext);
     vtbl = reinterpret_cast<uintptr_t>(v);
     return vtbl;
 }
 
-uint64_t create_shell_folder(const std::u16string& path) {
+uint64_t create_shell_folder(const std::u16string& path, bool immortal = false) {
     auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
     if (!obj) return 0;
     obj[0] = get_shell_folder_vtable();
     if (!obj[0]) { recomp::mem::hle_free(obj); return 0; }
     std::lock_guard<std::mutex> lk(shell_hle::shell_mu());
-    shell_hle::folders()[reinterpret_cast<uintptr_t>(obj)] = shell_hle::FolderState{path};
+    shell_hle::folders()[reinterpret_cast<uintptr_t>(obj)] = shell_hle::FolderState{path, 1u, immortal};
     return reinterpret_cast<uintptr_t>(obj);
 }
 
@@ -3534,7 +3652,7 @@ uint64_t get_or_create_desktop_shell_folder() {
     static std::mutex mu;
     static uint64_t s_obj_va = 0;
     std::lock_guard<std::mutex> lk(mu);
-    if (s_obj_va == 0) s_obj_va = create_shell_folder(u"");
+    if (s_obj_va == 0) s_obj_va = create_shell_folder(u"", true);
     return s_obj_va;
 }
 
@@ -3578,7 +3696,12 @@ void isf_ParseDisplayName(CPUContext* c) {
         if (relative.size() >= 2u && relative[1] == u':') {
             const std::u16string lower_base = lower_u16(base);
             const std::u16string lower_input = lower_u16(relative);
-            if (lower_input.rfind(lower_base, 0) != 0u) { c->gpr[0] = 0x80070057ULL; return; }
+            if (lower_input.rfind(lower_base, 0) != 0u ||
+                (lower_input.size() > lower_base.size() && lower_base.back() != u'\\' &&
+                 lower_input[lower_base.size()] != u'\\')) {
+                c->gpr[0] = 0x80070057ULL;
+                return;
+            }
             relative = relative.substr(base.size());
         }
         while (!relative.empty() && relative.front() == u'\\') relative.erase(0, 1);
@@ -3590,14 +3713,20 @@ void isf_ParseDisplayName(CPUContext* c) {
         if (full.size() < base_parts.size() || base_parts.empty()) { c->gpr[0] = 0x80070057ULL; return; }
         comps.assign(full.begin() + static_cast<long>(base_parts.size()), full.end());
     }
-    if (comps.empty() || !is_dir_host(target)) {
+    std::string target_host;
+    struct stat target_st{};
+    if (comps.empty() || !stat_host_path(target, &target_host, &target_st)) {
         c->gpr[0] = 0x80070002ULL;
         return;
     }
     uint64_t pidl = 0;
     if (!make_pidl(comps, &pidl)) { c->gpr[0] = 0x8007000EULL; return; }
     if (a5(c)) *ptr_of<uint32_t>(a5(c)) = static_cast<uint32_t>(input.size());
-    if (a7(c)) *ptr_of<uint32_t>(a7(c)) = 0x10u; // FILE_ATTRIBUTE_DIRECTORY
+    if (a7(c)) {
+        uint32_t attributes = kSfgaoFileSystem;
+        if (S_ISDIR(target_st.st_mode)) attributes |= kSfgaoFolder;
+        *ptr_of<uint32_t>(a7(c)) &= attributes;
+    }
     *ppidl = pidl;
     c->gpr[0] = 0ULL;
 }
@@ -3610,7 +3739,14 @@ void isf_BindToObject(CPUContext* c) {
     *ppv = 0;
     std::u16string base;
     if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
-    if (!a2(c)) { *ppv = a1(c); c->gpr[0] = 0ULL; return; }
+    if (!a2(c)) {
+        *ppv = a1(c);
+        std::lock_guard<std::mutex> lk(shell_mu());
+        auto fit = folders().find(a1(c));
+        if (fit != folders().end()) ++fit->second.refs;
+        c->gpr[0] = 0ULL;
+        return;
+    }
     std::u16string target;
     std::u16string leaf;
     if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
@@ -3772,7 +3908,7 @@ void sh32_SHGetDataFromIDListW(CPUContext* c) {
     std::u16string base;
     if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
     std::u16string target, leaf;
-    if (!decode_pidl(a2(c), base, &target, &leaf) || leaf.empty()) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
     const std::string host = resolve_win_path_to_host(recomp::io::utf16_to_utf8(target.c_str()), true);
     struct stat st{};
     if (stat(host.c_str(), &st) != 0) { c->gpr[0] = 0x80070002ULL; return; }
@@ -4191,7 +4327,7 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "CreateMenu", &u32_CreateMenu);
         reg("user32.dll", "CreatePopupMenu", &u32_CreatePopupMenu);
         reg("user32.dll", "DestroyMenu", &u32_DestroyMenu);
-        reg("user32.dll", "GetSystemMenu", &u32_CreateMenu);
+        reg("user32.dll", "GetSystemMenu", &u32_GetSystemMenu);
         reg("user32.dll", "GetMenu", &u32_GetMenu);
         reg("user32.dll", "SetMenuInfo", &u32_SetMenuInfo);
         reg("user32.dll", "GetMenuInfo", &u32_GetMenuInfo);
@@ -4419,6 +4555,8 @@ void reset_sai2_win32_telemetry() {
     t.msgs_dispatched.store(0);
     t.threads_spawned.store(0);
     t.primary_hwnd.store(0);
+    g_host_main_hwnd.store(0, std::memory_order_release);
+    g_sysid_fill_value.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(t.mu);
     t.last_api.clear();
     t.last_window_title.clear();

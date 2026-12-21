@@ -16,4 +16,10 @@
     <string name="recomp_toast_saved">Saved: %1$s</string>
     <string name="recomp_toast_cert_added">Certificate added: %1$s\nRestart SAI2 to load it</string>
     <string name="recomp_toast_cert_failed">Could not add certificate: %1$s</string>
+    <string name="recomp_cert_err_cancelled">Cancelled</string>
+    <string name="recomp_cert_err_invalid">Select a valid .slc certificate file</string>
+    <string name="recomp_cert_err_read">Could not read the selected certificate</string>
+    <string name="recomp_cert_err_too_large">The certificate exceeds the 1 MiB limit</string>
+    <string name="recomp_cert_err_empty">The certificate file is empty</string>
+    <string name="recomp_cert_err_storage">Could not write to SAI\'s private directory</string>
 </resources>

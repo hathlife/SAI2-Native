@@ -1089,7 +1089,7 @@ bool hle_GetFileInformationByHandle(uint64_t handle, ByHandleFileInformation* ou
 #endif
 }
 
-bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* /*in_buf*/, uint32_t /*in_sz*/,
+bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* in_buf, uint32_t in_sz,
                          void* out_buf, uint32_t out_sz, uint32_t* out_returned) {
     if (out_returned) *out_returned = 0;
     if (ioctl_code == kFsctlGetReparsePoint) {
@@ -1099,7 +1099,18 @@ bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* /
     // IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty, PropertyStandardQuery).
     // The real SAI startup path opens \\.\C: and consumes this descriptor's
     // serial number when deriving its 32-bit hardware code / System ID.
-    if (ioctl_code == 0x002D1400u && out_buf && out_sz >= 40u) {
+    if (ioctl_code == 0x002D1400u) {
+        uint32_t property_id = 0xFFFFFFFFu;
+        uint32_t query_type = 0xFFFFFFFFu;
+        if (in_buf && in_sz >= 8u) {
+            std::memcpy(&property_id, in_buf, sizeof(property_id));
+            std::memcpy(&query_type, static_cast<const uint8_t*>(in_buf) + 4u, sizeof(query_type));
+        }
+        if (!in_buf || in_sz < 8u || property_id != 0u /*StorageDeviceProperty*/ ||
+            query_type != 0u /*PropertyStandardQuery*/) {
+            hle_SetLastError(kErrorNotSupported);
+            return false;
+        }
         auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
             std::memcpy(b.data() + off, &v, sizeof(v));
         };
@@ -1155,7 +1166,7 @@ bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* /
         const uint32_t off_revision = append(revision);
         const uint32_t off_serial = append(serial);
         put32(desc, 0u, 0x00000028u); // STORAGE_DEVICE_DESCRIPTOR.Version (Win10)
-        put32(desc, 4u, 40u);         // Size of fixed descriptor header
+        // Size is the total returned STORAGE_DEVICE_DESCRIPTOR including strings.
         desc[8] = 0x07;               // FILE_DEVICE_DISK
         desc[9] = 0;                  // DeviceTypeModifier
         desc[10] = 0;                 // RemovableMedia
@@ -1167,9 +1178,18 @@ bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* /
         put32(desc, 28u, 15u);        // BusTypeFileBackedVirtual
         put32(desc, 32u, 0u);         // RawPropertiesLength
         const uint32_t need = static_cast<uint32_t>(desc.size());
+        put32(desc, 4u, need);        // STORAGE_DEVICE_DESCRIPTOR.Size
+        if (out_buf && out_sz >= 8u) {
+            // Two-stage callers may provide only STORAGE_DESCRIPTOR_HEADER.
+            std::memcpy(out_buf, desc.data(), 8u);
+        }
         if (out_sz < need) {
             if (out_returned) *out_returned = need;
             hle_SetLastError(122u /*ERROR_INSUFFICIENT_BUFFER*/);
+            return false;
+        }
+        if (!out_buf) {
+            hle_SetLastError(kErrorNotSupported);
             return false;
         }
         std::memcpy(out_buf, desc.data(), need);

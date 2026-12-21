@@ -331,6 +331,49 @@ public:
         }
     }
 
+    // Bounded variant for the Android UI thread, which must never wait forever
+    // for a Guest thread blocked in a modal picker. Returns false on timeout;
+    // the queued packet stays harmless and completion is ignored.
+    bool try_send_message(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp,
+                          int64_t* out_result, uint32_t timeout_ms) {
+        uint32_t target_tid = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = windows_.find(hwnd);
+            if (it == windows_.end()) return false;
+            target_tid = it->second->owner_tid;
+        }
+        const uint32_t my_tid = current_guest_tid();
+        if (target_tid == my_tid) {
+            const int64_t result = dispatch_to_wndproc_unlocked(hwnd, msg, wp, lp);
+            if (out_result) *out_result = result;
+            return true;
+        }
+        auto target_q = get_or_create_queue(target_tid);
+        auto my_q = get_or_create_queue(my_tid);
+        auto pkt = std::make_shared<SentMessagePacket>();
+        pkt->hwnd = hwnd;
+        pkt->msg = msg;
+        pkt->wparam = wp;
+        pkt->lparam = lp;
+        {
+            std::lock_guard<std::mutex> lk(target_q->mu);
+            target_q->sent_queue.push_back(pkt);
+        }
+        target_q->wake();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            drain_sent_messages(*my_q);
+            std::unique_lock<std::mutex> dlk(pkt->done_mu);
+            if (pkt->completed) {
+                if (out_result) *out_result = pkt->result;
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            pkt->done_cv.wait_for(dlk, std::chrono::milliseconds(1));
+        }
+    }
+
     // Asynchronous post with WM_MOUSEMOVE tail coalescing and MI_WP_SIGNATURE propagation.
     void post_message(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0) {
         auto q = get_or_create_queue(target_tid);

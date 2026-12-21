@@ -16,4 +16,10 @@
     <string name="recomp_toast_saved">已儲存: %1$s</string>
     <string name="recomp_toast_cert_added">已新增憑證: %1$s\n請重新啟動 SAI2 以載入憑證</string>
     <string name="recomp_toast_cert_failed">新增憑證失敗: %1$s</string>
+    <string name="recomp_cert_err_cancelled">已取消</string>
+    <string name="recomp_cert_err_invalid">請選擇有效的 .slc 憑證檔案</string>
+    <string name="recomp_cert_err_read">無法讀取所選憑證</string>
+    <string name="recomp_cert_err_too_large">憑證檔案超過 1 MiB 限制</string>
+    <string name="recomp_cert_err_empty">憑證檔案為空</string>
+    <string name="recomp_cert_err_storage">無法寫入 SAI 私有目錄</string>
 </resources>

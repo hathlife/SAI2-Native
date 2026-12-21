@@ -67,6 +67,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->wndproc_rip = wndproc_rip;
         obj->parent_hwnd = parent_hwnd;
         obj->hmenu = hmenu;
+        obj->menu_or_id = static_cast<int64_t>(hmenu);
         obj->class_name = key;
         obj->title = title ? std::u16string(title) : std::u16string();
         obj->style = style;
@@ -625,6 +626,7 @@ int64_t WindowManager::set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64
     case kGwlpId:
         prev = w.menu_or_id;
         w.menu_or_id = new_val;
+        w.hmenu = static_cast<uint64_t>(new_val);
         break;
     case kGwlpUserData:
         prev = w.user_data;
@@ -814,7 +816,7 @@ uint64_t WindowManager::get_dlg_item(uint64_t parent_hwnd, int32_t control_id) c
         if (cit == windows_.end() || !cit->second || cit->second->destroyed) continue;
         // For a child control the CreateWindowExW hMenu argument is its
         // dialog control ID rather than a menu handle.
-        if (static_cast<uint32_t>(cit->second->hmenu) == wanted) return child_hwnd;
+        if (static_cast<uint32_t>(cit->second->menu_or_id) == wanted) return child_hwnd;
     }
     return 0ULL;
 }
@@ -823,7 +825,7 @@ int32_t WindowManager::get_dlg_ctrl_id(uint64_t hwnd) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second || it->second->destroyed || it->second->parent_hwnd == 0) return 0;
-    return static_cast<int32_t>(static_cast<uint32_t>(it->second->hmenu));
+    return static_cast<int32_t>(static_cast<uint32_t>(it->second->menu_or_id));
 }
 
 uint32_t WindowManager::get_window_owner_tid(uint64_t hwnd) const {

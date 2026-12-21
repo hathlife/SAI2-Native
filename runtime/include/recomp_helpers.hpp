@@ -735,7 +735,7 @@ template <typename U>
         // Report a stable emulated CPU instead of zeroes (Wine/Windows expose
         // the full brand on real x86 hosts). Keep this consistent with leaf 1.
         static constexpr char kBrand[48] = "Intel(R) Core(TM) i5-2500 CPU @ 3.30GHz";
-        const size_t base = static_cast<size_t>(leaf - 0x80000002u) * 4u;
+        const size_t base = static_cast<size_t>(leaf - 0x80000002u) * 16u;
         uint32_t words[4]{};
         std::memcpy(words, kBrand + base, sizeof(words));
         rax = words[0]; rbx = words[1]; rcx = words[2]; rdx = words[3];

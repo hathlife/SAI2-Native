@@ -16,4 +16,10 @@
     <string name="recomp_toast_saved">已保存: %1$s</string>
     <string name="recomp_toast_cert_added">已添加证书: %1$s\n请重新启动 SAI2 以加载证书</string>
     <string name="recomp_toast_cert_failed">添加证书失败: %1$s</string>
+    <string name="recomp_cert_err_cancelled">已取消</string>
+    <string name="recomp_cert_err_invalid">请选择有效的 .slc 证书文件</string>
+    <string name="recomp_cert_err_read">无法读取所选证书</string>
+    <string name="recomp_cert_err_too_large">证书文件超过 1 MiB 限制</string>
+    <string name="recomp_cert_err_empty">证书文件为空</string>
+    <string name="recomp_cert_err_storage">无法写入 SAI 私有目录</string>
 </resources>

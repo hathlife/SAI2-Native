@@ -36,6 +36,7 @@ void GuestPointerDispatcher::reset_for_tests() noexcept {
     pressed_hwnd_ = 0;
     hover_hwnd_ = 0;
     has_last_left_down_ = false;
+    last_left_down_hwnd_ = 0;
     last_left_down_ms_ = 0;
     last_left_down_x_ = 0;
     last_left_down_y_ = 0;
@@ -117,7 +118,8 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
         post(target, kWmMouseMove, 0ULL);
         uint32_t down_msg = button_down_msg(button);
         if (button == 1) {
-            const bool is_dbl = has_last_left_down_ && pkt.time_ms >= last_left_down_ms_ &&
+            const bool is_dbl = has_last_left_down_ && target == last_left_down_hwnd_ &&
+                pkt.time_ms >= last_left_down_ms_ &&
                 (pkt.time_ms - last_left_down_ms_) <= 500u &&
                 std::abs(gx - last_left_down_x_) <= 4 && std::abs(gy - last_left_down_y_) <= 4;
             if (is_dbl) {
@@ -125,6 +127,7 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
                 has_last_left_down_ = false;
             } else {
                 has_last_left_down_ = true;
+                last_left_down_hwnd_ = target;
                 last_left_down_ms_ = static_cast<uint32_t>(pkt.time_ms);
                 last_left_down_x_ = gx;
                 last_left_down_y_ = gy;

@@ -634,6 +634,7 @@ public:
     void set_surface_metrics(float surface_w, float surface_h, float dpi_scale) noexcept;
     // Returns true if event was routed/consumed, false if rejected (e.g., palm rejection / wrong session)
     bool process_packet(const NormalizedMotionPacket& pkt);
+    bool has_active_stylus() const noexcept { return stylus_down_; }
     void reset_for_tests() noexcept;
 
 private:

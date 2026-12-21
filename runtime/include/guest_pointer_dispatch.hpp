@@ -24,6 +24,7 @@ public:
     void set_guest_scale(int32_t guest_scale) noexcept;
     void reset_for_tests() noexcept;
     bool pen_mouse_messages_allowed() const noexcept;
+    bool has_pressed_pointer() const noexcept { return pressed_button_ != 0; }
 
     // pkt.phys_x/phys_y are Android surface pixels. Guest coordinates are
     // round(phys / guest_scale); message lParam is relative to the target
@@ -40,6 +41,7 @@ private:
     uint64_t pressed_hwnd_ = 0;
     uint64_t hover_hwnd_ = 0;
     bool has_last_left_down_ = false;
+    uint64_t last_left_down_hwnd_ = 0;
     uint32_t last_left_down_ms_ = 0;
     int32_t last_left_down_x_ = 0;
     int32_t last_left_down_y_ = 0;

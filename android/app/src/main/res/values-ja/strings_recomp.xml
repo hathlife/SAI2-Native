@@ -16,4 +16,10 @@
     <string name="recomp_toast_saved">保存しました: %1$s</string>
     <string name="recomp_toast_cert_added">証明書を追加しました: %1$s\n証明書を読み込むにはSAI2を再起動してください</string>
     <string name="recomp_toast_cert_failed">証明書の追加に失敗しました: %1$s</string>
+    <string name="recomp_cert_err_cancelled">キャンセルしました</string>
+    <string name="recomp_cert_err_invalid">有効な .slc 証明書ファイルを選択してください</string>
+    <string name="recomp_cert_err_read">選択した証明書を読み込めません</string>
+    <string name="recomp_cert_err_too_large">証明書ファイルが 1 MiB の上限を超えています</string>
+    <string name="recomp_cert_err_empty">証明書ファイルが空です</string>
+    <string name="recomp_cert_err_storage">SAI の専用フォルダーに書き込めません</string>
 </resources>

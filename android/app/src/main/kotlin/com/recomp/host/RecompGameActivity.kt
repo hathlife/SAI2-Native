@@ -75,6 +75,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
     private lateinit var sai2InstallDir: File
+    private var pendingHostDialogRequestId: Long = 0L
 
     private val frameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -91,8 +92,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 // Never reconnect real Save As to the removed demo snapshot path.
                 RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
             } else {
+                pendingHostDialogRequestId = requestId
                 safDialogBridge.launchOpenDialog { winPath ->
                     // Empty string = user cancelled; non-empty = staged S:\saf path.
+                    if (pendingHostDialogRequestId == requestId) pendingHostDialogRequestId = 0L
                     RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, winPath ?: "")
                 }
             }
@@ -468,7 +471,15 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     val message = if (certFile != null) {
                         hudContext.getString(R.string.recomp_toast_cert_added, certFile.name)
                     } else {
-                        hudContext.getString(R.string.recomp_toast_cert_failed, error ?: "cancelled")
+                        val reason = when (error) {
+                            SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
+                            SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
+                            SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
+                            SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
+                            SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
+                            else -> R.string.recomp_cert_err_storage
+                        }
+                        hudContext.getString(R.string.recomp_toast_cert_failed, hudContext.getString(reason))
                     }
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
@@ -744,5 +755,16 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onDestroy() {
+        // Drop the Activity-bound lambda and release any Guest Open request that
+        // was waiting on its picker, so the runtime never holds a dead Activity.
+        RecompNativeBridge.hostDialogHandler = null
+        if (pendingHostDialogRequestId != 0L) {
+            RecompNativeBridge.nativeCompleteHostDialogRequest(pendingHostDialogRequestId, "")
+            pendingHostDialogRequestId = 0L
+        }
+        super.onDestroy()
     }
 }

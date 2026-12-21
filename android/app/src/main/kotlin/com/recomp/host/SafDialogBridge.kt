@@ -24,21 +24,36 @@ class SafDialogBridge(private val activity: Activity) {
         const val REQ_OPEN_DOCUMENT = 0x5A11
         const val REQ_IMPORT_CERTIFICATE = 0x5A13
         private const val MAX_CERTIFICATE_BYTES = 1024 * 1024
+        const val CERT_ERROR_CANCELLED = 0
+        const val CERT_ERROR_INVALID_FILE = 1
+        const val CERT_ERROR_UNREADABLE = 2
+        const val CERT_ERROR_TOO_LARGE = 3
+        const val CERT_ERROR_EMPTY = 4
+        const val CERT_ERROR_STORAGE = 5
     }
 
     private var pendingCallback: ((String?) -> Unit)? = null
-    private var pendingCertificateCallback: ((File?, String?) -> Unit)? = null
+    private var pendingCertificateCallback: ((File?, Int?) -> Unit)? = null
     private var pendingCertificateDir: File? = null
 
     fun launchOpenDialog(onResult: (String?) -> Unit) {
         activity.runOnUiThread {
+            if (pendingCallback != null || pendingCertificateCallback != null) {
+                onResult(null)
+                return@runOnUiThread
+            }
             pendingCallback = onResult
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*" // Prevents .sai2 from being greyed out
             }
             @Suppress("DEPRECATION")
-            activity.startActivityForResult(intent, REQ_OPEN_DOCUMENT)
+            try {
+                activity.startActivityForResult(intent, REQ_OPEN_DOCUMENT)
+            } catch (_: Exception) {
+                pendingCallback = null
+                onResult(null)
+            }
         }
     }
 
@@ -51,9 +66,13 @@ class SafDialogBridge(private val activity: Activity) {
      */
     fun launchCertificateImportDialog(
         targetDir: File,
-        onResult: (certificateFile: File?, error: String?) -> Unit,
+        onResult: (certificateFile: File?, error: Int?) -> Unit,
     ) {
         activity.runOnUiThread {
+            if (pendingCallback != null || pendingCertificateCallback != null) {
+                onResult(null, CERT_ERROR_STORAGE)
+                return@runOnUiThread
+            }
             pendingCertificateCallback = onResult
             pendingCertificateDir = targetDir
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -62,7 +81,13 @@ class SafDialogBridge(private val activity: Activity) {
                 type = "*/*"
             }
             @Suppress("DEPRECATION")
-            activity.startActivityForResult(intent, REQ_IMPORT_CERTIFICATE)
+            try {
+                activity.startActivityForResult(intent, REQ_IMPORT_CERTIFICATE)
+            } catch (_: Exception) {
+                pendingCertificateCallback = null
+                pendingCertificateDir = null
+                onResult(null, CERT_ERROR_STORAGE)
+            }
         }
     }
 
@@ -90,11 +115,11 @@ class SafDialogBridge(private val activity: Activity) {
         pendingCertificateCallback = null
         pendingCertificateDir = null
         if (resultCode != Activity.RESULT_OK || data?.data == null) {
-            callback?.invoke(null, "cancelled")
+            callback?.invoke(null, CERT_ERROR_CANCELLED)
             return
         }
         if (targetDir == null) {
-            callback?.invoke(null, "missing target directory")
+            callback?.invoke(null, CERT_ERROR_STORAGE)
             return
         }
         val uri = data.data!!
@@ -105,40 +130,40 @@ class SafDialogBridge(private val activity: Activity) {
             !displayName.endsWith(".slc", ignoreCase = true) ||
             displayName.any { it.code < 0x20 || it in "/\\" }
         ) {
-            callback?.invoke(null, "请选择 .slc 证书文件")
+            callback?.invoke(null, CERT_ERROR_INVALID_FILE)
             return
         }
         val fileName = baseName + ".slc"
         val bytes = try {
             val input = activity.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("cannot open selected document")
+                ?: throw IllegalStateException("open failed")
             input.use { stream ->
                 val out = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
                     val n = stream.read(buffer)
                     if (n < 0) break
-                    if (out.size() + n > MAX_CERTIFICATE_BYTES) throw IllegalStateException("certificate is larger than 1 MiB")
+                    if (out.size() + n > MAX_CERTIFICATE_BYTES) throw IllegalStateException("too large")
                     out.write(buffer, 0, n)
                 }
                 out.toByteArray()
             }
         } catch (e: Exception) {
-            callback?.invoke(null, e.message ?: "无法读取所选证书")
+            callback?.invoke(null, if (e.message == "too large") CERT_ERROR_TOO_LARGE else CERT_ERROR_UNREADABLE)
             return
         }
         if (bytes.isEmpty()) {
-            callback?.invoke(null, "证书文件为空")
+            callback?.invoke(null, CERT_ERROR_EMPTY)
             return
         }
         val temp = File(targetDir, ".sai2-cert-import.tmp")
         try {
-            if (!targetDir.isDirectory && !targetDir.mkdirs()) throw IllegalStateException("无法创建 SAI 私有目录")
+            if (!targetDir.isDirectory && !targetDir.mkdirs()) throw IllegalStateException("mkdir failed")
             temp.outputStream().use { it.write(bytes) }
             val target = File(targetDir, fileName)
             if (!temp.renameTo(target)) {
-                if (target.exists() && !target.delete()) throw IllegalStateException("无法替换旧证书")
-                if (!temp.renameTo(target)) throw IllegalStateException("无法写入证书")
+                if (target.exists() && !target.delete()) throw IllegalStateException("replace failed")
+                if (!temp.renameTo(target)) throw IllegalStateException("write failed")
             }
             // SAI scans %s\*.slc. Keep exactly the certificate the user just
             // selected so an older file with another name cannot shadow it.
@@ -148,7 +173,7 @@ class SafDialogBridge(private val activity: Activity) {
             callback?.invoke(target, null)
         } catch (e: Exception) {
             temp.delete()
-            callback?.invoke(null, e.message ?: "无法写入证书")
+            callback?.invoke(null, CERT_ERROR_STORAGE)
         }
     }
 

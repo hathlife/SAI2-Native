@@ -448,7 +448,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
         logical_w, logical_h, static_cast<float>(s.guest_scale));
     recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
-        static_cast<float>(width), static_cast<float>(height), static_cast<float>(s.guest_scale));
+        static_cast<float>(width),
+        static_cast<float>(height - recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale),
+        static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
     draw_workspace_background_locked(s);
 
@@ -623,7 +625,32 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     pkt.history = hist.empty() ? nullptr : hist.data();
     pkt.history_count = hist.size();
 
-    const bool accepted = StylusInputRouter::instance().process_packet(pkt);
+    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
+    const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+
+    auto& router = StylusInputRouter::instance();
+    auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
+    if (s.sai2_boot_started) {
+        // A press that began on the canvas owns the pointer until Up/Cancel,
+        // even if it moves into or releases inside the Host menu band. Skipping
+        // the Host hit-test here lets that release reach SAI instead of leaving
+        // GuestPointerDispatcher stuck in its pressed state.
+        const bool pointer_captured = router.has_active_stylus() || dispatcher.has_pressed_pointer();
+        if (!pointer_captured &&
+            recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
+            return JNI_TRUE;
+        }
+        // The Guest desktop and WinTab logical desktop both start below the
+        // Host menu bar. Shift every sample, including history, before Router
+        // normalizes it into the SPSC ring; no pen sample may leak into the bar.
+        const float inset = static_cast<float>(
+            recomp::os::kSai2HostMenuBarLogicalHeight * sc);
+        pkt.phys_y = std::max(0.0f, y - inset);
+        for (auto& hp : hist) hp.phys_y = std::max(0.0f, hp.phys_y - inset);
+    }
+
+    const bool accepted = router.process_packet(pkt);
     if (!accepted) {
         if (tt == InputToolType::Finger) s.palm_rejected++;
         return JNI_FALSE;
@@ -641,20 +668,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
 
     s.last_pressure = pressure;
     if (s.sai2_boot_started) {
-        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
-        const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
-        const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
-        if (recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
-            return JNI_TRUE;
-        }
         // Router.accept above only filters palm/session and fills WinTab.
         // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
-        // Remove the Host menu band from pen/touch coordinates; Guest windows
-        // live in the shorter logical desktop below that band.
-        auto guest_pkt = pkt;
-        guest_pkt.phys_y = y - static_cast<float>(recomp::os::kSai2HostMenuBarLogicalHeight * sc);
-        const int32_t guest_y = static_cast<int32_t>(std::lround(guest_pkt.phys_y / static_cast<float>(sc)));
-        const auto dispatched = recomp::input::GuestPointerDispatcher::instance().dispatch(guest_pkt);
+        // pkt.phys_y was already shifted below the reserved Host menu bar.
+        const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
+        const auto dispatched = dispatcher.dispatch(pkt);
         if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
                                   act == InputAction::Cancel || act == InputAction::HoverEnter ||
                                   act == InputAction::HoverExit)) {
