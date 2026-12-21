@@ -97,6 +97,8 @@ struct InteractiveRuntimeState {
     int32_t native_scroll_last_y = 0;
     int32_t native_scroll_accum = 0;
     uint32_t pointer_button_vk = 0;
+    uint32_t pending_release_vk = 0;
+    int64_t pending_release_ms = 0;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -445,11 +447,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
 
     const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
-    // Reserve the top band for the Host-rendered real HMENU. SAI then lays out
-    // its own titlebar/tool icons inside the shorter Guest desktop instead of
-    // being painted over by the POC overlay.
-    const int32_t logical_h = std::max<int32_t>(
-        480, height / s.guest_scale - recomp::os::kSai2HostMenuBarLogicalHeight);
+    // Native SFL owns the full desktop; there is no host menu reservation.
+    const int32_t logical_h = std::max<int32_t>(480, height / s.guest_scale);
     // One coordinate contract for the whole interactive path: SurfaceView
     // pixels -> guest logical pixels by guest_scale. The legacy density value
     // must not rescale pen/mouse coordinates a second time.
@@ -458,8 +457,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
         static_cast<float>(width),
-        static_cast<float>(std::max<int32_t>(
-            1, height - recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale)),
+        static_cast<float>(height),
         static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
     draw_workspace_background_locked(s);
@@ -573,10 +571,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         }
     }
 
-    if (s.sai2_boot_started) {
-        recomp::os::sai2_host_menu_render(dst, out_buf.width, out_buf.height,
-                                          static_cast<int32_t>(dst_stride), s.guest_scale);
-    }
     ANativeWindow_unlockAndPost(win);
     ANativeWindow_release(win);
     s.present_count++;
@@ -649,28 +643,31 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
     {
         auto& ime = recomp::input::ImeBridge::instance();
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (s.pending_release_vk != 0 && now_ms >= s.pending_release_ms) {
+            ime.set_pointer_button_state(s.pending_release_vk, false);
+            s.pending_release_vk = 0;
+        }
         if (act == InputAction::Down) {
             const uint32_t button = (buttons & 0x2u) != 0 ? 2u : ((buttons & 0x4u) != 0 ? 3u : 1u);
-            s.pointer_button_vk = button == 2u ? 0x02u /*VK_RBUTTON*/ :
-                                  (button == 3u ? 0x04u /*VK_MBUTTON*/ : 0x01u /*VK_LBUTTON*/);
+            const uint32_t vk = button == 2u ? 0x02u /*VK_RBUTTON*/ :
+                                (button == 3u ? 0x04u /*VK_MBUTTON*/ : 0x01u /*VK_LBUTTON*/);
+            if (s.pointer_button_vk != 0 && s.pointer_button_vk != vk)
+                ime.set_pointer_button_state(s.pointer_button_vk, false);
+            if (s.pending_release_vk == vk) s.pending_release_vk = 0;
+            s.pointer_button_vk = vk;
             ime.set_pointer_button_state(s.pointer_button_vk, true);
         } else if (act == InputAction::Up || act == InputAction::Cancel) {
             const uint32_t released_vk = s.pointer_button_vk;
             s.pointer_button_vk = 0;
             if (released_vk != 0) {
-                // Pointer messages are posted asynchronously. Keep the button
-                // bit set until the Guest has consumed the queued move/down/up
-                // sequence, otherwise SFL sees a release before its own press.
-                std::thread([released_vk]() {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-                    recomp::input::ImeBridge::instance().set_pointer_button_state(released_vk, false);
-                }).detach();
+                // Release on a later UI input after the Guest has consumed
+                // the queued press. No detached thread can clear a new press.
+                s.pending_release_vk = released_vk;
+                s.pending_release_ms = now_ms + 80;
             }
         }
-    }
-    if (s.sai2_boot_started &&
-        recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
-        return JNI_TRUE;
     }
     if (s.sai2_boot_started) {
         auto& wm = recomp::gui::WindowManager::instance();
@@ -801,10 +798,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         }
     }
 
-    if (s.sai2_boot_started &&
-        recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
-        return JNI_TRUE;
-    }
     auto& router = StylusInputRouter::instance();
     auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
     const bool accepted = router.process_packet(pkt);

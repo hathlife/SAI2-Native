@@ -478,8 +478,7 @@ void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {
             const int32_t lx = std::min(snap->w - 1, col * cell + cell / 2);
             // Custom top-level SFL popups paint and hit-test their whole
             // surface through WM_NCHITTEST even when no frame inset remains.
-            const bool is_child = (style & 0x40000000u) != 0;
-            if (is_child && lx >= client.left && lx < client.right && ly >= client.top && ly < client.bottom) continue;
+            if (lx >= client.left && lx < client.right && ly >= client.top && ly < client.bottom) continue;
             const int32_t sx = snap->screen_x + lx;
             const int32_t sy = snap->screen_y + ly;
             const int64_t lp = static_cast<int64_t>(
