@@ -55,6 +55,7 @@ inline constexpr uint32_t kWmMButtonDown = 0x0207u;
 inline constexpr uint32_t kWmMButtonUp = 0x0208u;
 inline constexpr uint32_t kWmMouseWheel = 0x020Au;
 inline constexpr uint32_t kWmMouseHWheel = 0x020Eu;
+inline constexpr uint32_t kWmMouseLeave = 0x02A3u;
 inline constexpr uint32_t kWmPointerUpdate = 0x0245u;
 inline constexpr uint32_t kWmPointerDown = 0x0246u;
 inline constexpr uint32_t kWmPointerUp = 0x0247u;

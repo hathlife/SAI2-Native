@@ -67,7 +67,9 @@ public:
     int16_t get_key_state(uint32_t vk) const noexcept;
     void get_keyboard_state(uint8_t out_256[256]) const noexcept;
 
-    // ---- Physical mouse & dual-mode touch routing (B.3.3) ----
+    // ---- Legacy standalone mouse/touch fixtures (WP2.4).
+    // Not used by the interactive JNI path: GuestPointerDispatcher is its
+    // single Host->Guest mouse-message owner.
     void set_touch_mode(TouchMode mode) noexcept { touch_mode_.store(mode, std::memory_order_release); }
     TouchMode touch_mode() const noexcept { return touch_mode_.load(std::memory_order_acquire); }
 

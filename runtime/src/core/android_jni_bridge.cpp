@@ -13,6 +13,7 @@
 #include "d3d11_dxvk_proxy.hpp"
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
+#include "guest_pointer_dispatch.hpp"
 #include "guest_heap.hpp"
 #include "guest_path.hpp"
 #include "guest_unwind.hpp"
@@ -321,10 +322,15 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
 
     const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
     const int32_t logical_h = std::max<int32_t>(480, height / s.guest_scale);
-    recomp::gui::WindowManager::instance().set_desktop_metrics(logical_w, logical_h, s.dpi_scale);
+    // One coordinate contract for the whole interactive path: SurfaceView
+    // pixels -> guest logical pixels by guest_scale. The legacy density value
+    // must not rescale pen/mouse coordinates a second time.
+    recomp::gui::WindowManager::instance().set_desktop_metrics(
+        logical_w, logical_h, static_cast<float>(s.guest_scale));
     recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
-        static_cast<float>(width), static_cast<float>(height), 1.0f);
+        static_cast<float>(width), static_cast<float>(height), static_cast<float>(s.guest_scale));
+    recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
     draw_workspace_background_locked(s);
 
     LOGI("nativeResizeCanvas: %dx%d dib_va=0x%llx (low39=%d)",
@@ -515,34 +521,22 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
 
     s.last_pressure = pressure;
     if (s.sai2_boot_started) {
-        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
-        const int32_t gx = static_cast<int32_t>(x) / sc;
-        const int32_t gy = static_cast<int32_t>(y) / sc;
-        auto& wm = recomp::gui::WindowManager::instance();
+        const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(std::max<int32_t>(1, s.guest_scale))));
+        const int32_t gy = static_cast<int32_t>(std::lround(y / static_cast<float>(std::max<int32_t>(1, s.guest_scale))));
         if (recomp::os::sai2_host_menu_pointer(gx, gy, action_kind, buttons)) {
             return JNI_TRUE;
         }
-        wm.set_cursor_pos(gx, gy);
-        const uint64_t target = wm.hit_test_window(gx, gy);
-        if (target != 0) {
-            int32_t lx = gx, ly = gy;
-            wm.screen_to_client_coords(target, gx, gy, &lx, &ly);
-            const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ly & 0xFFFF) << 16) |
-                                                    static_cast<uint32_t>(lx & 0xFFFF));
-            if (act == InputAction::Down) {
-                LOGI("SAI2 PointerDown phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx local=(%d,%d)",
-                     x, y, gx, gy, static_cast<unsigned long long>(target), lx, ly);
-                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 0ULL, lp);
-                wm.post_message_hwnd(target, recomp::gui::kWmLButtonDown, 1ULL /*MK_LBUTTON*/, lp);
-            } else if (act == InputAction::Move) {
-                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 1ULL /*MK_LBUTTON*/, lp);
-            } else if (act == InputAction::Up || act == InputAction::Cancel) {
-                wm.post_message_hwnd(target, recomp::gui::kWmLButtonUp, 0ULL, lp);
-            } else if (act == InputAction::HoverMove) {
-                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 0ULL, lp);
-            }
+        // Router.accept above only filters palm/session and fills WinTab.
+        // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
+        const auto dispatched = recomp::input::GuestPointerDispatcher::instance().dispatch(pkt);
+        if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
+                                  act == InputAction::Cancel || act == InputAction::HoverEnter ||
+                                  act == InputAction::HoverExit)) {
+            LOGI("SAI2 UnifiedPointer tool=%d act=%d phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx msg=0x%x\n",
+                 tool_type, action_kind, x, y, gx, gy,
+                 static_cast<unsigned long long>(dispatched.hwnd), dispatched.message);
         }
-        return JNI_TRUE;
+        return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
     }
     if (act == InputAction::Down) {
         s.stroke_active = true;
@@ -942,11 +936,20 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
     return env->NewStringUTF("sai2=BOOT_THREAD_LAUNCHED");
 }
 
-// Save current GDI artboard pixels into a SAF shadow file (for real SAF Save .sai2 round-trip!)
+// Quarantined NTV1 demo snapshot writer. It must not be used as a real SAI save
+// path: once the real Guest session starts the entry refuses before creating a
+// lease, so it cannot flush raw BGRA over a user's .sai2 project.
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSaveCanvasToSafLease(
     JNIEnv* env, jclass /*cls*/, jstring j_uri, jstring j_display_name) {
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
+    // NTV1 is a raw BGRA demo snapshot, never a real SAI project file. Once
+    // the real Guest boot starts this legacy path must not even register a
+    // shadow lease that could replace a user's .sai2 document.
+    if (s.sai2_boot_started) {
+        LOGW("nativeSaveCanvasToSafLease refused: real sai2.exe session is active");
+        return env->NewStringUTF("");
+    }
     const std::string uri = jstr_to_utf8(env, j_uri);
     const std::string name = jstr_to_utf8(env, j_display_name);
     const auto entry = recomp::dialog::SafLeaseTable::instance().register_save_lease(uri, name, ".sai2");

@@ -1,4 +1,3 @@
-#include "ime_bridge.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -16,8 +15,6 @@
 
 namespace recomp::gui {
 
-// Official Windows pen/touch-derived mouse signature for GetMessageExtraInfo() (Appendix E.3.1 #3)
-inline constexpr uint64_t kMiWpSignature = 0x00000000FF515700ULL;
 thread_local uint64_t t_last_msg_extra_info = 0;
 
 uint64_t hle_GetMessageExtraInfo() noexcept {
@@ -47,12 +44,6 @@ uint32_t pack_wintab_buttons(bool tip_down, uint32_t btn_mask) noexcept {
     if (btn_mask & 0x01u) b |= 0x02u; // Stylus primary side button
     if (btn_mask & 0x02u) b |= 0x04u; // Stylus secondary side button
     return b;
-}
-
-int64_t pack_xy_lp(int32_t x, int32_t y) noexcept {
-    const uint32_t lo = static_cast<uint16_t>(static_cast<int16_t>(x));
-    const uint32_t hi = static_cast<uint16_t>(static_cast<int16_t>(y));
-    return static_cast<int64_t>(lo | (hi << 16));
 }
 
 } // namespace
@@ -86,25 +77,12 @@ bool StylusInputRouter::process_packet(const NormalizedMotionPacket& pkt) {
         if (stylus_in_proximity_ || (pkt.time_ms >= last_stylus_ms_ && (pkt.time_ms - last_stylus_ms_) < 150ULL)) {
             return false; // Rejected palm touch
         }
-        input::ImeBridge::instance().on_touch_event(
-            pkt.action == InputAction::Down,
-            pkt.action == InputAction::Up || pkt.action == InputAction::Cancel,
-            pkt.phys_x, pkt.phys_y, 0.0f, 0.0f, static_cast<uint32_t>(pkt.time_ms));
         return true;
     }
 
-    // 2. Physical mouse routed directly without touching WinTab
+    // 2. Physical mouse bypasses WinTab. Producing Guest mouse messages is
+    // exclusively GuestPointerDispatcher's job (after this filter accepts).
     if (pkt.tool == InputToolType::Mouse) {
-        if (pkt.action == InputAction::Down) {
-            input::ImeBridge::instance().on_physical_mouse_button(0, true, pkt.phys_x, pkt.phys_y,
-                                                                  static_cast<uint32_t>(pkt.time_ms));
-        } else if (pkt.action == InputAction::Up || pkt.action == InputAction::Cancel) {
-            input::ImeBridge::instance().on_physical_mouse_button(0, false, pkt.phys_x, pkt.phys_y,
-                                                                  static_cast<uint32_t>(pkt.time_ms));
-        } else {
-            input::ImeBridge::instance().on_physical_mouse_move(pkt.phys_x, pkt.phys_y,
-                                                                static_cast<uint32_t>(pkt.time_ms));
-        }
         return true;
     }
 
@@ -192,23 +170,9 @@ bool StylusInputRouter::process_packet(const NormalizedMotionPacket& pkt) {
         }
     }
 
-    // 7. CXO_SYSTEM gate + MI_WP_SIGNATURE-tagged final-point mouse message (Appendix E.3.1 #2 & #3)
-    const bool allow_sys_mouse = (!wt_ctx) || ((wt_ctx->lc.lcOptions & kCxoSystem) != 0);
-    if (allow_sys_mouse && pkt.action != InputAction::HoverExit) {
-        auto& wm = gui::WindowManager::instance();
-        const int32_t lx = static_cast<int32_t>(std::lround(pkt.phys_x / dpi_scale_));
-        const int32_t ly = static_cast<int32_t>(std::lround(pkt.phys_y / dpi_scale_));
-        const uint64_t target_hwnd = wm.hit_test_window(lx, ly);
-        if (target_hwnd != 0) {
-            gui::WinRect wr{};
-            wm.get_window_rect(target_hwnd, &wr);
-            const int64_t lp = pack_xy_lp(lx - wr.left, ly - wr.top);
-            const uint64_t extra = gui::kMiWpSignature | static_cast<uint64_t>(pkt.pointer_id & 0xFF);
-            const uint32_t msg = is_down ? gui::kWmLButtonDown
-                                         : (is_up ? gui::kWmLButtonUp : gui::kWmMouseMove);
-            wm.post_message_hwnd(target_hwnd, msg, is_down ? 1ULL : 0ULL, lp, extra);
-        }
-    }
+    // 7. No Win32 mouse synthesis here. The JNI boundary calls the single
+    // GuestPointerDispatcher after this function accepts the packet. That
+    // keeps the final point, history samples and physical mouse on one path.
     return true;
 }
 

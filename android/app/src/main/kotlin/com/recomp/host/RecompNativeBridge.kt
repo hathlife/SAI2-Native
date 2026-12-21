@@ -74,6 +74,7 @@ object RecompNativeBridge {
     @JvmStatic
     external fun nativeRunSelfDiagnostics(): String
 
+    // Quarantined NTV1 demo-only writer; refused after real sai2.exe boot starts.
     @JvmStatic
     external fun nativeSaveCanvasToSafLease(uri: String, displayName: String): String
 

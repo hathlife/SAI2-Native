@@ -21,6 +21,8 @@ inline constexpr uint32_t kCxoPen = 0x0002u;
 inline constexpr uint32_t kCxoMessages = 0x0004u;
 inline constexpr uint32_t kTpsProximity = 0x0001u;
 inline constexpr uint32_t kTpsInvert = 0x0010u;
+// GetMessageExtraInfo() tag Windows uses for pen-derived mouse messages.
+inline constexpr uint64_t kMiWpSignature = 0x00000000FF515700ULL;
 
 // WTInfoW categories & indices (Appendix E.2)
 inline constexpr uint32_t kWtiInterface = 1u;

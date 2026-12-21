@@ -398,7 +398,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
         row.addView(
             makeHudButton(hudContext.getString(R.string.recomp_hud_open), "#2E4A62") {
-                safDialogBridge.launchOpenDialog(".sai2") { winPath ->
+                safDialogBridge.launchOpenDialog { winPath ->
                     if (winPath != null) {
                         latestSafLabel = winPath
                         requestPresentFrame()
@@ -413,20 +413,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             },
         )
 
+        // NTV1 is only a raw BGRA demo snapshot, not a SAI project format.
+        // Never expose the legacy Save entry while real .sai2 files may be open:
+        // Save As from real SAI goes through its own File menu / SAF document
+        // picker. Keep the control visible but inert as an explicit affordance.
         row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_save), "#2E4A62") {
-                safDialogBridge.launchSaveDialog("artwork.sai2", ".sai2") { savedName ->
-                    if (savedName != null) {
-                        latestSafLabel = savedName
-                        refreshStatusStrip()
-                        Toast.makeText(
-                            this,
-                            hudContext.getString(R.string.recomp_toast_saved, savedName),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                }
-            },
+            makeHudButton(hudContext.getString(R.string.recomp_hud_save), "#2E4A62") {}
+                .apply {
+                    isEnabled = false
+                    alpha = 0.4f
+                    contentDescription = "Demo snapshot save disabled (use SAI's File menu)"
+                },
         )
 
         val locBtn = makeHudButton(

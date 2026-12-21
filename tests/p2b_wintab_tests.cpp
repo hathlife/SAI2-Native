@@ -3,6 +3,7 @@
 // palm rejection, eraser invert, and 1024-slot ring edge-packet preservation.
 
 #include "ime_bridge.hpp"
+#include "guest_pointer_dispatch.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -267,9 +268,11 @@ bool test_anti_double_fire_and_mi_wp_signature() {
     auto& wm = WindowManager::instance();
     auto& wt = WinTabManager::instance();
     auto& router = StylusInputRouter::instance();
+    auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
     wm.reset_for_tests();
     wt.reset_for_tests();
     router.reset_for_tests();
+    dispatcher.reset_for_tests();
 
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
@@ -278,7 +281,8 @@ bool test_anti_double_fire_and_mi_wp_signature() {
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
-    // CXO_SYSTEM ON: historical points must NOT generate mouse msgs; final point gets MI_WP_SIGNATURE
+    // CXO_SYSTEM ON. The router only feeds WinTab; the unified dispatcher is
+    // solely responsible for the final point's pen-tagged Win32 mouse message.
     LogContextW lc{};
     wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
     lc.lcOptions = kCxoSystem | kCxoMessages;
@@ -305,29 +309,85 @@ bool test_anti_double_fire_and_mi_wp_signature() {
     router.process_packet(mv);
 
     int mouse_moves = 0;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWmMouseMove || tmp.message == kWmLButtonDown || tmp.message == kWmLButtonUp) ++mouse_moves;
+    }
+    if (mouse_moves != 0) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: router synthesised %d mouse messages; dispatcher is not sole owner\n",
+                     mouse_moves);
+        return false;
+    }
+    const auto hover_result = dispatcher.dispatch(mv);
+    const uint64_t expected_extra = 0x00000000FF515700ULL | 0x2AULL;
+    mouse_moves = 0;
     uint64_t seen_extra = 0;
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
         if (tmp.message == kWmMouseMove) {
             ++mouse_moves;
             seen_extra = hle_GetMessageExtraInfo();
+            const int16_t x = static_cast<int16_t>(tmp.lParam & 0xFFFF);
+            const int16_t y = static_cast<int16_t>((tmp.lParam >> 16) & 0xFFFF);
+            if (x != 350 || y != 300 || tmp.wParam != 0) {
+                std::fprintf(stderr, "[WP2.6-C] FAIL: final-point local/lParam mismatch x=%d y=%d wp=0x%llx\n",
+                             x, y, static_cast<unsigned long long>(tmp.wParam));
+                return false;
+            }
         }
     }
-    const uint64_t expected_extra = 0x00000000FF515700ULL | 0x2AULL;
-    if (mouse_moves != 1 || seen_extra != expected_extra) {
+    if (!hover_result.posted || mouse_moves != 1 || seen_extra != expected_extra) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: mouse_moves=%d extra=0x%llx (want 1, 0x%llx)\n",
                      mouse_moves, static_cast<unsigned long long>(seen_extra),
                      static_cast<unsigned long long>(expected_extra));
         return false;
     }
 
-    // Confirm all 7 samples still went to WinTab
+    // Confirm all 7 samples still went to WinTab (history is NOT replayed as mouse messages).
     std::vector<uint8_t> raw(16 * 64u, 0);
     if (wt.wt_packets_get(hctx, 16, raw.data()) != 7) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: expected 7 WinTab samples with CXO_SYSTEM on\n");
         return false;
     }
 
-    // Physical mouse move must NOT carry MI_WP_SIGNATURE
+    // Unified drag path: one left-button capture target and MK_LBUTTON moves.
+    NormalizedMotionPacket pen{};
+    pen.tool = InputToolType::Stylus;
+    pen.device_id = 5;
+    pen.pointer_id = 0x2A;
+    pen.action = InputAction::Down;
+    pen.phys_x = 360.0f;
+    pen.phys_y = 320.0f;
+    pen.time_ms = 220;
+    router.process_packet(pen);
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    dispatcher.dispatch(pen);
+    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
+        !wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmLButtonDown ||
+        tmp.hwnd != hwnd || tmp.wParam != 1ULL || hle_GetMessageExtraInfo() != expected_extra) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: unified pen down sequence/tag mismatch\n");
+        return false;
+    }
+    auto drag = pen;
+    drag.action = InputAction::Move;
+    drag.phys_x = 390.0f;
+    drag.phys_y = 330.0f;
+    drag.time_ms = 222;
+    dispatcher.dispatch(drag);
+    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
+        tmp.wParam != 1ULL || tmp.lParam != ((330LL << 16) | 390LL) || hle_GetMessageExtraInfo() != expected_extra) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: captured drag was not delivered once with MK_LBUTTON to local coords\n");
+        return false;
+    }
+    auto lift = drag;
+    lift.action = InputAction::Up;
+    lift.time_ms = 224;
+    dispatcher.dispatch(lift);
+    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmLButtonUp ||
+        tmp.hwnd != hwnd || tmp.wParam != 0ULL || hle_GetMessageExtraInfo() != expected_extra) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: unified pen up mismatch\n");
+        return false;
+    }
+
+    // Physical mouse: router emits nothing, dispatcher emits exactly one move and never MI_WP_SIGNATURE.
     NormalizedMotionPacket mouse_pkt{};
     mouse_pkt.tool = InputToolType::Mouse;
     mouse_pkt.action = InputAction::Move;
@@ -335,10 +395,34 @@ bool test_anti_double_fire_and_mi_wp_signature() {
     mouse_pkt.phys_y = 400.0f;
     mouse_pkt.time_ms = 300;
     router.process_packet(mouse_pkt);
+    if (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: router emitted a message for a physical mouse packet\n");
+        return false;
+    }
+    dispatcher.dispatch(mouse_pkt);
     if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
-        hle_GetMessageExtraInfo() != 0ULL) {
+        tmp.wParam != 0ULL || hle_GetMessageExtraInfo() != 0ULL) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: physical mouse mis-tagged with extra=0x%llx\n",
                      static_cast<unsigned long long>(hle_GetMessageExtraInfo()));
+        return false;
+    }
+    if (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: physical mouse was dispatched more than once\n");
+        return false;
+    }
+
+    // CXO_SYSTEM off: pen still reaches WinTab but the sole Win32 mouse gate suppresses all Guest mouse messages.
+    wt.active_context()->lc.lcOptions = kCxoMessages;
+    auto suppressed = drag;
+    suppressed.action = InputAction::HoverMove;
+    suppressed.history = nullptr;
+    suppressed.history_count = 0;
+    suppressed.time_ms = 400;
+    router.process_packet(suppressed);
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    const auto gated = dispatcher.dispatch(suppressed);
+    if (gated.posted || wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: CXO_SYSTEM-off pen message escaped unified gate\n");
         return false;
     }
     return true;

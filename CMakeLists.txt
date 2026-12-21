@@ -55,6 +55,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/gui/gdi_skia.cpp
     runtime/src/gui/font_harfbuzz.cpp
     runtime/src/input/agdk_stylus_bridge.cpp
+    runtime/src/input/guest_pointer_dispatch.cpp
     runtime/src/input/ime_bridge.cpp
     runtime/src/dialog/com_file_dialog.cpp
     runtime/src/dialog/saf_lease_table.cpp
