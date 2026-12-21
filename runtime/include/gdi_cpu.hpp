@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace recomp::gui {
@@ -62,9 +63,8 @@ static_assert(sizeof(PaintStruct64) == 72);
 enum class GdiObjKind : uint8_t { Bitmap, Brush, Pen, Font };
 
 struct GdiObject {
+    ~GdiObject() noexcept;
     uint64_t handle = 0;
-    uint64_t owner_hwnd = 0; // window whose WndProc allocated this DIB (0 = global)
-    bool owner_gone = false; // owning HWND destroyed; reclaim once no DC references it
     GdiObjKind kind = GdiObjKind::Bitmap;
 
     // Brush / Pen properties (Win32 COLORREF = 0x00BBGGRR)
@@ -180,13 +180,14 @@ public:
     // Accessor for tests & compositor inspection
     std::shared_ptr<GdiObject> get_object(uint64_t hobj) const;
     std::shared_ptr<GdiObject> get_window_surface(uint64_t hwnd);
+    std::shared_ptr<GdiObject> find_window_surface(uint64_t hwnd) const;
     void forget_window(uint64_t hwnd);
 
     void reset_for_tests();
 
 private:
     std::shared_ptr<GdiObject> resolve_dc_bitmap_locked(const GdiDc& dc);
-    void reclaim_orphaned_bitmaps_locked();
+    void reclaim_retired_surfaces_locked();
     uint64_t alloc_handle_locked() noexcept {
         const uint64_t h = next_handle_;
         next_handle_ += 4ULL;
@@ -198,6 +199,7 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<GdiDc>> dcs_;
     std::unordered_map<uint64_t, std::shared_ptr<GdiObject>> objs_;
     std::unordered_map<uint64_t, uint64_t> hwnd_surfaces_; // hwnd -> HBITMAP
+    std::unordered_set<uint64_t> retired_surfaces_;        // old managed surface, waiting for DC refs to drop
 };
 
 // Lightweight GDI32!GetICMProfileW + mscms.dll stubs (WP2.2: SAI 2 color profile path queries)

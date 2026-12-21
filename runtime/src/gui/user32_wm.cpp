@@ -10,13 +10,6 @@ namespace recomp::gui {
 
 namespace {
 
-thread_local uint64_t t_window_context = 0;
-struct WindowContextGuard {
-    uint64_t previous;
-    explicit WindowContextGuard(uint64_t hwnd) : previous(t_window_context) { t_window_context = hwnd; }
-    ~WindowContextGuard() { t_window_context = previous; }
-};
-
 std::u16string to_lower_u16(const char16_t* s) {
     std::u16string out;
     if (!s) return out;
@@ -29,8 +22,6 @@ std::u16string to_lower_u16(const char16_t* s) {
 }
 
 } // namespace
-
-uint64_t current_window_context() noexcept { return t_window_context; }
 
 uint64_t WindowManager::register_native_wndproc(NativeWndProcFn fn) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -94,19 +85,6 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         }
         windows_[hwnd] = obj;
         z_order_.push_back(hwnd);
-        // SAI pre-creates a dialog's child template before creating its root
-        // window (the future parent HWND is passed explicitly). Adopt those
-        // orphans when the parent arrives so traversal, GetDlgItem and recursive
-        // DestroyWindow all see the real hierarchy instead of leaking each
-        // closed Options dialog into later frames.
-        for (uint64_t existing_hwnd : z_order_) {
-            if (existing_hwnd == hwnd) continue;
-            auto eit = windows_.find(existing_hwnd);
-            if (eit == windows_.end() || !eit->second || eit->second->destroyed) continue;
-            if (eit->second->parent_hwnd != hwnd) continue;
-            if (std::find(obj->children.begin(), obj->children.end(), existing_hwnd) == obj->children.end())
-                obj->children.push_back(existing_hwnd);
-        }
         if (parent_hwnd != 0) {
             auto pit = windows_.find(parent_hwnd);
             if (pit != windows_.end() && pit->second) {
@@ -286,6 +264,7 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
 bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
     bool previously_enabled = false;
     bool changed = false;
+    uint64_t cancelled_capture = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
@@ -299,19 +278,44 @@ bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
             it->second->needs_paint = true;
             it->second->dirty_rect = WinRect{0, 0, it->second->w, it->second->h};
             if (!enable) {
-                uint64_t expected = hwnd;
-                capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+                const uint64_t captured = capture_hwnd_.load(std::memory_order_acquire);
+                uint64_t current = captured;
+                for (unsigned depth = 0; captured != 0 && current != 0 && depth < 32u; ++depth) {
+                    if (current == hwnd) {
+                        uint64_t expected = captured;
+                        if (capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel))
+                            cancelled_capture = captured;
+                        break;
+                    }
+                    auto cit = windows_.find(current);
+                    if (cit == windows_.end() || !cit->second ||
+                        (cit->second->style & 0x40000000u /*WS_CHILD*/) == 0) break;
+                    current = cit->second->parent_hwnd;
+                }
             }
         }
     }
-    if (changed) notify_compositor_unlocked();
-    return previously_enabled;
+    if (changed) {
+        // EnableWindow reports whether the window was previously *disabled*.
+        // Disabling a parent notifies only that HWND; child input is suppressed
+        // implicitly by the WS_CHILD ancestry check in hit testing.
+        send_message(hwnd, 0x00A0u /*WM_ENABLE*/, enable ? 1ULL : 0ULL, 0LL);
+        if (cancelled_capture != 0) send_message(cancelled_capture, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        notify_compositor_unlocked();
+    }
+    return !previously_enabled;
 }
 
 bool WindowManager::is_window_enabled(uint64_t hwnd) const {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = windows_.find(hwnd);
-    return it != windows_.end() && it->second && !it->second->destroyed && it->second->enabled;
+    uint64_t current = hwnd;
+    for (unsigned depth = 0; current != 0 && depth < 32u; ++depth) {
+        auto it = windows_.find(current);
+        if (it == windows_.end() || !it->second || it->second->destroyed || !it->second->enabled) return false;
+        if ((it->second->style & 0x40000000u /*WS_CHILD*/) == 0) return true;
+        current = it->second->parent_hwnd;
+    }
+    return current == 0;
 }
 
 bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
@@ -611,8 +615,8 @@ std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
 std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows_in_z_order() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<VisibleWindowSnap> out;
-    std::function<void(uint64_t, int32_t, int32_t, int)> emit_tree =
-        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth) {
+    std::function<void(uint64_t, int32_t, int32_t, int, bool)> emit_tree =
+        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth, bool parent_enabled) {
             if (depth > 32) return;
             auto it = windows_.find(h);
             if (it == windows_.end() || !it->second || !it->second->visible) return;
@@ -620,9 +624,10 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
             const bool is_child_win = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) && (w.parent_hwnd != 0);
             const int32_t sx = is_child_win ? (parent_sx + w.x) : w.x;
             const int32_t sy = is_child_win ? (parent_sy + w.y) : w.y;
-            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, w.enabled});
+            const bool effectively_enabled = w.enabled && (!is_child_win || parent_enabled);
+            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled});
             for (uint64_t ch : w.children) {
-                emit_tree(ch, sx, sy, depth + 1);
+                emit_tree(ch, sx, sy, depth + 1, effectively_enabled);
             }
         };
     for (uint64_t h : z_order_) {
@@ -630,7 +635,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
         if (it == windows_.end() || !it->second || !it->second->visible) continue;
         const bool is_child_win = ((it->second->style & 0x40000000u) != 0) && (it->second->parent_hwnd != 0);
         if (is_child_win) continue; // Children are emitted right after their parent
-        emit_tree(h, 0, 0, 0);
+        emit_tree(h, 0, 0, 0, true);
     }
     return out;
 }
@@ -730,7 +735,6 @@ int64_t WindowManager::get_window_long_ptr_w(uint64_t hwnd, int32_t index) const
 }
 
 int64_t WindowManager::call_window_proc_w(uint64_t proc_rip, uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-    WindowContextGuard context(hwnd);
     if (proc_rip == 0 || proc_rip == kHleDefWindowProcRip) {
         return def_window_proc_w(hwnd, msg, wp, lp);
     }
@@ -847,10 +851,10 @@ uint64_t WindowManager::set_focus(uint64_t hwnd) {
 uint64_t WindowManager::set_capture(uint64_t hwnd) {
     const uint64_t previous = capture_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
     if (previous != 0 && previous != hwnd) {
-        // Win32 notifies the window losing capture; SAI's custom controls use
-        // this to finish their pressed gesture state before the next click.
-        post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL,
-                          static_cast<int64_t>(hwnd));
+        // Win32 notifies the window losing capture synchronously; SAI's custom
+        // controls use this to finish their pressed gesture state.
+        send_message(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL,
+                     static_cast<int64_t>(hwnd));
     }
     return previous;
 }
@@ -858,7 +862,7 @@ uint64_t WindowManager::set_capture(uint64_t hwnd) {
 bool WindowManager::release_capture() {
     const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
     if (previous != 0) {
-        post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        send_message(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
     }
     return true;
 }
@@ -874,7 +878,8 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
             return it->hwnd;
         }
     }
-    return focus_hwnd_.load(std::memory_order_acquire);
+    const uint64_t focused = focus_hwnd_.load(std::memory_order_acquire);
+    return (focused != 0 && is_window_enabled(focused)) ? focused : 0ULL;
 }
 
 uint64_t WindowManager::get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const {

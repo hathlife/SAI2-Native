@@ -8,6 +8,16 @@
 
 namespace recomp::gui {
 
+GdiObject::~GdiObject() noexcept {
+    // HBITMAP wrappers may still be in the Android compositor's shared_ptr
+    // when Guest deletes the GDI handle. Only the last reference may return
+    // the low-39-bit pixel storage to the Guest heap.
+    if (guest_bits) {
+        mem::hle_free(guest_bits);
+        guest_bits = nullptr;
+    }
+}
+
 void GdiObject::sync_guest_to_compositor() noexcept {
     if (top_down || !guest_bits || topdown_mirror.empty() || height <= 0 || stride_bytes <= 0) {
         guest_dirty = false;
@@ -90,21 +100,23 @@ uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
 
 std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
     WinRect rc{};
-    if (!WindowManager::instance().get_client_rect(hwnd, &rc)) {
-        rc = WinRect{0, 0, 640, 480};
-    }
+    if (!WindowManager::instance().get_client_rect(hwnd, &rc)) return nullptr;
     const int32_t w = std::max<int32_t>(1, rc.right - rc.left);
     const int32_t h = std::max<int32_t>(1, rc.bottom - rc.top);
 
-    uint64_t existing = 0;
+    uint64_t previous_handle = 0;
+    std::shared_ptr<GdiObject> previous;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = hwnd_surfaces_.find(hwnd);
-        if (it != hwnd_surfaces_.end()) existing = it->second;
-    }
-    if (existing != 0) {
-        auto obj = get_object(existing);
-        if (obj && obj->width == w && obj->height == h) return obj;
+        if (it != hwnd_surfaces_.end()) {
+            previous_handle = it->second;
+            auto oit = objs_.find(previous_handle);
+            if (oit != objs_.end() && oit->second) {
+                if (oit->second->width == w && oit->second->height == h) return oit->second;
+                previous = oit->second;
+            }
+        }
     }
     BitmapInfoHeader bmi{};
     bmi.biSize = sizeof(bmi);
@@ -114,12 +126,43 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
     bmi.biBitCount = 32;
     uint64_t bits_va = 0;
     const uint64_t hbmp = create_dib_section(bmi, &bits_va);
-    if (hbmp == 0) return nullptr;
+    if (hbmp == 0) return previous;
+    std::shared_ptr<GdiObject> fresh;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        auto fit = objs_.find(hbmp);
+        if (fit != objs_.end()) fresh = fit->second;
+        // A second allocator may have installed a correctly sized surface
+        // while we released mu_ to allocate. Keep that one and discard ours.
+        auto current = hwnd_surfaces_.find(hwnd);
+        if (current != hwnd_surfaces_.end() && current->second != previous_handle && current->second != hbmp) {
+            auto cit = objs_.find(current->second);
+            if (cit != objs_.end() && cit->second && cit->second->width == w && cit->second->height == h) {
+                auto discard = objs_.find(hbmp);
+                if (discard != objs_.end()) objs_.erase(discard);
+                return cit->second;
+            }
+        }
+        if (current != hwnd_surfaces_.end() && current->second != previous_handle && current->second != hbmp) {
+            retired_surfaces_.insert(current->second);
+        }
         hwnd_surfaces_[hwnd] = hbmp;
+        // Resizing replaces the cached surface. Drop the map's old reference;
+        // a still-running compositor frame or window DC may still use it.
+        if (previous_handle != 0 && previous_handle != hbmp) {
+            retired_surfaces_.insert(previous_handle);
+        }
+        reclaim_retired_surfaces_locked();
     }
-    return get_object(hbmp);
+    return fresh;
+}
+
+std::shared_ptr<GdiObject> GdiManager::find_window_surface(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = hwnd_surfaces_.find(hwnd);
+    if (it == hwnd_surfaces_.end()) return nullptr;
+    auto oit = objs_.find(it->second);
+    return (oit != objs_.end()) ? oit->second : nullptr;
 }
 
 uint64_t GdiManager::get_dc(uint64_t hwnd) {
@@ -164,22 +207,32 @@ void GdiManager::forget_window(uint64_t hwnd) {
         if (it != hwnd_surfaces_.end()) {
             hbmp = it->second;
             hwnd_surfaces_.erase(it);
+            retired_surfaces_.insert(hbmp);
         }
-        // Temporary DIBs allocated inside a window's WndProc belong to that
-        // HWND. SAI's dialog teardown does not explicitly DeleteObject all of
-        // them. Mark them orphaned, but retain any bitmap still selected into
-        // a live memory DC: SAI can finish drawing into it after the window is
-        // gone. DeleteDC/SelectObject/RestoreDC reclaim the last unreferenced
-        // orphans, so a 7 MB render target can never become a dangling pointer.
-        for (auto& entry : objs_) {
-            if (entry.second && entry.second->kind == GdiObjKind::Bitmap &&
-                entry.second->owner_hwnd == hwnd && entry.second->handle != hbmp) {
-                entry.second->owner_gone = true;
-            }
-        }
-        reclaim_orphaned_bitmaps_locked();
+        reclaim_retired_surfaces_locked();
     }
-    if (hbmp != 0) delete_object(hbmp);
+}
+
+void GdiManager::reclaim_retired_surfaces_locked() {
+    for (auto it = retired_surfaces_.begin(); it != retired_surfaces_.end();) {
+        const uint64_t handle = *it;
+        bool referenced = false;
+        for (const auto& entry : dcs_) {
+            const auto& dc = entry.second;
+            if (!dc) continue;
+            if (dc->state.selected_bitmap == handle) { referenced = true; break; }
+            for (const auto& saved : dc->saved_states) {
+                if (saved.selected_bitmap == handle) { referenced = true; break; }
+            }
+            if (referenced) break;
+        }
+        if (referenced) {
+            ++it;
+            continue;
+        }
+        objs_.erase(handle);
+        it = retired_surfaces_.erase(it);
+    }
 }
 
 bool GdiManager::release_dc(uint64_t /*hwnd*/, uint64_t hdc) {
@@ -189,37 +242,8 @@ bool GdiManager::release_dc(uint64_t /*hwnd*/, uint64_t hdc) {
 bool GdiManager::delete_dc(uint64_t hdc) {
     std::lock_guard<std::mutex> lk(mu_);
     const bool erased = dcs_.erase(hdc) > 0;
-    reclaim_orphaned_bitmaps_locked();
+    reclaim_retired_surfaces_locked();
     return erased;
-}
-
-void GdiManager::reclaim_orphaned_bitmaps_locked() {
-    for (auto it = objs_.begin(); it != objs_.end();) {
-        const auto& obj = it->second;
-        if (!obj || obj->kind != GdiObjKind::Bitmap || !obj->owner_gone) {
-            ++it;
-            continue;
-        }
-        bool referenced = false;
-        for (const auto& dc_entry : dcs_) {
-            const auto& dc = dc_entry.second;
-            if (!dc) continue;
-            if (dc->state.selected_bitmap == obj->handle) { referenced = true; break; }
-            for (const auto& saved : dc->saved_states) {
-                if (saved.selected_bitmap == obj->handle) { referenced = true; break; }
-            }
-            if (referenced) break;
-        }
-        if (referenced) {
-            ++it;
-            continue;
-        }
-        if (obj->guest_bits) {
-            mem::hle_free(obj->guest_bits);
-            obj->guest_bits = nullptr;
-        }
-        it = objs_.erase(it);
-    }
 }
 
 uint64_t GdiManager::begin_paint(uint64_t hwnd, PaintStruct64* out_ps) {
@@ -267,7 +291,7 @@ bool GdiManager::restore_dc(uint64_t hdc, int32_t saved_dc) {
     }
     it->second->state = stack[idx];
     stack.resize(idx);
-    reclaim_orphaned_bitmaps_locked();
+    reclaim_retired_surfaces_locked();
     return true;
 }
 
@@ -325,7 +349,6 @@ uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* o
 
     auto obj = std::make_shared<GdiObject>();
     obj->kind = GdiObjKind::Bitmap;
-    obj->owner_hwnd = current_window_context();
     obj->width = w;
     obj->height = h;
     obj->top_down = top_down;
@@ -357,7 +380,7 @@ uint64_t GdiManager::select_object(uint64_t hdc, uint64_t hobj) {
     case GdiObjKind::Pen:    prev = st.selected_pen;    st.selected_pen = hobj;    break;
     case GdiObjKind::Font:   prev = st.selected_font;   st.selected_font = hobj;   break;
     }
-    if (oit->second->kind == GdiObjKind::Bitmap) reclaim_orphaned_bitmaps_locked();
+    if (oit->second->kind == GdiObjKind::Bitmap) reclaim_retired_surfaces_locked();
     return prev;
 }
 
@@ -366,10 +389,6 @@ bool GdiManager::delete_object(uint64_t hobj) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = objs_.find(hobj);
     if (it == objs_.end()) return false;
-    if (it->second && it->second->guest_bits) {
-        mem::hle_free(it->second->guest_bits);
-        it->second->guest_bits = nullptr;
-    }
     objs_.erase(it);
     return true;
 }
@@ -870,15 +889,10 @@ std::shared_ptr<GdiObject> GdiManager::get_object(uint64_t hobj) const {
 
 void GdiManager::reset_for_tests() {
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto& kv : objs_) {
-        if (kv.second && kv.second->guest_bits) {
-            mem::hle_free(kv.second->guest_bits);
-            kv.second->guest_bits = nullptr;
-        }
-    }
     objs_.clear();
     dcs_.clear();
     hwnd_surfaces_.clear();
+    retired_surfaces_.clear();
 }
 
 bool gdi_skia_backend_available() noexcept {

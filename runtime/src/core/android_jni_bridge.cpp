@@ -494,7 +494,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         const int32_t guest_top = recomp::os::kSai2HostMenuBarLogicalHeight * sc;
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
         for (const auto& ws : wins) {
-            auto surf = recomp::gui::GdiManager::instance().get_window_surface(ws.hwnd);
+            // Compositing is read-only: never allocate (or resurrect) a
+            // surface for a HWND that has just been destroyed by the Guest.
+            auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
             if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0) continue;
             if (!surf->has_pixels && !surf->compositor_dirty) continue;
             if (!composited_guest) {

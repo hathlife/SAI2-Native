@@ -192,6 +192,135 @@ bool run() {
 
 } // namespace wp21
 
+// Low-39-bit Guest heap: recycle freed blocks, coalesce neighbors, roll back
+// the bump frontier, preserve realloc contents and reject foreign pointers.
+bool test_guest_heap_recycling() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    bool ok = true;
+    const size_t large = 150u * 1024u * 1024u;
+    const size_t larger = 200u * 1024u * 1024u;
+    auto* first = static_cast<uint8_t*>(recomp::mem::hle_malloc(large));
+    if (!first) return false;
+    first[0] = 0x11;
+    first[large - 1] = 0x22;
+    recomp::mem::hle_free(first);
+    auto* second = static_cast<uint8_t*>(recomp::mem::hle_malloc(larger));
+    ok &= (second != nullptr);
+    if (second) {
+        second[0] = 0x33;
+        second[larger - 1] = 0x44;
+        recomp::mem::hle_free(second);
+    }
+
+    const size_t block = 1024u * 1024u;
+    auto* a = static_cast<uint8_t*>(recomp::mem::hle_malloc(block));
+    auto* b = static_cast<uint8_t*>(recomp::mem::hle_malloc(block));
+    auto* c = static_cast<uint8_t*>(recomp::mem::hle_malloc(block));
+    ok &= (a && b && c);
+    if (a && b && c) {
+        std::memset(a, 0xA1, block);
+        std::memset(b, 0xB2, block);
+        std::memset(c, 0xC3, block);
+        recomp::mem::hle_free(a);
+        recomp::mem::hle_free(c);
+        recomp::mem::hle_free(b);
+        auto* joined = static_cast<uint8_t*>(recomp::mem::hle_malloc(block * 3));
+        const size_t stride = static_cast<size_t>(b - a);
+        ok &= (joined == a);
+        ok &= (joined && joined[0] == 0xA1 && joined[stride] == 0xB2 && joined[stride * 2 + block - 1] == 0xC3);
+        recomp::mem::hle_free(joined);
+    }
+
+    auto* raw = static_cast<uint8_t*>(recomp::mem::hle_malloc(257));
+    ok &= (raw != nullptr);
+    if (raw) {
+        for (size_t i = 0; i < 257; ++i) raw[i] = static_cast<uint8_t>(i ^ 0x5Au);
+        auto* grown = static_cast<uint8_t*>(recomp::mem::hle_realloc(raw, block * 3 + 17));
+        ok &= (grown != nullptr);
+        if (grown) {
+            bool preserved = true;
+            for (size_t i = 0; i < 257; ++i) preserved &= (grown[i] == static_cast<uint8_t>(i ^ 0x5Au));
+            ok &= preserved;
+            auto* shrunk = static_cast<uint8_t*>(recomp::mem::hle_realloc(grown, 128));
+            ok &= (shrunk == grown && shrunk[127] == static_cast<uint8_t>(127 ^ 0x5Au));
+            recomp::mem::hle_free(shrunk);
+        } else {
+            recomp::mem::hle_free(raw);
+        }
+    }
+
+    int foreign = 0;
+    ok &= (recomp::mem::hle_realloc(&foreign, 64) == nullptr);
+    recomp::mem::hle_free(&foreign);
+    auto* dead = static_cast<uint8_t*>(recomp::mem::hle_malloc(64));
+    recomp::mem::hle_free(dead);
+    ok &= (recomp::mem::hle_realloc(dead, 64) == nullptr);
+    auto* dirty = static_cast<uint8_t*>(recomp::mem::hle_malloc(16));
+    ok &= (dirty != nullptr);
+    if (dirty) {
+        std::memset(dirty, 0xAA, 16);
+        recomp::mem::hle_free(dirty);
+        auto* zeroed = static_cast<uint8_t*>(recomp::mem::hle_calloc(0, 999));
+        ok &= (zeroed != nullptr);
+        if (zeroed) {
+            for (int i = 0; i < 16; ++i) ok &= (zeroed[i] == 0);
+            recomp::mem::hle_free(zeroed);
+        }
+    }
+
+    std::atomic<bool> concurrent_ok{true};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([t, &concurrent_ok]() {
+            for (int i = 0; i < 200 && concurrent_ok.load(); ++i) {
+                const size_t n = static_cast<size_t>((i * 37 + t * 11) % 8192 + 1);
+                auto* p = static_cast<uint8_t*>(recomp::mem::hle_malloc(n));
+                if (!p) { concurrent_ok = false; break; }
+                std::memset(p, static_cast<uint8_t>(t + 1), n);
+                if (p[0] != t + 1 || p[n - 1] != t + 1) { concurrent_ok = false; recomp::mem::hle_free(p); break; }
+                auto* q = static_cast<uint8_t*>(recomp::mem::hle_realloc(p, n + 193));
+                if (!q) { concurrent_ok = false; recomp::mem::hle_free(p); break; }
+                if (q[0] != t + 1 || q[n - 1] != t + 1) { concurrent_ok = false; recomp::mem::hle_free(q); break; }
+                recomp::mem::hle_free(q);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    ok &= concurrent_ok.load();
+    std::printf("[GUEST-HEAP] tail_rollback_coalesce_realloc_guards_concurrent=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
+// EnableWindow returns TRUE only when the previous state was disabled. A
+// disabled WS_CHILD is excluded from hit testing through its parent's state.
+bool test_enable_window_semantics() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    const uint64_t parent = wm.create_window_ex_w(
+        0, u"EnableSemanticsParent", u"Parent", 0x10000000u, 10, 10, 300, 200, 0, 0, 0);
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"EnableSemanticsChild", u"Child", 0x50000000u, 20, 20, 100, 80, parent, 0, 0);
+    bool ok = parent != 0 && child != 0;
+    if (!ok) return false;
+    const bool initial = wm.is_window_enabled(child);
+    const bool disable_return = wm.enable_window(child, false); // was enabled -> FALSE
+    const bool after_disable = wm.is_window_enabled(child);
+    const bool enable_return = wm.enable_window(child, true); // was disabled -> TRUE
+    const bool after_enable = wm.is_window_enabled(child);
+    const bool parent_disable_return = wm.enable_window(parent, false);
+    const bool parent_enabled = wm.is_window_enabled(parent);
+    const bool child_via_disabled_parent = wm.is_window_enabled(child);
+    const uint64_t hit = wm.hit_test_window(50, 50);
+    const bool parent_enable_return = wm.enable_window(parent, true);
+    const bool child_after_parent_enable = wm.is_window_enabled(child);
+    ok &= initial && !disable_return && !after_disable && enable_return && after_enable;
+    ok &= !parent_disable_return && !parent_enabled && !child_via_disabled_parent && hit == 0;
+    ok &= parent_enable_return && child_after_parent_enable;
+    ok &= wm.destroy_window(parent);
+    std::printf("[ENABLE-WINDOW] return_parent_propagation=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
 // ============================================================================
 // WP2.2: GDI CPU Raster, Zero-TBI Top-Down / Bottom-Up DIB, SaveDC, XOR BitBlt
 // ============================================================================
@@ -458,7 +587,9 @@ bool run() {
 
 int main() {
     uint32_t fail_mask = 0;
+    if (!test_guest_heap_recycling()) fail_mask |= (1u << 4);
     if (!wp21::run()) fail_mask |= (1u << 0);
+    if (!test_enable_window_semantics()) fail_mask |= (1u << 5);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);
     if (!test_wp23_fonts()) fail_mask |= (1u << 2);
     if (!wp24::run()) fail_mask |= (1u << 3);

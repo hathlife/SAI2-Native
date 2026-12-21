@@ -21,9 +21,6 @@ extern uint32_t current_guest_tid() noexcept;
 
 namespace recomp::gui {
 
-// HWND whose window procedure is currently executing on this Guest thread.
-uint64_t current_window_context() noexcept;
-
 // Core Win32 WM_* message constants
 inline constexpr uint32_t kWmNull = 0x0000u;
 inline constexpr uint32_t kWmCreate = 0x0001u;
@@ -453,17 +450,7 @@ public:
 
     int64_t dispatch_message(const WinMsg64& msg) {
         if (msg.hwnd == 0) return 0;
-        const int64_t result = dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
-        // Like Win32, mouse capture lives through the button-up handler and is
-        // automatically released only after it returns. Releasing before the
-        // queued Up is consumed leaves SAI's custom controls half-pressed.
-        if (msg.message == kWmLButtonUp || msg.message == kWmRButtonUp || msg.message == kWmMButtonUp) {
-            uint64_t expected = msg.hwnd;
-            if (capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel)) {
-                post_message_hwnd(msg.hwnd, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
-            }
-        }
-        return result;
+        return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
     }
 
     int64_t dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);
