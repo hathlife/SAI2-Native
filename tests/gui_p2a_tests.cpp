@@ -430,6 +430,39 @@ bool test_queue_synchronized_pointer_button_state() {
     return ok;
 }
 
+bool test_cancel_mode_and_syscommand_defaults() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"CancelModeDefaultClass", u"CancelMode", 0, 10, 20, 100, 80, 0);
+    bool ok = hwnd != 0 && wm.set_capture(hwnd) == 0 && wm.get_capture() == hwnd;
+    WinMsg64 msg{};
+    ok &= wm.post_message_hwnd(hwnd, kWmCancelMode, 0ULL, 0LL);
+    ok &= wm.fetch_message(&msg, hwnd, kWmCancelMode, kWmCancelMode, false, true) &&
+          msg.message == kWmCancelMode;
+    wm.dispatch_message(msg);
+    ok &= wm.get_capture() == 0; // DefWindowProc cancels the Guest capture.
+
+    // SC_MOVE is not a close command.
+    ok &= wm.post_message_hwnd(hwnd, kWmSysCommand, 0xF010ULL, 0LL);
+    ok &= wm.fetch_message(&msg, hwnd, kWmSysCommand, kWmSysCommand, false, true);
+    wm.dispatch_message(msg);
+    WinRect r{};
+    ok &= wm.get_window_rect(hwnd, &r);
+
+    // DefWindowProc translates SC_CLOSE into WM_CLOSE (which destroys a
+    // default-proc window), just like real USER32.
+    ok &= wm.post_message_hwnd(hwnd, kWmSysCommand, static_cast<uint64_t>(kScClose), 0LL);
+    ok &= wm.fetch_message(&msg, hwnd, kWmSysCommand, kWmSysCommand, false, true) &&
+          msg.message == kWmSysCommand && msg.wParam == kScClose;
+    wm.dispatch_message(msg);
+    ok &= !wm.get_window_rect(hwnd, &r);
+    wm.reset_for_tests();
+    std::printf("[USER32-CLOSE] cancel_mode_releases_capture_sc_close_destroys=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
 int32_t g_create_cx = -1;
 int32_t g_create_cy = -1;
 
@@ -512,7 +545,21 @@ struct TestNcCalcSizeParams {
     uint64_t lppos;
 };
 
+struct MoveCapture {
+    uint64_t hwnd = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t count = 0;
+};
+MoveCapture g_move_capture;
+
 int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmMove) {
+        g_move_capture.hwnd = hwnd;
+        g_move_capture.x = static_cast<int16_t>(static_cast<uint16_t>(lp & 0xFFFF));
+        g_move_capture.y = static_cast<int16_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
+        ++g_move_capture.count;
+    }
     if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
         auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
         params->rgrc[0].left += 10;
@@ -566,27 +613,32 @@ bool test_hit_testing_and_screen_rect_contracts() {
     // ChildWindowFromPointEx checks only direct children and honors each flag.
     ok &= wm.child_window_from_point_ex(parent, 25, 35, kCwpAll) == child; // not grandchild
     ok &= wm.child_window_from_point_ex(parent, 60, 60, kCwpAll) == child;
-    ok &= wm.child_window_from_point_ex(parent, 1, 1, kCwpAll) == 0;
+    // Inside the parent client area with no eligible child, Win32 returns the
+    // parent itself; NULL is reserved for points outside the client area.
+    ok &= wm.child_window_from_point_ex(parent, 1, 1, kCwpAll) == parent;
+    ok &= wm.child_window_from_point_ex(parent, -1, 0, kCwpAll) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 282, 0, kCwpAll) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 0, 174, kCwpAll) == 0;
     const uint64_t hidden_child = wm.create_window_ex_w(
         0, u"ContractPlainChild", u"HiddenChild", 0x40000000u, 120, 30, 60, 60, parent);
     ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpAll) == hidden_child;
-    ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpSkipInvisible) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpSkipInvisible) == parent;
     const uint64_t disabled_child = wm.create_window_ex_w(
         0, u"ContractPlainChild", u"DisabledChild", 0x50000000u, 120, 100, 60, 60, parent);
     // EnableWindow returns the previous enabled state: disabling an enabled
     // child therefore returns FALSE even though the state change succeeded.
     ok &= !wm.enable_window(disabled_child, false);
     ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpAll) == disabled_child;
-    ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpSkipDisabled) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpSkipDisabled) == parent;
     const uint64_t transparent_child = wm.create_window_ex_w(
         0x00000020u /*WS_EX_TRANSPARENT*/, u"ContractPlainChild", u"TransparentChild",
         0x50000000u, 200, 120, 60, 40, parent);
     ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpAll) == transparent_child;
-    ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpSkipTransparent) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpSkipTransparent) == parent;
     // A zero-sized visible sibling is never returned.
     const uint64_t empty_child = wm.create_window_ex_w(
         0, u"ContractPlainChild", u"EmptyChild", 0x50000000u, 0, 0, 0, 0, parent);
-    ok &= wm.child_window_from_point_ex(parent, 0, 0, kCwpAll) == 0;
+    ok &= wm.child_window_from_point_ex(parent, 0, 0, kCwpAll) == parent;
 
     // WindowFromPoint ignores capture, returns the true deepest topmost child,
     // and reports visible disabled windows. hit_test_window still honors capture.
@@ -601,6 +653,45 @@ bool test_hit_testing_and_screen_rect_contracts() {
     bool saw_empty = false;
     for (const auto& snap : wm.get_visible_windows_in_z_order()) saw_empty |= (snap.hwnd == empty_child);
     ok &= !saw_empty;
+
+    // Owned top-level dialogs use WS_POPUP without WS_CHILD, so they take the
+    // top-level clamp just like unowned windows. Narrow/short windows stay
+    // wholly on-screen and never violate std::clamp's lo <= hi precondition.
+    int32_t cap_x = 5000, cap_y = -5000;
+    clamp_top_level_caption_position(800, 600, 1696, 1087, cap_x, cap_y);
+    ok &= cap_x == 1600 && cap_y == 0;
+    cap_x = -5000;
+    cap_y = 5000;
+    clamp_top_level_caption_position(800, 600, 1696, 1087, cap_x, cap_y);
+    ok &= cap_x == -704 && cap_y == 1055;
+    cap_x = -200;
+    cap_y = 5000;
+    clamp_top_level_caption_position(40, 20, 1696, 1087, cap_x, cap_y);
+    ok &= cap_x == 0 && cap_y == 1067;
+    cap_x = 5000;
+    clamp_top_level_caption_position(40, 20, 1696, 1087, cap_x, cap_y);
+    ok &= cap_x == 1656;
+    constexpr uint32_t kOwnedPopupStyle = 0x820c81a8u;
+    ok &= (kOwnedPopupStyle & 0x40000000u /*WS_CHILD*/) == 0;
+
+    // WM_MOVE reports the upper-left corner of the CLIENT area. For this SFL-
+    // style top-level window the client origin is outer + (10,20).
+    g_move_capture = {};
+    ok &= wm.set_window_pos(parent, 120, 140, 300, 200, 0);
+    ok &= g_move_capture.hwnd == parent && g_move_capture.x == 130 && g_move_capture.y == 160;
+    g_move_capture = {};
+    ok &= wm.move_window(parent, 130, 150, 300, 200, false);
+    ok &= g_move_capture.hwnd == parent && g_move_capture.x == 140 && g_move_capture.y == 170;
+    g_move_capture = {};
+    ok &= wm.move_window_async(parent, 110, 130);
+    WinMsg64 move_msg{};
+    const bool got_async_move = wm.fetch_message(&move_msg, parent, kWmMove, kWmMove, false, true) &&
+                                move_msg.message == kWmMove;
+    const int16_t async_x = static_cast<int16_t>(static_cast<uint16_t>(move_msg.lParam & 0xFFFF));
+    const int16_t async_y = static_cast<int16_t>(static_cast<uint16_t>((move_msg.lParam >> 16) & 0xFFFF));
+    ok &= got_async_move && async_x == 120 && async_y == 150;
+    if (got_async_move) wm.dispatch_message(move_msg);
+    ok &= g_move_capture.hwnd == parent && g_move_capture.x == 120 && g_move_capture.y == 150;
 
     if (!ok) {
         WinRect dr{}, dl{};
@@ -619,7 +710,7 @@ bool test_hit_testing_and_screen_rect_contracts() {
         bool saw_empty_now = false;
         for (const auto& snap : wm.get_visible_windows_in_z_order()) saw_empty_now |= (snap.hwnd == empty_child);
         std::printf("[HIT-RECT-DIAG] parent=%llx child=%llx gc=%llx cb=%d,%d,%d,%d gc_rect=%d,%d,%d,%d child_local=%d,%d,%d,%d "
-                    "cwp=%llx/%llx/%llx/%llx/%llx/%llx/%llx/%llx cwp60=%llx wfp=%llx/%llx/%llx/%llx h=%llx/%llx cap=%llx caphit=%d sawempty=%d conv=%d:%d,%d/%d:%d,%d/%d:%d,%d\n",
+                    "cwp=%llx/%llx/%llx/%llx/%llx/%llx/%llx/%llx cwp60=%llx wfp=%llx/%llx/%llx/%llx h=%llx/%llx cap=%llx caphit=%d sawempty=%d conv=%d:%d,%d/%d:%d,%d/%d:%d,%d move=(%d,%d),%d\n",
                     static_cast<unsigned long long>(parent), static_cast<unsigned long long>(child),
                     static_cast<unsigned long long>(grandchild), cb.left, cb.top, cb.right, cb.bottom,
                     dr.left, dr.top, dr.right, dr.bottom, dl.left, dl.top, dl.right, dl.bottom,
@@ -640,7 +731,8 @@ bool test_hit_testing_and_screen_rect_contracts() {
                     static_cast<unsigned long long>(wm.hit_test_window(1, 1)),
                     static_cast<unsigned long long>(wm.get_capture()),
                     cap_hit ? 1 : 0, saw_empty_now ? 1 : 0,
-                    conv_g ? 1 : 0, dsx, dsy, conv_s ? 1 : 0, scx, scy, conv_p ? 1 : 0, psx, psy);
+                    conv_g ? 1 : 0, dsx, dsy, conv_s ? 1 : 0, scx, scy, conv_p ? 1 : 0, psx, psy,
+                    g_move_capture.x, g_move_capture.y, g_move_capture.count);
     }
     wm.destroy_window(parent);
     wm.reset_for_tests();
@@ -800,13 +892,78 @@ bool test_gdi_dc_clip_all_primitives() {
     ok &= text_correct && text_saw_draw;
     stage(6);
 
+    // Guest-selected rectangular clip regions are intersected with the base
+    // client/window clip and honored by all drawing paths.
+    auto region_contains = [](const GdiRegionRects& region, int32_t x, int32_t y) {
+        for (const auto& rr : region) {
+            if (x >= rr.left && x < rr.right && y >= rr.top && y < rr.bottom) return true;
+        }
+        return false;
+    };
+    const GdiRegionRects region_a = gdi_rect_region(WinRect{12, 10, 30, 24});
+    const GdiRegionRects region_b = gdi_rect_region(WinRect{20, 15, 36, 30});
+    ok &= gdi.select_clip_region(hdc_client, region_a, kRgnCopy) &&
+          gdi.clip_region_type(hdc_client) == kRgnSimple;
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, red_brush);
+    bool region_ok = true;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        const uint32_t expected = region_contains(region_a, x, y) ? red : bg;
+        region_ok &= (px(x, y) == expected);
+    }
+    ok &= region_ok;
+
+    // RGN_AND (ExtSelectClipRgn) intersects with the current custom region.
+    ok &= gdi.select_clip_region(hdc_client, region_b, kRgnAnd) &&
+          gdi.clip_region_type(hdc_client) == kRgnSimple;
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, green_brush);
+    region_ok = true;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        const uint32_t expected = region_contains(region_a, x, y) && region_contains(region_b, x, y) ? green : bg;
+        region_ok &= (px(x, y) == expected);
+    }
+    ok &= region_ok;
+
+    // OffsetClipRgn moves the active clip region in surface coordinates.
+    ok &= gdi.offset_clip_region(hdc_client, 3, -2) &&
+          gdi.clip_region_type(hdc_client) == kRgnSimple;
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, magenta_brush);
+    region_ok = true;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        const uint32_t expected =
+            region_contains(region_a, x - 3, y + 2) && region_contains(region_b, x - 3, y + 2) ? magenta : bg;
+        region_ok &= (px(x, y) == expected);
+    }
+    ok &= region_ok;
+    ok &= gdi.reset_clip_region(hdc_client) && gdi.clip_region_type(hdc_client) == kRgnSimple;
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, red_brush);
+    ok &= only_clip_changed(red);
+
+    // Rectilinear CombineRgn algebra (used by the HLE CombineRgn entry).
+    const GdiRegionRects reg_or = gdi_combine_regions(region_a, region_b, kRgnOr);
+    const GdiRegionRects reg_diff = gdi_combine_regions(region_a, region_b, kRgnDiff);
+    const GdiRegionRects reg_xor = gdi_combine_regions(region_a, region_b, kRgnXor);
+    ok &= gdi_region_type(reg_or) == kRgnComplex && gdi_region_type(reg_diff) == kRgnComplex &&
+          gdi_region_type(reg_xor) == kRgnComplex;
+    ok &= region_contains(reg_or, 13, 11) && region_contains(reg_or, 25, 20) &&
+          region_contains(reg_or, 33, 25) && !region_contains(reg_or, 11, 11) &&
+          !region_contains(reg_or, 35, 12);
+    ok &= region_contains(reg_diff, 15, 12) && region_contains(reg_diff, 25, 12) &&
+          !region_contains(reg_diff, 25, 20) && !region_contains(reg_diff, 33, 25);
+    ok &= region_contains(reg_xor, 15, 20) && region_contains(reg_xor, 25, 12) &&
+          region_contains(reg_xor, 33, 25) && !region_contains(reg_xor, 25, 20);
+    stage(7);
+
     gdi.release_dc(hwnd, hdc_client);
     gdi.release_dc(hwnd, hdc_win);
     wm.destroy_window(hwnd);
     gdi.reset_for_tests();
     wm.reset_for_tests();
     if (failed_stage != 0) std::printf("[GDI-CLIP-FAIL] stage=%d\n", failed_stage);
-    std::printf("[GDI-CLIP] fill_rect_rectangle_line_bitblt_setdibits_text=%s\n", ok ? "true" : "false");
+    std::printf("[GDI-CLIP] fill_rect_rectangle_line_bitblt_setdibits_text_region=%s\n", ok ? "true" : "false");
     return ok;
 }
 
@@ -1080,6 +1237,7 @@ int main() {
     if (!wp21::run()) fail_mask |= (1u << 0);
     if (!test_enable_window_semantics()) fail_mask |= (1u << 5);
     if (!test_queue_synchronized_pointer_button_state()) fail_mask |= (1u << 6);
+    if (!test_cancel_mode_and_syscommand_defaults()) fail_mask |= (1u << 10);
     if (!test_zero_size_window_contracts()) fail_mask |= (1u << 7);
     if (!test_hit_testing_and_screen_rect_contracts()) fail_mask |= (1u << 8);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);

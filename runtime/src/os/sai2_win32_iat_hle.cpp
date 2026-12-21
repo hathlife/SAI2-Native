@@ -550,7 +550,7 @@ struct User32AuxState {
     uint64_t next_clip_fmt = 0xC100ULL;
     std::unordered_map<uint64_t, std::unordered_map<std::string, uint64_t>> hwnd_props;
     std::unordered_map<uint64_t, MenuState> menus;
-    std::unordered_map<uint64_t, recomp::gui::WinRect> regions;
+    std::unordered_map<uint64_t, recomp::gui::GdiRegionRects> regions;
     std::unordered_map<uint32_t, uint64_t> clipboard;
     std::unordered_map<std::string, uint32_t> clip_formats;
     int32_t cursor_x = 640;
@@ -2793,7 +2793,15 @@ void gdi_GetStockObject(CPUContext* c) {
 }
 void gdi_SelectObject(CPUContext* c) { note_api(2, "gdi32!SelectObject"); c->gpr[0] = recomp::gui::GdiManager::instance().select_object(a1(c), a2(c)); }
 void gdi_GetCurrentObject(CPUContext* c) { note_api(2, "gdi32!GetCurrentObject"); c->gpr[0] = 0ULL; }
-void gdi_DeleteObject(CPUContext* c) { note_api(2, "gdi32!DeleteObject"); c->gpr[0] = recomp::gui::GdiManager::instance().delete_object(a1(c)) ? 1ULL : 0ULL; }
+void gdi_DeleteObject(CPUContext* c) {
+    note_api(2, "gdi32!DeleteObject");
+    bool was_region = false;
+    {
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        was_region = u32_aux().regions.erase(a1(c)) > 0;
+    }
+    c->gpr[0] = (was_region || recomp::gui::GdiManager::instance().delete_object(a1(c))) ? 1ULL : 0ULL;
+}
 void gdi_SetTextColor(CPUContext* c) { note_api(2, "gdi32!SetTextColor"); recomp::gui::GdiManager::instance().set_text_color(a1(c), static_cast<uint32_t>(a2(c))); c->gpr[0] = 0ULL; }
 void gdi_SetBkColor(CPUContext* c) { note_api(2, "gdi32!SetBkColor"); recomp::gui::GdiManager::instance().set_bk_color(a1(c), static_cast<uint32_t>(a2(c))); c->gpr[0] = 0x00FFFFFFULL; }
 void gdi_SetBkMode(CPUContext* c) { note_api(2, "gdi32!SetBkMode"); recomp::gui::GdiManager::instance().set_bk_mode(a1(c), static_cast<int32_t>(a2(c))); c->gpr[0] = 2ULL; }
@@ -2890,9 +2898,9 @@ void gdi_CreateRectRgn(CPUContext* c) {
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     const uint64_t h = u32_aux().next_rgn;
     u32_aux().next_rgn += 4ULL;
-    u32_aux().regions[h] = recomp::gui::WinRect{
+    u32_aux().regions[h] = recomp::gui::gdi_rect_region(recomp::gui::WinRect{
         static_cast<int32_t>(a1(c)), static_cast<int32_t>(a2(c)),
-        static_cast<int32_t>(a3(c)), static_cast<int32_t>(a4(c))};
+        static_cast<int32_t>(a3(c)), static_cast<int32_t>(a4(c))});
     c->gpr[0] = h;
 }
 void gdi_CreateRectRgnIndirect(CPUContext* c) {
@@ -2900,11 +2908,91 @@ void gdi_CreateRectRgnIndirect(CPUContext* c) {
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     const uint64_t h = u32_aux().next_rgn;
     u32_aux().next_rgn += 4ULL;
-    u32_aux().regions[h] = a1(c) ? *ptr_of<const recomp::gui::WinRect>(a1(c)) : recomp::gui::WinRect{0, 0, 0, 0};
+    const auto* src = ptr_of<const recomp::gui::WinRect>(a1(c));
+    u32_aux().regions[h] = recomp::gui::gdi_rect_region(src ? *src : recomp::gui::WinRect{0, 0, 0, 0});
     c->gpr[0] = h;
 }
 void gdi_ExtCreateRegion(CPUContext* c) { note_api(2, "gdi32!ExtCreateRegion"); gdi_CreateRectRgn(c); }
-void gdi_RegionOp(CPUContext* c) { note_api(2, "gdi32!RegionOp"); c->gpr[0] = 2ULL; /* SIMPLEREGION */ }
+void gdi_CombineRgn(CPUContext* c) {
+    note_api(2, "gdi32!CombineRgn");
+    auto& aux = u32_aux();
+    std::lock_guard<std::mutex> lk(aux.mu);
+    auto dst = aux.regions.find(a1(c));
+    auto src1 = aux.regions.find(a2(c));
+    if (dst == aux.regions.end() || src1 == aux.regions.end()) {
+        c->gpr[0] = recomp::gui::kRgnError;
+        return;
+    }
+    const int32_t mode = static_cast<int32_t>(static_cast<uint32_t>(a4(c)));
+    recomp::gui::GdiRegionRects result;
+    if (mode == recomp::gui::kRgnCopy) {
+        result = src1->second;
+    } else {
+        auto src2 = aux.regions.find(a3(c));
+        if (mode < recomp::gui::kRgnAnd || mode > recomp::gui::kRgnDiff || src2 == aux.regions.end()) {
+            c->gpr[0] = recomp::gui::kRgnError;
+            return;
+        }
+        result = recomp::gui::gdi_combine_regions(src1->second, src2->second, mode);
+    }
+    dst->second = std::move(result);
+    c->gpr[0] = static_cast<uint64_t>(static_cast<int64_t>(recomp::gui::gdi_region_type(dst->second)));
+}
+void gdi_SelectClipRgn(CPUContext* c) {
+    note_api(2, "gdi32!SelectClipRgn");
+    auto& gdi = recomp::gui::GdiManager::instance();
+    bool ok = false;
+    if (a2(c) == 0) {
+        ok = gdi.reset_clip_region(a1(c));
+    } else {
+        recomp::gui::GdiRegionRects region;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(u32_aux().mu);
+            auto it = u32_aux().regions.find(a2(c));
+            if (it != u32_aux().regions.end()) {
+                found = true;
+                region = it->second;
+            }
+        }
+        ok = found && gdi.select_clip_region(a1(c), region, recomp::gui::kRgnCopy);
+    }
+    c->gpr[0] = ok ? static_cast<uint64_t>(static_cast<int64_t>(gdi.clip_region_type(a1(c))))
+                   : static_cast<uint64_t>(static_cast<int64_t>(recomp::gui::kRgnError));
+}
+void gdi_ExtSelectClipRgn(CPUContext* c) {
+    note_api(2, "gdi32!ExtSelectClipRgn");
+    auto& gdi = recomp::gui::GdiManager::instance();
+    const int32_t mode = static_cast<int32_t>(static_cast<uint32_t>(a3(c)));
+    bool ok = false;
+    if (a2(c) == 0) {
+        if (mode == recomp::gui::kRgnCopy) ok = gdi.reset_clip_region(a1(c));
+        else ok = gdi.clip_region_type(a1(c)) != recomp::gui::kRgnError;
+    } else {
+        recomp::gui::GdiRegionRects region;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lk(u32_aux().mu);
+            auto it = u32_aux().regions.find(a2(c));
+            if (it != u32_aux().regions.end()) {
+                found = true;
+                region = it->second;
+            }
+        }
+        ok = found && gdi.select_clip_region(a1(c), region, mode);
+    }
+    c->gpr[0] = ok ? static_cast<uint64_t>(static_cast<int64_t>(gdi.clip_region_type(a1(c))))
+                   : static_cast<uint64_t>(static_cast<int64_t>(recomp::gui::kRgnError));
+}
+void gdi_OffsetClipRgn(CPUContext* c) {
+    note_api(2, "gdi32!OffsetClipRgn");
+    auto& gdi = recomp::gui::GdiManager::instance();
+    const bool ok = gdi.offset_clip_region(
+        a1(c), static_cast<int32_t>(static_cast<uint32_t>(a2(c))),
+        static_cast<int32_t>(static_cast<uint32_t>(a3(c))));
+    c->gpr[0] = ok ? static_cast<uint64_t>(static_cast<int64_t>(gdi.clip_region_type(a1(c))))
+                   : static_cast<uint64_t>(static_cast<int64_t>(recomp::gui::kRgnError));
+}
 
 // ============================================================================
 // ADVAPI32 / SHELL32 / ole32 / IMM32 / SHLWAPI / COMCTL32 / mscms / RPCRT4 / wintab32 / dwmapi
@@ -4028,10 +4116,10 @@ void register_sai2_win32_iat_hle() {
         reg("gdi32.dll", "CreateRectRgn", &gdi_CreateRectRgn);
         reg("gdi32.dll", "CreateRectRgnIndirect", &gdi_CreateRectRgnIndirect);
         reg("gdi32.dll", "ExtCreateRegion", &gdi_ExtCreateRegion);
-        reg("gdi32.dll", "CombineRgn", &gdi_RegionOp);
-        reg("gdi32.dll", "SelectClipRgn", &gdi_RegionOp);
-        reg("gdi32.dll", "ExtSelectClipRgn", &gdi_RegionOp);
-        reg("gdi32.dll", "OffsetClipRgn", &gdi_RegionOp);
+        reg("gdi32.dll", "CombineRgn", &gdi_CombineRgn);
+        reg("gdi32.dll", "SelectClipRgn", &gdi_SelectClipRgn);
+        reg("gdi32.dll", "ExtSelectClipRgn", &gdi_ExtSelectClipRgn);
+        reg("gdi32.dll", "OffsetClipRgn", &gdi_OffsetClipRgn);
 
         // ---- 4. ADVAPI32.dll (all 9 imports) ----
         reg("advapi32.dll", "RegOpenKeyExW", &adv_RegOpenKeyExW);

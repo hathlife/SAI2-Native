@@ -2,6 +2,7 @@
 
 #include "recomp_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -35,6 +36,7 @@ inline constexpr uint32_t kWmGetTextLength = 0x000Eu;
 inline constexpr uint32_t kWmPaint = 0x000Fu;
 inline constexpr uint32_t kWmClose = 0x0010u;
 inline constexpr uint32_t kWmQuit = 0x0012u;
+inline constexpr uint32_t kWmCancelMode = 0x001Fu;
 inline constexpr uint32_t kWmNcCreate = 0x0081u;
 inline constexpr uint32_t kWmNcDestroy = 0x0082u;
 inline constexpr uint32_t kWmNcCalcSize = 0x0083u;
@@ -48,6 +50,8 @@ inline constexpr uint32_t kWmImeStartComposition = 0x010Du;
 inline constexpr uint32_t kWmImeEndComposition = 0x010Eu;
 inline constexpr uint32_t kWmImeComposition = 0x010Fu;
 inline constexpr uint32_t kWmTimer = 0x0113u;
+inline constexpr uint32_t kWmSysCommand = 0x0112u;
+inline constexpr uint32_t kScClose = 0xF060u;
 inline constexpr uint32_t kWmMouseMove = 0x0200u;
 inline constexpr uint32_t kWmLButtonDown = 0x0201u;
 inline constexpr uint32_t kWmLButtonUp = 0x0202u;
@@ -91,6 +95,23 @@ inline constexpr uint32_t kCwpAll = 0x0000u;
 inline constexpr uint32_t kCwpSkipInvisible = 0x0001u;
 inline constexpr uint32_t kCwpSkipDisabled = 0x0002u;
 inline constexpr uint32_t kCwpSkipTransparent = 0x0004u;
+
+// Bound a top-level caption drag in logical desktop pixels. Wide windows keep
+// at least a 96px horizontal grip; narrow windows stay fully on-screen. The
+// explicit lo/hi guards keep std::clamp valid for any window/desktop size.
+inline void clamp_top_level_caption_position(int32_t width, int32_t height,
+                                             int32_t desktop_w, int32_t desktop_h,
+                                             int32_t& x, int32_t& y) noexcept {
+    const int32_t w = std::max<int32_t>(0, width);
+    const int32_t h = std::max<int32_t>(0, height);
+    const int32_t keep_x = std::min(w, 96);
+    const int32_t keep_y = std::min(h, 32);
+    const int32_t min_x = -(w - keep_x);
+    const int32_t max_x = std::max(min_x, desktop_w - keep_x);
+    const int32_t max_y = std::max(0, desktop_h - keep_y);
+    x = std::clamp(x, min_x, max_x);
+    y = std::clamp(y, 0, max_y);
+}
 
 // Synthetic HLE WndProc sentinel VA (low-39-bit reserved range for built-in HLE procs)
 inline constexpr uint64_t kHleDefWindowProcRip = 0x000000007F000010ULL;

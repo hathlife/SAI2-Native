@@ -65,14 +65,30 @@ struct ClipBox {
     int32_t top;
     int32_t right;
     int32_t bottom;
+    bool has_region = false;
+    GdiRegionRects region;
 };
 
-inline ClipBox dc_clip_box(const GdiDc& dc) noexcept {
-    return ClipBox{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom};
+inline ClipBox dc_clip_box(const GdiDc& dc) {
+    ClipBox box{};
+    box.left = dc.clip_left;
+    box.top = dc.clip_top;
+    box.right = dc.clip_right;
+    box.bottom = dc.clip_bottom;
+    if (dc.has_custom_clip) {
+        box.has_region = true;
+        box.region = dc.clip_region;
+    }
+    return box;
 }
 
 inline bool contains_pixel(const ClipBox& clip, int32_t x, int32_t y) noexcept {
-    return x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom;
+    if (x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom) return false;
+    if (!clip.has_region) return true;
+    for (const auto& r : clip.region) {
+        if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return true;
+    }
+    return false;
 }
 
 inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2,
@@ -85,6 +101,92 @@ inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgr
 }
 
 } // namespace
+
+GdiRegionRects gdi_rect_region(WinRect rect) {
+    if (rect.right < rect.left) std::swap(rect.left, rect.right);
+    if (rect.bottom < rect.top) std::swap(rect.top, rect.bottom);
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return {};
+    return GdiRegionRects{rect};
+}
+
+int32_t gdi_region_type(const GdiRegionRects& region) noexcept {
+    if (region.empty()) return kRgnNull;
+    return region.size() == 1 ? kRgnSimple : kRgnComplex;
+}
+
+GdiRegionRects gdi_combine_regions(const GdiRegionRects& a, const GdiRegionRects& b, int32_t mode) {
+    if (mode < kRgnAnd || mode > kRgnCopy) return {};
+    if (mode == kRgnCopy) return a;
+    std::vector<int32_t> xs;
+    std::vector<int32_t> ys;
+    xs.reserve((a.size() + b.size()) * 2u);
+    ys.reserve((a.size() + b.size()) * 2u);
+    for (const auto& r : a) {
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        xs.push_back(r.left); xs.push_back(r.right);
+        ys.push_back(r.top); ys.push_back(r.bottom);
+    }
+    for (const auto& r : b) {
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        xs.push_back(r.left); xs.push_back(r.right);
+        ys.push_back(r.top); ys.push_back(r.bottom);
+    }
+    if (xs.empty() || ys.empty()) return {};
+    std::sort(xs.begin(), xs.end());
+    xs.erase(std::unique(xs.begin(), xs.end()), xs.end());
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    auto covers_cell = [](const GdiRegionRects& region, int32_t l, int32_t t, int32_t r, int32_t b) {
+        for (const auto& q : region) {
+            if (q.left <= l && q.right >= r && q.top <= t && q.bottom >= b) return true;
+        }
+        return false;
+    };
+    GdiRegionRects out;
+    auto append_run = [&](int32_t l, int32_t t, int32_t r, int32_t b) {
+        // Merge with the previous scan band when the x-span is identical.
+        for (auto& q : out) {
+            if (q.left == l && q.right == r && q.bottom == t) {
+                q.bottom = b;
+                return;
+            }
+        }
+        out.push_back(WinRect{l, t, r, b});
+    };
+    for (size_t j = 0; j + 1 < ys.size(); ++j) {
+        int32_t run_start = -1;
+        for (size_t i = 0; i + 1 < xs.size(); ++i) {
+            const bool ina = covers_cell(a, xs[i], ys[j], xs[i + 1], ys[j + 1]);
+            const bool inb = covers_cell(b, xs[i], ys[j], xs[i + 1], ys[j + 1]);
+            bool on = false;
+            switch (mode) {
+            case kRgnAnd: on = ina && inb; break;
+            case kRgnOr: on = ina || inb; break;
+            case kRgnXor: on = ina != inb; break;
+            case kRgnDiff: on = ina && !inb; break;
+            default: break;
+            }
+            if (on && run_start < 0) run_start = static_cast<int32_t>(i);
+            if (!on && run_start >= 0) {
+                append_run(xs[static_cast<size_t>(run_start)], ys[j], xs[i], ys[j + 1]);
+                run_start = -1;
+            }
+        }
+        if (run_start >= 0) {
+            append_run(xs[static_cast<size_t>(run_start)], ys[j], xs.back(), ys[j + 1]);
+        }
+    }
+    return out;
+}
+
+GdiRegionRects gdi_offset_region(const GdiRegionRects& region, int32_t dx, int32_t dy) {
+    GdiRegionRects out = region;
+    for (auto& r : out) {
+        r.left += dx; r.right += dx;
+        r.top += dy; r.bottom += dy;
+    }
+    return out;
+}
 
 uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -474,6 +576,63 @@ void GdiManager::set_viewport_org(uint64_t hdc, int32_t x, int32_t y) {
     }
 }
 
+bool GdiManager::select_clip_region(uint64_t hdc, const GdiRegionRects& region, int32_t mode) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return false;
+    if (mode < kRgnAnd || mode > kRgnCopy) return false;
+    auto& dc = *it->second;
+    const GdiRegionRects base = gdi_rect_region(
+        WinRect{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom});
+    GdiRegionRects incoming;
+    for (const auto& rect : region) {
+        auto normalized = gdi_rect_region(rect);
+        incoming.insert(incoming.end(), normalized.begin(), normalized.end());
+    }
+    GdiRegionRects result;
+    if (mode == kRgnCopy) {
+        result = incoming;
+    } else {
+        const GdiRegionRects current = dc.has_custom_clip ? dc.clip_region : base;
+        result = gdi_combine_regions(current, incoming, mode);
+    }
+    dc.clip_region = gdi_combine_regions(result, base, kRgnAnd);
+    dc.has_custom_clip = true;
+    return true;
+}
+
+bool GdiManager::reset_clip_region(uint64_t hdc) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return false;
+    it->second->has_custom_clip = false;
+    it->second->clip_region.clear();
+    return true;
+}
+
+bool GdiManager::offset_clip_region(uint64_t hdc, int32_t dx, int32_t dy) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return false;
+    auto& dc = *it->second;
+    const GdiRegionRects base = gdi_rect_region(
+        WinRect{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom});
+    if (!dc.has_custom_clip) {
+        dc.clip_region = base;
+        dc.has_custom_clip = true;
+    }
+    dc.clip_region = gdi_combine_regions(gdi_offset_region(dc.clip_region, dx, dy), base, kRgnAnd);
+    return true;
+}
+
+int32_t GdiManager::clip_region_type(uint64_t hdc) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it == dcs_.end() || !it->second) return kRgnError;
+    if (!it->second->has_custom_clip) return kRgnSimple;
+    return gdi_region_type(it->second->clip_region);
+}
+
 std::shared_ptr<GdiObject> GdiManager::resolve_dc_bitmap_locked(const GdiDc& dc) {
     auto it = objs_.find(dc.state.selected_bitmap);
     return (it != objs_.end() && it->second && it->second->kind == GdiObjKind::Bitmap) ? it->second : nullptr;
@@ -637,7 +796,7 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
         }
         for (int32_t col = 0; col < w; ++col) {
             const int32_t tx = dst_ox + col;
-            if (tx < 0 || tx >= dst_bmp->width || tx < clip.left || tx >= clip.right) continue;
+            if (tx < 0 || tx >= dst_bmp->width || !contains_pixel(clip, tx, ty)) continue;
             const uint32_t d = dst_row[tx];
             uint32_t s = 0;
             if (src_row && (sx + col) >= 0 && (sx + col) < src_bmp->width) {
@@ -704,7 +863,7 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
         for (int32_t col = 0; col < static_cast<int32_t>(w); ++col) {
             const int32_t dx = x_dst + ox + col;
             const int32_t sx = x_src + col;
-            if (dx < 0 || dx >= dst_bmp->width || dx < clip.left || dx >= clip.right ||
+            if (dx < 0 || dx >= dst_bmp->width || !contains_pixel(clip, dx, dy) ||
                 sx < 0 || sx >= sw) continue;
             const uint8_t* sp = srow + static_cast<size_t>(sx) * static_cast<size_t>(bytes_per_px);
             drow[dx] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
@@ -761,7 +920,9 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
     uint32_t text_color = 0;
     std::shared_ptr<GdiObject> bmp;
     int32_t ox = 0, oy = 0;
-    ClipBox clip{-0x3fffffff, -0x3fffffff, 0x3fffffff, 0x3fffffff};
+    ClipBox clip{};
+    clip.left = clip.top = -0x3fffffff;
+    clip.right = clip.bottom = 0x3fffffff;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto dit = dcs_.find(hdc);

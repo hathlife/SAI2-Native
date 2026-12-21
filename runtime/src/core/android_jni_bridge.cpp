@@ -93,6 +93,7 @@ struct InteractiveRuntimeState {
     bool nc_client_mode = false;
     int32_t nc_mouse_hit = 1;
     uint64_t nc_mouse_hwnd = 0;
+    int32_t nc_mouse_pointer_id = -1;
     bool caption_drag = false;
     int32_t caption_start_pointer_x = 0;
     int32_t caption_start_pointer_y = 0;
@@ -429,6 +430,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.nc_mouse_active = false;
     s.nc_client_mode = false;
     s.nc_mouse_hwnd = 0;
+    s.nc_mouse_pointer_id = -1;
 
     if (s.width == width && s.height == height && s.dib_va != 0) {
         return JNI_TRUE;
@@ -664,7 +666,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 if (pointer_id != s.close_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up) {
                     if (std::abs(gx - s.close_start_x) <= 24 && std::abs(gy_frame - s.close_start_y) <= 24) {
-                        wm.post_message_hwnd(s.close_target, recomp::gui::kWmClose, 0ULL, 0LL);
+                        // A real caption close goes through the system menu
+                        // command so the Guest can intercept SC_CLOSE.
+                        wm.post_message_hwnd(s.close_target, recomp::gui::kWmSysCommand,
+                                             static_cast<uint64_t>(recomp::gui::kScClose), 0LL);
                     }
                     s.close_armed = false;
                     s.close_pointer_id = -1;
@@ -693,18 +698,22 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     if (wm.get_window_rect(s.nc_mouse_hwnd, &current)) {
                         int32_t nx = s.caption_start_window_x + gx - s.caption_start_pointer_x;
                         int32_t ny = s.caption_start_window_y + gy_frame - s.caption_start_pointer_y;
-                        if (wm.get_parent(s.nc_mouse_hwnd) == 0) {
+                        const uint32_t style = static_cast<uint32_t>(
+                            wm.get_window_long_ptr_w(s.nc_mouse_hwnd, recomp::gui::kGwlStyle));
+                        if ((style & 0x40000000u /*WS_CHILD*/) == 0) {
                             const int32_t desk_w = wm.get_system_metrics(recomp::gui::kSmCxScreen);
                             const int32_t desk_h = wm.get_system_metrics(recomp::gui::kSmCyScreen);
                             const int32_t width = current.right - current.left;
-                            nx = std::clamp(nx, -(width - 96), std::max(0, desk_w - 96));
-                            ny = std::clamp(ny, 0, std::max(0, desk_h - 32));
+                            const int32_t height = current.bottom - current.top;
+                            recomp::gui::clamp_top_level_caption_position(
+                                width, height, desk_w, desk_h, nx, ny);
                         }
                         wm.move_window_async(s.nc_mouse_hwnd, nx, ny);
                     }
                 }
                 return JNI_TRUE;
             }
+            if (pointer_id != s.nc_mouse_pointer_id) return JNI_TRUE;
             const uint64_t capture = wm.get_capture();
             const bool captured_by_other = capture != 0 && capture != s.nc_mouse_hwnd;
             const bool normal_mouse = captured_by_other || s.nc_client_mode;
@@ -737,8 +746,30 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 }
                 s.nc_mouse_active = false;
                 s.nc_client_mode = false;
+                s.nc_mouse_pointer_id = -1;
+                s.nc_mouse_hit = 1;
+                s.nc_mouse_hwnd = 0;
             } else if (act == InputAction::Cancel) {
+                wm.set_cursor_pos(gx, gy_frame);
+                if (normal_mouse) {
+                    int32_t lx = 0, ly = 0;
+                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
+                        const int64_t lp = static_cast<int64_t>(
+                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                        wm.post_message_hwnd(capture_target, recomp::gui::kWmLButtonUp, 0ULL, lp);
+                    }
+                } else {
+                    wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcLButtonUp,
+                                         static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());
+                }
+                // Let Guest controls cancel any modal drag state and drop their
+                // capture after the synthetic release is consumed.
+                wm.post_message_hwnd(capture_target, recomp::gui::kWmCancelMode, 0ULL, 0LL);
                 s.nc_mouse_active = false;
+                s.nc_client_mode = false;
+                s.nc_mouse_pointer_id = -1;
+                s.nc_mouse_hit = 1;
+                s.nc_mouse_hwnd = 0;
             }
             return JNI_TRUE;
         }
@@ -798,6 +829,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     s.nc_client_mode = (hit_code == 6 || hit_code == 7);
                     s.nc_mouse_hit = hit_code;
                     s.nc_mouse_hwnd = nc_target;
+                    s.nc_mouse_pointer_id = pointer_id;
                 }
                 if (act == InputAction::Down || act == InputAction::HoverMove ||
                     act == InputAction::HoverEnter) {

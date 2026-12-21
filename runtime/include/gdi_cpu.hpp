@@ -32,6 +32,19 @@ inline constexpr int32_t kR2Not = 6;
 inline constexpr int32_t kBkTransparent = 1;
 inline constexpr int32_t kBkOpaque = 2;
 
+// Win32 region combine modes / return codes.
+inline constexpr int32_t kRgnAnd = 1;
+inline constexpr int32_t kRgnOr = 2;
+inline constexpr int32_t kRgnXor = 3;
+inline constexpr int32_t kRgnDiff = 4;
+inline constexpr int32_t kRgnCopy = 5;
+inline constexpr int32_t kRgnError = 0;
+inline constexpr int32_t kRgnNull = 1;
+inline constexpr int32_t kRgnSimple = 2;
+inline constexpr int32_t kRgnComplex = 3;
+
+using GdiRegionRects = std::vector<WinRect>;
+
 // Exact Win32 BITMAPINFOHEADER (40 bytes)
 struct BitmapInfoHeader {
     uint32_t biSize;
@@ -125,7 +138,17 @@ struct GdiDc {
     int32_t clip_top = -0x3fffffff;
     int32_t clip_right = 0x3fffffff;
     int32_t clip_bottom = 0x3fffffff;
+    // Optional Guest-selected clip region (SelectClipRgn/ExtSelectClipRgn) in
+    // surface coordinates. It is always intersected with the base bounds above.
+    bool has_custom_clip = false;
+    GdiRegionRects clip_region;
 };
+
+// Rectilinear region helpers (normalized, disjoint rectangle lists).
+GdiRegionRects gdi_rect_region(WinRect rect);
+GdiRegionRects gdi_combine_regions(const GdiRegionRects& a, const GdiRegionRects& b, int32_t mode);
+GdiRegionRects gdi_offset_region(const GdiRegionRects& region, int32_t dx, int32_t dy);
+int32_t gdi_region_type(const GdiRegionRects& region) noexcept;
 
 // Convert Win32 COLORREF (0x00BBGGRR) -> BGRA8 little-endian uint32_t (0xFFRRGGBB in mem: B, G, R, A)
 inline constexpr uint32_t colorref_to_bgra(uint32_t colorref) noexcept {
@@ -167,6 +190,10 @@ public:
     void set_bk_mode(uint64_t hdc, int32_t mode);
     void set_rop2(uint64_t hdc, int32_t rop2);
     void set_viewport_org(uint64_t hdc, int32_t x, int32_t y);
+    bool select_clip_region(uint64_t hdc, const GdiRegionRects& region, int32_t mode);
+    bool reset_clip_region(uint64_t hdc);
+    bool offset_clip_region(uint64_t hdc, int32_t dx, int32_t dy);
+    int32_t clip_region_type(uint64_t hdc) const;
 
     bool fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush);
     bool rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t right, int32_t bottom);

@@ -630,8 +630,15 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
     }
     if (size_changed) refresh_nonclient_metrics(hwnd);
     if (pos_changed && proc != 0) {
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(nx & 0xFFFF));
+        // WM_MOVE carries the upper-left corner of the CLIENT area, not the
+        // outer window frame. For child windows both values stay relative to
+        // the parent client origin, matching MoveWindow's coordinate space.
+        WinRect client{};
+        get_client_bounds(hwnd, &client);
+        const int32_t move_x = nx + client.left;
+        const int32_t move_y = ny + client.top;
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(move_x & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
     }
     if (size_changed && proc != 0) {
@@ -688,8 +695,12 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
     if (refresh_frame) refresh_nonclient_metrics(hwnd);
     if (pos_changed && proc != 0) {
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(nx & 0xFFFF));
+        WinRect client{};
+        get_client_bounds(hwnd, &client);
+        const int32_t move_x = nx + client.left;
+        const int32_t move_y = ny + client.top;
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(move_x & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
     }
     if (size_changed && proc != 0) {
@@ -706,6 +717,8 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
 
 bool WindowManager::move_window_async(uint64_t hwnd, int32_t x, int32_t y) {
     bool visible = false;
+    int32_t move_x = x;
+    int32_t move_y = y;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
@@ -713,12 +726,14 @@ bool WindowManager::move_window_async(uint64_t hwnd, int32_t x, int32_t y) {
         if (it->second->x == x && it->second->y == y) return true;
         it->second->x = x;
         it->second->y = y;
+        move_x = x + it->second->client_rect.left;
+        move_y = y + it->second->client_rect.top;
         it->second->needs_paint = it->second->needs_paint ||
             (it->second->visible && it->second->w > 0 && it->second->h > 0);
         visible = it->second->visible;
     }
-    const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(y & 0xFFFF) << 16) |
-                                             static_cast<uint32_t>(x & 0xFFFF));
+    const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
+                                             static_cast<uint32_t>(move_x & 0xFFFF));
     post_message_hwnd(hwnd, kWmMove, 0ULL, lp);
     if (visible) notify_compositor_unlocked();
     return true;
@@ -1072,6 +1087,14 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
     case kWmClose:
         destroy_window(hwnd);
         return 0;
+    case kWmCancelMode:
+        if (capture_hwnd_.load(std::memory_order_acquire) == hwnd) release_capture();
+        return 0;
+    case kWmSysCommand:
+        if ((static_cast<uint32_t>(wp) & 0xFFF0u) == kScClose) {
+            return send_message(hwnd, kWmClose, 0ULL, 0LL);
+        }
+        return 0;
     case kWmPaint:
         validate_rect(hwnd, nullptr);
         return 0;
@@ -1301,7 +1324,10 @@ uint64_t WindowManager::child_window_from_point_ex(uint64_t parent_hwnd, int32_t
             return child.hwnd;
         }
     }
-    return 0;
+    // Win32 only returns NULL when the point lies outside the parent client
+    // area. A point in exposed client space (or one whose only child candidates
+    // were skipped by uFlags) resolves to the parent window itself.
+    return parent_hwnd;
 }
 
 uint64_t WindowManager::get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const {
