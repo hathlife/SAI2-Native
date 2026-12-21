@@ -1787,8 +1787,11 @@ void u32_CreateWindowExW(CPUContext* c) {
     const int64_t create_param = static_cast<int64_t>(a12(c));
     if (x == static_cast<int32_t>(0x80000000u)) x = 0;
     if (y == static_cast<int32_t>(0x80000000u)) y = 0;
-    if (w <= 0 || w == static_cast<int32_t>(0x80000000u)) w = recomp::gui::WindowManager::instance().get_system_metrics(0);
-    if (h <= 0 || h == static_cast<int32_t>(0x80000000u)) h = recomp::gui::WindowManager::instance().get_system_metrics(1);
+    const bool zero_size_menu_capture = parent != 0 && style == 0x40000020u && w == 0 && h == 0;
+    if (!zero_size_menu_capture && (w <= 0 || w == static_cast<int32_t>(0x80000000u)))
+        w = recomp::gui::WindowManager::instance().get_system_metrics(0);
+    if (!zero_size_menu_capture && (h <= 0 || h == static_cast<int32_t>(0x80000000u)))
+        h = recomp::gui::WindowManager::instance().get_system_metrics(1);
 
     std::u16string cname;
     if ((cls_va >> 16) == 0) cname = recomp::io::utf8_to_utf16("#" + std::to_string(cls_va));
@@ -2177,6 +2180,22 @@ void u32_KillTimer(CPUContext* c) {
 }
 void u32_SetFocus(CPUContext* c) { note_api(1, "user32!SetFocus"); c->gpr[0] = recomp::gui::WindowManager::instance().set_focus(a1(c)); }
 void u32_GetFocus(CPUContext* c) { note_api(1, "user32!GetFocus"); c->gpr[0] = recomp::gui::WindowManager::instance().get_focus(); }
+void u32_WindowFromPoint(CPUContext* c) {
+    note_api(1, "user32!WindowFromPoint");
+    const int32_t x = static_cast<int32_t>(static_cast<uint32_t>(a1(c)));
+    const int32_t y = static_cast<int32_t>(static_cast<uint32_t>(a1(c) >> 32));
+    c->gpr[0] = recomp::gui::WindowManager::instance().window_from_point(x, y);
+}
+void u32_ChildWindowFromPointEx(CPUContext* c) {
+    note_api(1, "user32!ChildWindowFromPointEx");
+    auto& wm = recomp::gui::WindowManager::instance();
+    const int32_t lx = static_cast<int32_t>(static_cast<uint32_t>(a2(c)));
+    const int32_t ly = static_cast<int32_t>(static_cast<uint32_t>(a2(c) >> 32));
+    int32_t sx = lx, sy = ly;
+    if (a1(c) != 0) wm.client_to_screen_coords(a1(c), lx, ly, &sx, &sy);
+    const uint64_t hit = wm.window_from_point(sx, sy);
+    c->gpr[0] = (hit != 0 && (a1(c) == 0 || hit == a1(c) || wm.is_child(a1(c), hit))) ? hit : 0ULL;
+}
 void u32_SetCapture(CPUContext* c) { note_api(1, "user32!SetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().set_capture(a1(c)); }
 void u32_GetCapture(CPUContext* c) { note_api(1, "user32!GetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().get_capture(); }
 void u32_ReleaseCapture(CPUContext* c) { note_api(1, "user32!ReleaseCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().release_capture() ? 1ULL : 0ULL; }
@@ -4345,8 +4364,8 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "GetCursorPos", &u32_GetCursorPos);
         reg("user32.dll", "SetCursor", &u32_LoadCursorOrIcon);
         reg("user32.dll", "ClipCursor", &u32_ret_one);
-        reg("user32.dll", "WindowFromPoint", &u32_GetFocus);
-        reg("user32.dll", "ChildWindowFromPointEx", &u32_GetFocus);
+    reg("user32.dll", "WindowFromPoint", &u32_WindowFromPoint);
+    reg("user32.dll", "ChildWindowFromPointEx", &u32_ChildWindowFromPointEx);
         reg("user32.dll", "LoadCursorW", &u32_LoadCursorOrIcon);
         reg("user32.dll", "LoadIconW", &u32_LoadCursorOrIcon);
         reg("user32.dll", "GetKeyboardLayoutNameW", &u32_GetKeyboardLayoutNameW);

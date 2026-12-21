@@ -301,6 +301,7 @@ public:
     uint64_t get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const;
     int32_t get_dlg_ctrl_id(uint64_t hwnd) const;
     uint64_t hit_test_window(int32_t logical_x, int32_t logical_y) const;
+    uint64_t window_from_point(int32_t logical_x, int32_t logical_y) const;
     uint32_t get_window_owner_tid(uint64_t hwnd) const;
 
     void post_quit_message(int32_t exit_code);

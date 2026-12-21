@@ -75,8 +75,8 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->ex_style = ex_style;
         obj->x = x;
         obj->y = y;
-        obj->w = w > 0 ? w : 640;
-        obj->h = h > 0 ? h : 480;
+        obj->w = w >= 0 ? w : 640;
+        obj->h = h >= 0 ? h : 480;
         obj->client_rect = WinRect{0, 0, obj->w, obj->h};
         obj->visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
         obj->enabled = (style & 0x08000000u /*WS_DISABLED*/) == 0;
@@ -557,8 +557,8 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         size_changed = (win.w != w || win.h != h);
         win.x = x;
         win.y = y;
-        win.w = w > 0 ? w : 1;
-        win.h = h > 0 ? h : 1;
+        win.w = w >= 0 ? w : 1;
+        win.h = h >= 0 ? h : 1;
         nx = win.x;
         ny = win.y;
         nw = win.w;
@@ -607,8 +607,8 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             win.y = y;
         }
         if ((flags & kSwpNoSize) == 0) {
-            const int32_t cl_w = cx > 0 ? cx : 1;
-            const int32_t cl_h = cy > 0 ? cy : 1;
+            const int32_t cl_w = cx >= 0 ? cx : 1;
+            const int32_t cl_h = cy >= 0 ? cy : 1;
             size_changed = (win.w != cl_w || win.h != cl_h);
             win.w = cl_w;
             win.h = cl_h;
@@ -1107,6 +1107,18 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
     }
     const uint64_t focused = focus_hwnd_.load(std::memory_order_acquire);
     return (focused != 0 && is_window_enabled(focused)) ? focused : 0ULL;
+}
+
+uint64_t WindowManager::window_from_point(int32_t logical_x, int32_t logical_y) const {
+    const auto vis = get_visible_windows_in_z_order();
+    for (auto it = vis.rbegin(); it != vis.rend(); ++it) {
+        if (!it->enabled || it->clip_w <= 0 || it->clip_h <= 0) continue;
+        if (logical_x >= it->clip_x && logical_x < it->clip_x + it->clip_w &&
+            logical_y >= it->clip_y && logical_y < it->clip_y + it->clip_h) {
+            return it->hwnd;
+        }
+    }
+    return 0;
 }
 
 uint64_t WindowManager::get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const {
