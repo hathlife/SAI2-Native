@@ -184,7 +184,9 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
     // Real Windows notifies the parent after a child has been created. SFL uses
     // WM_PARENTNOTIFY to register dynamically created document/view windows and
     // to make their canvas visible. WS_EX_NOPARENTNOTIFY suppresses it.
-    if (parent_hwnd != 0 && (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
+    if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0 &&
+        (style & 0x80000000u /*WS_POPUP*/) == 0 &&
+        (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
         uint64_t parent_proc = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -213,6 +215,10 @@ uint64_t WindowManager::get_menu_handle(uint64_t hwnd) const {
 bool WindowManager::destroy_window(uint64_t hwnd) {
     std::vector<uint64_t> kids;
     uint64_t proc = 0;
+    uint64_t parent_hwnd = 0;
+    uint64_t child_id = 0;
+    uint32_t style = 0;
+    uint32_t ex_style = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
@@ -220,6 +226,29 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
         it->second->destroyed = true;
         kids = it->second->children;
         proc = it->second->wndproc_rip;
+        parent_hwnd = it->second->parent_hwnd;
+        child_id = it->second->hmenu;
+        style = it->second->style;
+        ex_style = it->second->ex_style;
+    }
+
+    // Windows sends WM_PARENTNOTIFY before a child is hidden/destroyed too.
+    // SFL relies on the matching WM_DESTROY notification to detach per-view
+    // paint state; skipping it leaves the parent painting a freed document.
+    if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0 &&
+        (style & 0x80000000u /*WS_POPUP*/) == 0 &&
+        (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
+        uint64_t parent_proc = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto pit = windows_.find(parent_hwnd);
+            if (pit != windows_.end() && pit->second) parent_proc = pit->second->wndproc_rip;
+        }
+        if (parent_proc != 0) {
+            const uint64_t wp = 0x0002u /*WM_DESTROY*/ | ((child_id & 0xFFFFu) << 16);
+            call_window_proc_w(parent_proc, parent_hwnd, 0x0210u /*WM_PARENTNOTIFY*/, wp,
+                               static_cast<int64_t>(hwnd));
+        }
     }
 
     // Win32 order: WM_DESTROY for the parent first, then recursively destroy

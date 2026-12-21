@@ -684,7 +684,25 @@ bool test_hit_testing_and_screen_rect_contracts() {
         0x00000001u /*WS_EX_NOPARENTNOTIFY*/, u"ContractPlainChild", u"NotifySuppressed",
         0x40000000u, 10, 10, 20, 20, parent, 0, 0x2345);
     const bool notify_suppressed_ok = notify_suppressed != 0 && g_parent_notify.count == 0;
-    ok &= create_notify_ok && notify_suppressed_ok;
+    g_parent_notify = {};
+    const bool destroy_notify_ok = wm.destroy_window(notify_child) &&
+                                   g_parent_notify.parent == parent &&
+                                   g_parent_notify.child == notify_child &&
+                                   g_parent_notify.event == 2u && g_parent_notify.id == 0x1234u &&
+                                   g_parent_notify.count == 1;
+    g_parent_notify = {};
+    wm.destroy_window(notify_suppressed);
+    const bool suppressed_destroy_ok = g_parent_notify.count == 0;
+    // Owned popups use WS_POPUP without WS_CHILD and are not child notifications.
+    g_parent_notify = {};
+    const uint64_t owned_popup = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"OwnedPopup", 0x80000000u, 10, 10, 20, 20, parent, 0, 0x3456);
+    const bool popup_create_suppressed = owned_popup != 0 && g_parent_notify.count == 0;
+    g_parent_notify = {};
+    wm.destroy_window(owned_popup);
+    const bool popup_destroy_suppressed = g_parent_notify.count == 0;
+    ok &= create_notify_ok && notify_suppressed_ok && destroy_notify_ok &&
+          suppressed_destroy_ok && popup_create_suppressed && popup_destroy_suppressed;
 
     // WindowFromPoint ignores capture, returns the true deepest topmost child,
     // and reports visible disabled windows. hit_test_window still honors capture.
@@ -796,8 +814,10 @@ bool test_hit_testing_and_screen_rect_contracts() {
     }
     wm.destroy_window(parent);
     wm.reset_for_tests();
-    std::printf("[PARENT-NOTIFY] create=%s noparentnotify_suppressed=%s\n",
-                create_notify_ok ? "true" : "false", notify_suppressed_ok ? "true" : "false");
+    std::printf("[PARENT-NOTIFY] create=%s destroy=%s noparentnotify_suppressed=%s popup_suppressed=%s\n",
+                create_notify_ok ? "true" : "false", destroy_notify_ok ? "true" : "false",
+                (notify_suppressed_ok && suppressed_destroy_ok) ? "true" : "false",
+                (popup_create_suppressed && popup_destroy_suppressed) ? "true" : "false");
     std::printf("[HIT-RECT] child_screen_rect_direct_child_flags_capture_disabled=%s\n", ok ? "true" : "false");
     std::printf("[WM-SIZE] SetWindowPos_MoveWindow_client_dims_not_outer=%s\n", size_ok ? "true" : "false");
     return ok;
