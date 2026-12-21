@@ -750,7 +750,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    protected open fun onMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float, timeMs: Long) {}
+    protected open fun onMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float, timeMs: Long) {
+        if (!RecompNativeBridge.loaded) return
+        if (RecompNativeBridge.nativeOnMouseWheel(vScroll, hScroll, x, y)) {
+            requestPresentFrame()
+        }
+    }
     protected open fun onMouseHover(x: Float, y: Float, timeMs: Long) {}
 
     @Deprecated("Platform Activity result hook until WP2.5 AndroidX ActivityResultContracts migration")

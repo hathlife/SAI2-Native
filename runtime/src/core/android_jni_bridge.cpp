@@ -718,6 +718,62 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     return dirty ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouseWheel(
+    JNIEnv* /*env*/, jclass /*cls*/, jfloat v_scroll, jfloat h_scroll, jfloat x, jfloat y) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.initialized || !s.dib_va || !s.sai2_boot_started) return JNI_FALSE;
+    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
+    const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+    if (gy_frame < recomp::os::kSai2HostMenuBarLogicalHeight) return JNI_FALSE;
+    const int32_t gy = static_cast<int32_t>(std::lround(
+        (y - static_cast<float>(recomp::os::kSai2HostMenuBarLogicalHeight * sc)) /
+        static_cast<float>(sc)));
+    auto& wm = recomp::gui::WindowManager::instance();
+    wm.set_cursor_pos(gx, gy);
+    const uint64_t hit = wm.hit_test_window(gx, gy);
+    if (hit == 0) return JNI_FALSE;
+    // SAI's custom scroll page is deliberately taller/wider than its viewport
+    // (e.g. Options -> Preference page 805x1202 inside an 822x560 viewport).
+    // Its WM_MOUSEWHEEL handler calls GetFocus() to find the scrolling body.
+    // Native Windows normally has that body focused after clicking in it;
+    // hover wheel input needs the same focus before the message is handled.
+    uint64_t scroll_owner = hit;
+    bool scrollable = false;
+    for (unsigned depth = 0; depth < 32u; ++depth) {
+        const uint64_t parent = wm.get_parent(scroll_owner);
+        if (parent == 0) break;
+        recomp::gui::WinRect child_rect{};
+        recomp::gui::WinRect parent_rect{};
+        if (wm.get_window_rect(scroll_owner, &child_rect) && wm.get_window_rect(parent, &parent_rect) &&
+            ((child_rect.bottom - child_rect.top) > (parent_rect.bottom - parent_rect.top) ||
+             (child_rect.right - child_rect.left) > (parent_rect.right - parent_rect.left))) {
+            scrollable = true;
+            break;
+        }
+        scroll_owner = parent;
+    }
+    const uint64_t target = scrollable ? scroll_owner : hit;
+    if (scrollable && wm.get_focus() != target) wm.set_focus(target);
+    // WM_MOUSEWHEEL carries screen coordinates in lParam and a signed delta in
+    // the high word of wParam (120 per wheel notch).
+    const int64_t lparam = static_cast<int64_t>(
+        (static_cast<uint32_t>(gy & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
+    bool posted = false;
+    if (std::fabs(static_cast<float>(v_scroll)) > 1e-4f) {
+        const int16_t delta = static_cast<int16_t>(std::lround(static_cast<float>(v_scroll) * 120.0f));
+        const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
+        posted |= wm.post_message_hwnd(target, recomp::gui::kWmMouseWheel, wparam, lparam);
+    }
+    if (std::fabs(static_cast<float>(h_scroll)) > 1e-4f) {
+        const int16_t delta = static_cast<int16_t>(std::lround(static_cast<float>(h_scroll) * 120.0f));
+        const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
+        posted |= wm.post_message_hwnd(target, recomp::gui::kWmMouseHWheel, wparam, lparam);
+    }
+    return posted ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnKeyEvent(
     JNIEnv* /*env*/, jclass /*cls*/, jint vk, jboolean down) {
     auto& s = rt();
