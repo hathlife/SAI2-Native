@@ -4,7 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -117,6 +119,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         if (RecompNativeBridge.loaded) {
             val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale)
             Log.i(TAG, "Init: $initSummary")
+            configureDisplayColorProfile()
             val sai2Pe = File(sai2InstallDir, "sai2.exe")
             if (sai2Pe.isFile) {
                 // Use bare soname so Android linker64 resolves librecomp_sai2.so directly from APK
@@ -238,6 +241,77 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             "Temp",
             "Windows/System32/spool/drivers/color",
         ).forEach { File(cRoot, it).mkdirs() }
+    }
+
+    /**
+     * Bind Android display color management to the Windows monitor-profile contract.
+     *
+     * sRGB is the default. Wide-gamut P3 is opt-in (SharedPreferences "display_color.wide_gamut"
+     * or launch extra "wide_color_gamut") and only taken when the display advertises a real
+     * ColorSpace.Rgb with ICC parametric transfer parameters. The Java-side window color mode
+     * and the native Surface data space are switched as one unit to prevent double color mapping.
+     */
+    private fun configureDisplayColorProfile() {
+        if (!RecompNativeBridge.loaded) return
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            this.display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+        val requestedWide = getSharedPreferences("display_color", MODE_PRIVATE)
+            .getBoolean("wide_gamut", false) ||
+            intent?.getBooleanExtra("wide_color_gamut", false) == true
+        val detectedWide = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && display.isWideColorGamut
+        val preferredWide = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            display.preferredWideGamutColorSpace as? ColorSpace.Rgb
+        } else {
+            null
+        }
+        var useWide = requestedWide && detectedWide && preferredWide != null &&
+            preferredWide.transferParameters != null
+        var rgb = if (useWide) preferredWide!! else ColorSpace.get(ColorSpace.Named.SRGB) as ColorSpace.Rgb
+        var transfer = rgb.transferParameters
+        if (transfer == null) {
+            useWide = false
+            rgb = ColorSpace.get(ColorSpace.Named.SRGB) as ColorSpace.Rgb
+            transfer = rgb.transferParameters
+        }
+        if (transfer == null) {
+            Log.w(TAG, "Display color profile: no ICC parametric transfer parameters available")
+            return
+        }
+        val params = doubleArrayOf(transfer.g, transfer.a, transfer.b, transfer.c, transfer.d, transfer.e, transfer.f)
+        var installed = RecompNativeBridge.nativeConfigureDisplayColorProfile(
+            useWide,
+            rgb.primaries,
+            rgb.whitePoint,
+            params,
+        )
+        if (installed.isEmpty() && useWide) {
+            Log.w(TAG, "Display color profile: P3 install failed, falling back to sRGB")
+            useWide = false
+            rgb = ColorSpace.get(ColorSpace.Named.SRGB) as ColorSpace.Rgb
+            transfer = rgb.transferParameters ?: return
+            installed = RecompNativeBridge.nativeConfigureDisplayColorProfile(
+                false,
+                rgb.primaries,
+                rgb.whitePoint,
+                doubleArrayOf(transfer.g, transfer.a, transfer.b, transfer.c, transfer.d, transfer.e, transfer.f),
+            )
+        }
+        if (installed.isNotEmpty()) {
+            window.colorMode = if (useWide) {
+                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+            } else {
+                ActivityInfo.COLOR_MODE_DEFAULT
+            }
+        }
+        Log.i(
+            TAG,
+            "Display color profile: requestedWide=$requestedWide detectedWide=$detectedWide " +
+                "activeWide=$useWide space=${rgb.name} windowColorMode=${window.colorMode} path=$installed",
+        )
     }
 
     private fun extractBundledAssetsIfPresent(assetPath: String, destDir: File) {

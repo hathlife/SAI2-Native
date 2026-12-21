@@ -3,8 +3,10 @@
 #include "guest_path.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 
 namespace recomp::gui {
 
@@ -1130,18 +1132,301 @@ bool gdi_skia_backend_available() noexcept {
 #endif
 }
 
-// ---------------- GDI32!GetICMProfileW + mscms.dll lightweight stubs ----------------
+// ---------------- Android display ICC provisioning + GetICMProfileW ----------------
 static constexpr char16_t kDefaultIcmProfilePath[] =
     u"C:\\Windows\\System32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
 
+namespace {
+
+struct ActiveDisplayColorProfile {
+    std::mutex mu;
+    std::string file_name = "sRGB Color Space Profile.icm";
+    std::u16string win_path = kDefaultIcmProfilePath;
+};
+
+ActiveDisplayColorProfile& active_display_color_profile() {
+    static ActiveDisplayColorProfile p;
+    return p;
+}
+
+void icc_put_u16(std::vector<uint8_t>& v, uint16_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x));
+}
+
+void icc_put_u32(std::vector<uint8_t>& v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x >> 24));
+    v.push_back(static_cast<uint8_t>(x >> 16));
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x));
+}
+
+void icc_put_u32_at(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    v[off + 0] = static_cast<uint8_t>(x >> 24);
+    v[off + 1] = static_cast<uint8_t>(x >> 16);
+    v[off + 2] = static_cast<uint8_t>(x >> 8);
+    v[off + 3] = static_cast<uint8_t>(x);
+}
+
+void icc_put_s15f16(std::vector<uint8_t>& v, double x) {
+    const double scaled = std::round(x * 65536.0);
+    const int64_t q = std::clamp<int64_t>(static_cast<int64_t>(scaled), INT32_MIN, INT32_MAX);
+    icc_put_u32(v, static_cast<uint32_t>(static_cast<int32_t>(q)));
+}
+
+void icc_pad4(std::vector<uint8_t>& v) {
+    while ((v.size() & 3u) != 0) v.push_back(0);
+}
+
+struct IccMat3 {
+    double m[3][3]{};
+};
+
+IccMat3 icc_mul(const IccMat3& a, const IccMat3& b) {
+    IccMat3 r{};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) r.m[i][j] += a.m[i][k] * b.m[k][j];
+    return r;
+}
+
+std::array<double, 3> icc_mul_xyz(const IccMat3& a, const std::array<double, 3>& v) {
+    return {a.m[0][0] * v[0] + a.m[0][1] * v[1] + a.m[0][2] * v[2],
+            a.m[1][0] * v[0] + a.m[1][1] * v[1] + a.m[1][2] * v[2],
+            a.m[2][0] * v[0] + a.m[2][1] * v[1] + a.m[2][2] * v[2]};
+}
+
+IccMat3 icc_inverse(const IccMat3& a) {
+    const double c00 = a.m[1][1] * a.m[2][2] - a.m[1][2] * a.m[2][1];
+    const double c01 = a.m[1][2] * a.m[2][0] - a.m[1][0] * a.m[2][2];
+    const double c02 = a.m[1][0] * a.m[2][1] - a.m[1][1] * a.m[2][0];
+    const double det = a.m[0][0] * c00 + a.m[0][1] * c01 + a.m[0][2] * c02;
+    IccMat3 r{};
+    if (std::abs(det) < 1e-18) return r;
+    const double inv = 1.0 / det;
+    r.m[0][0] = c00 * inv;
+    r.m[0][1] = (a.m[0][2] * a.m[2][1] - a.m[0][1] * a.m[2][2]) * inv;
+    r.m[0][2] = (a.m[0][1] * a.m[1][2] - a.m[0][2] * a.m[1][1]) * inv;
+    r.m[1][0] = c01 * inv;
+    r.m[1][1] = (a.m[0][0] * a.m[2][2] - a.m[0][2] * a.m[2][0]) * inv;
+    r.m[1][2] = (a.m[0][2] * a.m[1][0] - a.m[0][0] * a.m[1][2]) * inv;
+    r.m[2][0] = c02 * inv;
+    r.m[2][1] = (a.m[0][1] * a.m[2][0] - a.m[0][0] * a.m[2][1]) * inv;
+    r.m[2][2] = (a.m[0][0] * a.m[1][1] - a.m[0][1] * a.m[1][0]) * inv;
+    return r;
+}
+
+std::vector<uint8_t> icc_xyz_tag(double x, double y, double z) {
+    std::vector<uint8_t> d;
+    icc_put_u32(d, 0x58595A20u); // 'XYZ '
+    icc_put_u32(d, 0);
+    icc_put_s15f16(d, x);
+    icc_put_s15f16(d, y);
+    icc_put_s15f16(d, z);
+    return d;
+}
+
+std::vector<uint8_t> icc_text_description_v2(const std::string& text) {
+    std::vector<uint8_t> ascii(text.begin(), text.end());
+    ascii.push_back(0);
+    std::vector<uint8_t> d;
+    icc_put_u32(d, 0x64657363u); // 'desc'
+    icc_put_u32(d, 0);
+    icc_put_u32(d, static_cast<uint32_t>(ascii.size()));
+    d.insert(d.end(), ascii.begin(), ascii.end());
+    icc_pad4(d);
+    icc_put_u32(d, 0); // Unicode language code
+    icc_put_u32(d, 0); // Unicode count
+    icc_put_u16(d, 0); // ScriptCode code
+    d.push_back(0);    // ScriptCode count
+    d.insert(d.end(), 67, 0);
+    icc_pad4(d);
+    return d;
+}
+
+std::vector<uint8_t> icc_copyright_v2(const std::string& text) {
+    std::vector<uint8_t> d;
+    icc_put_u32(d, 0x74657874u); // 'text'
+    icc_put_u32(d, 0);
+    d.insert(d.end(), text.begin(), text.end());
+    d.push_back(0);
+    icc_pad4(d);
+    return d;
+}
+
+double icc_transfer_eotf(const DisplayRgbProfileParams& p, double x) {
+    x = std::clamp(x, 0.0, 1.0);
+    if (!p.parametric) return std::pow(x, p.gamma);
+    if (x >= p.d) return std::pow(p.a * x + p.b, p.gamma) + p.e;
+    return p.c * x + p.f;
+}
+
+std::vector<uint8_t> icc_curve_tag(const DisplayRgbProfileParams& p) {
+    constexpr uint32_t kN = 1024;
+    std::vector<uint8_t> d;
+    d.reserve(12 + kN * 2);
+    icc_put_u32(d, 0x63757276u); // 'curv'
+    icc_put_u32(d, 0);
+    icc_put_u32(d, kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+        const double x = static_cast<double>(i) / static_cast<double>(kN - 1);
+        const double y = std::clamp(icc_transfer_eotf(p, x), 0.0, 1.0);
+        icc_put_u16(d, static_cast<uint16_t>(std::lround(y * 65535.0)));
+    }
+    icc_pad4(d);
+    return d;
+}
+
+struct IccTagEntry {
+    uint32_t sig;
+    std::vector<uint8_t> data;
+};
+
+} // namespace
+
+bool build_display_rgb_icc_v2(const DisplayRgbProfileParams& params, const std::string& description,
+                              std::vector<uint8_t>& out_icc) {
+    for (int i = 0; i < 6; ++i) if (!std::isfinite(params.primaries[i])) return false;
+    for (int i = 0; i < 2; ++i) if (!std::isfinite(params.white_point[i])) return false;
+    if (params.primaries[1] <= 0.0 || params.primaries[3] <= 0.0 || params.primaries[5] <= 0.0 ||
+        params.white_point[1] <= 0.0 || !std::isfinite(params.gamma) || params.gamma <= 0.0) return false;
+    if (params.parametric) {
+        const double vals[] = {params.a, params.b, params.c, params.d, params.e, params.f};
+        for (double v : vals) if (!std::isfinite(v)) return false;
+    }
+
+    IccMat3 primaries_d65{};
+    for (int c = 0; c < 3; ++c) {
+        const double x = params.primaries[c * 2];
+        const double y = params.primaries[c * 2 + 1];
+        const double z = 1.0 - x - y;
+        primaries_d65.m[0][c] = x / y;
+        primaries_d65.m[1][c] = 1.0;
+        primaries_d65.m[2][c] = z / y;
+    }
+    const double wx = params.white_point[0];
+    const double wy = params.white_point[1];
+    const std::array<double, 3> src_white{wx / wy, 1.0, (1.0 - wx - wy) / wy};
+    const auto scale = icc_mul_xyz(icc_inverse(primaries_d65), src_white);
+    IccMat3 rgb_d65{};
+    for (int i = 0; i < 3; ++i)
+        for (int c = 0; c < 3; ++c) rgb_d65.m[i][c] = primaries_d65.m[i][c] * scale[c];
+
+    // ICC v2 PCS uses D50. Bradford-adapt the D65 RGB->XYZ matrix.
+    const std::array<double, 3> dst_white{63190.0 / 65536.0, 1.0, 54061.0 / 65536.0};
+    const IccMat3 bradford{{{0.8951, 0.2664, -0.1614},
+                            {-0.7502, 1.7135, 0.0367},
+                            {0.0389, -0.0685, 1.0296}}};
+    const auto cone_src = icc_mul_xyz(bradford, src_white);
+    const auto cone_dst = icc_mul_xyz(bradford, dst_white);
+    IccMat3 cone_scale{};
+    for (int i = 0; i < 3; ++i) cone_scale.m[i][i] = cone_dst[i] / cone_src[i];
+    const IccMat3 adapt = icc_mul(icc_mul(icc_inverse(bradford), cone_scale), bradford);
+    const IccMat3 rgb_d50 = icc_mul(adapt, rgb_d65);
+
+    std::vector<IccTagEntry> tags;
+    tags.push_back({0x64657363u, icc_text_description_v2(description)});       // desc
+    tags.push_back({0x63707274u, icc_copyright_v2("Public Domain")});          // cprt
+    tags.push_back({0x77747074u, icc_xyz_tag(dst_white[0], 1.0, dst_white[2])}); // wtpt
+    tags.push_back({0x7258595Au, icc_xyz_tag(rgb_d50.m[0][0], rgb_d50.m[1][0], rgb_d50.m[2][0])});
+    tags.push_back({0x6758595Au, icc_xyz_tag(rgb_d50.m[0][1], rgb_d50.m[1][1], rgb_d50.m[2][1])});
+    tags.push_back({0x6258595Au, icc_xyz_tag(rgb_d50.m[0][2], rgb_d50.m[1][2], rgb_d50.m[2][2])});
+    const auto curve = icc_curve_tag(params);
+    tags.push_back({0x72545243u, curve}); // rTRC
+    tags.push_back({0x67545243u, curve}); // gTRC
+    tags.push_back({0x62545243u, curve}); // bTRC
+    std::sort(tags.begin(), tags.end(),
+              [](const IccTagEntry& a, const IccTagEntry& b) { return a.sig < b.sig; });
+
+    std::vector<uint8_t> icc(128, 0);
+    icc_put_u32_at(icc, 4, 0x53414932u);   // preferred CMM 'SAI2'
+    icc_put_u32_at(icc, 8, 0x02100000u);   // ICC v2.1
+    icc_put_u32_at(icc, 12, 0x6D6E7472u);  // 'mntr'
+    icc_put_u32_at(icc, 16, 0x52474220u);  // 'RGB '
+    icc_put_u32_at(icc, 20, 0x58595A20u);  // 'XYZ '
+    auto put16_at = [&](size_t off, uint16_t val) {
+        icc[off] = static_cast<uint8_t>(val >> 8);
+        icc[off + 1] = static_cast<uint8_t>(val);
+    };
+    put16_at(24, 2026);
+    put16_at(26, 1);
+    put16_at(28, 1);
+    icc_put_u32_at(icc, 36, 0x61637370u);  // 'acsp'
+    icc_put_u32_at(icc, 40, 0x4D534654u);  // 'MSFT'
+    icc_put_u32_at(icc, 48, 0x53414932u);  // 'SAI2'
+    icc_put_u32_at(icc, 64, 1u);           // relative colorimetric intent
+    icc_put_u32_at(icc, 68, 63190u << 16); // D50 X, s15Fixed16
+    icc_put_u32_at(icc, 72, 1u << 16);     // D50 Y
+    icc_put_u32_at(icc, 76, 54061u << 16); // D50 Z
+    icc_put_u32_at(icc, 80, 0x52454350u);  // profile creator 'RECP'
+
+    icc_put_u32(icc, static_cast<uint32_t>(tags.size()));
+    const size_t table_off = icc.size();
+    for (const auto& t : tags) {
+        icc_put_u32(icc, t.sig);
+        icc_put_u32(icc, 0); // patched below
+        icc_put_u32(icc, static_cast<uint32_t>(t.data.size()));
+    }
+    for (size_t i = 0; i < tags.size(); ++i) {
+        icc_pad4(icc);
+        const size_t data_off = icc.size();
+        icc_put_u32_at(icc, table_off + i * 12u + 4u, static_cast<uint32_t>(data_off));
+        icc.insert(icc.end(), tags[i].data.begin(), tags[i].data.end());
+    }
+    icc_pad4(icc);
+    icc_put_u32_at(icc, 0, static_cast<uint32_t>(icc.size()));
+    out_icc = std::move(icc);
+    return true;
+}
+
+bool install_display_rgb_color_profile(const DisplayRgbProfileParams& params, const std::string& host_color_dir,
+                                       const std::string& file_name, const std::string& description,
+                                       std::string* out_win_path) {
+    if (host_color_dir.empty() || file_name.empty()) return false;
+    std::vector<uint8_t> icc;
+    if (!build_display_rgb_icc_v2(params, description, icc)) return false;
+    std::string host_path = host_color_dir;
+    if (host_path.back() != '/' && host_path.back() != '\\') host_path.push_back('/');
+    host_path += file_name;
+    std::ofstream out(host_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(icc.data()), static_cast<std::streamsize>(icc.size()));
+    out.flush();
+    if (!out.good()) return false;
+    out.close();
+
+    const std::string win_path = "C:\\Windows\\System32\\spool\\drivers\\color\\" + file_name;
+    auto& active = active_display_color_profile();
+    {
+        std::lock_guard<std::mutex> lk(active.mu);
+        active.file_name = file_name;
+        active.win_path.assign(win_path.begin(), win_path.end());
+    }
+    if (out_win_path) *out_win_path = win_path;
+    return true;
+}
+
+std::string active_display_color_profile_file_name() {
+    auto& active = active_display_color_profile();
+    std::lock_guard<std::mutex> lk(active.mu);
+    return active.file_name;
+}
+
+std::u16string active_display_color_profile_win_path() {
+    auto& active = active_display_color_profile();
+    std::lock_guard<std::mutex> lk(active.mu);
+    return active.win_path;
+}
+
 bool hle_GetICMProfileW(uint64_t /*hdc*/, uint32_t* inout_chars, char16_t* out_path) {
     if (!inout_chars) return false;
-    const uint32_t needed = static_cast<uint32_t>(sizeof(kDefaultIcmProfilePath) / sizeof(char16_t));
+    const std::u16string active_path = active_display_color_profile_win_path();
+    const uint32_t needed = static_cast<uint32_t>(active_path.size() + 1u);
     if (!out_path || *inout_chars < needed) {
         *inout_chars = needed;
         return false;
     }
-    std::memcpy(out_path, kDefaultIcmProfilePath, sizeof(kDefaultIcmProfilePath));
+    std::memcpy(out_path, active_path.c_str(), needed * sizeof(char16_t));
     *inout_chars = needed;
     return true;
 }
@@ -1157,12 +1442,13 @@ bool hle_mscms_CloseColorProfile(uint64_t hprofile) {
 
 bool hle_mscms_GetStandardColorSpaceProfileW(uint32_t /*id*/, char16_t* out_path, uint32_t* inout_bytes) {
     if (!inout_bytes) return false;
-    const uint32_t needed_bytes = static_cast<uint32_t>(sizeof(kDefaultIcmProfilePath));
+    const std::u16string active_path = active_display_color_profile_win_path();
+    const uint32_t needed_bytes = static_cast<uint32_t>((active_path.size() + 1u) * sizeof(char16_t));
     if (!out_path || *inout_bytes < needed_bytes) {
         *inout_bytes = needed_bytes;
         return false;
     }
-    std::memcpy(out_path, kDefaultIcmProfilePath, needed_bytes);
+    std::memcpy(out_path, active_path.c_str(), needed_bytes);
     *inout_bytes = needed_bytes;
     return true;
 }

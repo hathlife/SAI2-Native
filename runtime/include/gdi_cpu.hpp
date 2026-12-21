@@ -236,6 +236,35 @@ private:
     std::unordered_set<uint64_t> retired_surfaces_;        // old managed surface, waiting for DC refs to drop
 };
 
+// Android display RGB parameters used to synthesize the monitor ICC profile.
+struct DisplayRgbProfileParams {
+    float primaries[6]{};   // Rx,Ry,Gx,Gy,Bx,By
+    float white_point[2]{}; // Wx,Wy
+    double gamma = 2.2;
+    double a = 1.0;
+    double b = 0.0;
+    double c = 0.0;
+    double d = 0.0;
+    double e = 0.0;
+    double f = 0.0;
+    bool parametric = false;
+};
+
+// Builds a compact monitor-class ICC v2 RGB matrix/TRC profile from Android
+// ColorSpace.Rgb parameters (Bradford-adapted to the D50 PCS).
+bool build_display_rgb_icc_v2(const DisplayRgbProfileParams& params, const std::string& description,
+                              std::vector<uint8_t>& out_icc);
+
+// Generates the ICC into host_color_dir and makes it the active display profile
+// reported by gdi32!GetICMProfileW and WCS. Returns the virtual Windows path.
+bool install_display_rgb_color_profile(const DisplayRgbProfileParams& params, const std::string& host_color_dir,
+                                       const std::string& file_name, const std::string& description,
+                                       std::string* out_win_path = nullptr);
+
+// Active display profile accessors consumed by mscms/WCS HLE.
+std::string active_display_color_profile_file_name();
+std::u16string active_display_color_profile_win_path();
+
 // Lightweight GDI32!GetICMProfileW + mscms.dll stubs (WP2.2: SAI 2 color profile path queries)
 bool hle_GetICMProfileW(uint64_t hdc, uint32_t* inout_chars, char16_t* out_path);
 uint64_t hle_mscms_OpenColorProfileW(const void* profile_desc, uint32_t desired_access,

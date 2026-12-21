@@ -98,7 +98,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(ANDROID)
-    target_link_libraries(recomp_runtime_core PUBLIC android log dl)
+    target_link_libraries(recomp_runtime_core PUBLIC android nativewindow log dl)
     recomp_archive_and_strip_so(recomp_runtime_core STRIP_IN_PLACE "${RECOMP_STRIP_APK_SO}")
 elseif(UNIX)
     target_link_libraries(recomp_runtime_core PUBLIC pthread dl)

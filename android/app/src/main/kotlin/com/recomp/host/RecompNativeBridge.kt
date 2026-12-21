@@ -49,6 +49,14 @@ object RecompNativeBridge {
     external fun nativePresentToSurface(surface: Surface): Boolean
 
     @JvmStatic
+    external fun nativeConfigureDisplayColorProfile(
+        wideGamut: Boolean,
+        primaries: FloatArray,
+        whitePoint: FloatArray,
+        transfer: DoubleArray,
+    ): String
+
+    @JvmStatic
     external fun nativeOnPointerEvent(
         deviceId: Int,
         pointerId: Int,

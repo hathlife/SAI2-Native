@@ -2302,10 +2302,25 @@ void u32_EnumDisplayDevicesW(CPUContext* c) {
     const uint32_t dev_num = static_cast<uint32_t>(a2(c));
     auto* p = ptr_of<uint8_t>(a3(c));
     if (dev_num > 0 || !p) { c->gpr[0] = 0ULL; return; }
-    copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 4), 32, u"\\\\.\\DISPLAY1");
-    copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 68), 128, u"SAI2-Native Virtual Display");
-    uint32_t state = 0x05u; // DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE
-    std::memcpy(p + 324, &state, 4);
+    uint32_t cb = 0;
+    std::memcpy(&cb, p, 4);
+    if (cb < 840u) { c->gpr[0] = 0ULL; return; }
+    std::memset(p + 4, 0, 836u);
+    const char16_t* device = ptr_of<const char16_t>(a1(c));
+    const bool monitor_branch = device != nullptr && device[0] != 0;
+    if (monitor_branch) {
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 4), 32, u"\\\\.\\DISPLAY1\\Monitor0");
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 68), 128, u"SAI2-Native Color Managed Monitor");
+        uint32_t state = 0x03u; // attached/active monitor required by the WCS monitor branch.
+        std::memcpy(p + 324, &state, 4);
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 328), 128, u"MONITOR\\SAI2NAT\\SAI2CM01");
+    } else {
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 4), 32, u"\\\\.\\DISPLAY1");
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 68), 128, u"SAI2-Native Virtual Display");
+        uint32_t state = 0x05u; // DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE
+        std::memcpy(p + 324, &state, 4);
+        copy_u16_to_guest(reinterpret_cast<char16_t*>(p + 328), 128, u"DISPLAY\\SAI2NAT\\SAI2VIRT0");
+    }
     c->gpr[0] = 1ULL;
 }
 void u32_GetWindowThreadProcessId(CPUContext* c) {
@@ -3718,6 +3733,27 @@ void mscms_GetColorDirectoryW(CPUContext* c) {
     c->gpr[0] = 1ULL;
 }
 
+void mscms_WcsGetUsePerUserProfiles(CPUContext* c) {
+    note_api(3, "mscms!WcsGetUsePerUserProfiles");
+    if (a3(c)) *ptr_of<int32_t>(a3(c)) = 0;
+    c->gpr[0] = 1ULL;
+}
+
+void mscms_WcsGetDefaultColorProfile(CPUContext* c) {
+    note_api(3, "mscms!WcsGetDefaultColorProfile");
+    auto* dst = ptr_of<char16_t>(a7(c));
+    const uint32_t cap = static_cast<uint32_t>(a6(c));
+    const std::u16string name = recomp::io::utf8_to_utf16(recomp::gui::active_display_color_profile_file_name());
+    const uint32_t needed = static_cast<uint32_t>(name.size() + 1u);
+    if (!dst || cap < needed) {
+        hle_SetLastError(122u /*ERROR_INSUFFICIENT_BUFFER*/);
+        c->gpr[0] = 0ULL;
+        return;
+    }
+    copy_u16_to_guest(dst, cap, name);
+    c->gpr[0] = 1ULL;
+}
+
 void rpc_UuidCreate(CPUContext* c) {
     note_api(3, "rpcrt4!UuidCreate");
     if (a1(c)) {
@@ -4181,6 +4217,8 @@ void register_sai2_win32_iat_hle() {
 
         mm.register_hle_module("mscms.dll");
         reg("mscms.dll", "GetColorDirectoryW", &mscms_GetColorDirectoryW);
+        reg("mscms.dll", "WcsGetUsePerUserProfiles", &mscms_WcsGetUsePerUserProfiles);
+        reg("mscms.dll", "WcsGetDefaultColorProfile", &mscms_WcsGetDefaultColorProfile);
 
         mm.register_hle_module("rpcrt4.dll");
         reg("rpcrt4.dll", "UuidCreate", &rpc_UuidCreate);

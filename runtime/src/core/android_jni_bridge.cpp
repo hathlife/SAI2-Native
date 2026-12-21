@@ -31,6 +31,7 @@
 #include "wintab_hle.hpp"
 
 #include <android/log.h>
+#include <android/data_space.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -57,6 +58,7 @@ extern thread_local recomp::CPUContext* t_current_ctx;
 namespace {
 
 constexpr uint32_t kSai2DemoMagic = 0x3156544Eu; // "NTV1" compact canvas snapshot header
+std::atomic<int32_t> g_present_data_space{ADATASPACE_SRGB};
 
 struct CanvasPaperRect {
     int32_t x = 0;
@@ -499,6 +501,12 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         ANativeWindow_release(win);
         return JNI_FALSE;
     }
+    if (ANativeWindow_setBuffersDataSpace(win, g_present_data_space.load(std::memory_order_relaxed)) != 0) {
+        LOGW("nativePresentToSurface: ANativeWindow_setBuffersDataSpace failed (dataSpace=0x%x)",
+             g_present_data_space.load(std::memory_order_relaxed));
+        ANativeWindow_release(win);
+        return JNI_FALSE;
+    }
 
     ANativeWindow_Buffer out_buf{};
     if (ANativeWindow_lock(win, &out_buf, nullptr) != 0 || !out_buf.bits) {
@@ -589,6 +597,55 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     ANativeWindow_release(win);
     s.present_count++;
     return JNI_TRUE;
+}
+
+JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeConfigureDisplayColorProfile(
+    JNIEnv* env, jclass /*cls*/, jboolean wide_gamut, jfloatArray j_primaries, jfloatArray j_white_point,
+    jdoubleArray j_transfer) {
+    if (!j_primaries || !j_white_point || !j_transfer ||
+        env->GetArrayLength(j_primaries) != 6 || env->GetArrayLength(j_white_point) != 2 ||
+        env->GetArrayLength(j_transfer) != 7) {
+        return env->NewStringUTF("");
+    }
+    jfloat primaries[6]{};
+    jfloat white[2]{};
+    jdouble transfer[7]{};
+    env->GetFloatArrayRegion(j_primaries, 0, 6, primaries);
+    env->GetFloatArrayRegion(j_white_point, 0, 2, white);
+    env->GetDoubleArrayRegion(j_transfer, 0, 7, transfer);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return env->NewStringUTF("");
+    }
+    recomp::gui::DisplayRgbProfileParams params{};
+    std::memcpy(params.primaries, primaries, sizeof(primaries));
+    std::memcpy(params.white_point, white, sizeof(white));
+    params.gamma = transfer[0];
+    params.a = transfer[1];
+    params.b = transfer[2];
+    params.c = transfer[3];
+    params.d = transfer[4];
+    params.e = transfer[5];
+    params.f = transfer[6];
+    params.parametric = true;
+
+    const bool wide = wide_gamut != 0;
+    const std::string file_name = wide ? "Android_Display_P3.icm" : "Android_Display_sRGB.icm";
+    const std::string description = wide ? "Android Display P3" : "Android Display sRGB";
+    const std::string color_dir =
+        recomp::os::get_c_drive_root() + "/Windows/System32/spool/drivers/color";
+    std::string win_path;
+    const bool ok = recomp::gui::install_display_rgb_color_profile(
+        params, color_dir, file_name, description, &win_path);
+    if (!ok) {
+        LOGW("Display color profile install failed: dir='%s' file='%s'", color_dir.c_str(), file_name.c_str());
+        return env->NewStringUTF("");
+    }
+    g_present_data_space.store(wide ? ADATASPACE_DISPLAY_P3 : ADATASPACE_SRGB, std::memory_order_relaxed);
+    LOGI("Display color profile installed: path='%s' dataSpace=0x%x param(g=%.6f a=%.6f b=%.6f c=%.6f d=%.6f e=%.6f f=%.6f)",
+         win_path.c_str(), g_present_data_space.load(std::memory_order_relaxed),
+         params.gamma, params.a, params.b, params.c, params.d, params.e, params.f);
+    return env->NewStringUTF(win_path.c_str());
 }
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPointerEvent(

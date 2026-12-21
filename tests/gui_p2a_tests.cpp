@@ -1068,6 +1068,76 @@ bool test_wp22_gdi() {
     const uint64_t hprof = hle_mscms_OpenColorProfileW(nullptr, 0, 0, 0);
     ok &= (hprof != 0 && (hprof >> recomp::kGuestVaBits) == 0 && hle_mscms_CloseColorProfile(hprof));
 
+    // 5. Real ICC v2 synthesis from Android ColorSpace.Rgb sRGB parameters.
+    DisplayRgbProfileParams icc_params{};
+    const float srgb_primaries[6] = {0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f};
+    const float srgb_white[2] = {0.3127f, 0.3290f};
+    std::memcpy(icc_params.primaries, srgb_primaries, sizeof(srgb_primaries));
+    std::memcpy(icc_params.white_point, srgb_white, sizeof(srgb_white));
+    icc_params.gamma = 2.4;
+    icc_params.a = 1.0 / 1.055;
+    icc_params.b = 0.055 / 1.055;
+    icc_params.c = 1.0 / 12.92;
+    icc_params.d = 0.04045;
+    icc_params.parametric = true;
+    std::vector<uint8_t> icc;
+    bool icc_ok = build_display_rgb_icc_v2(icc_params, "Android Display sRGB", icc);
+    auto icc_be32 = [&](size_t off) -> uint32_t {
+        return (static_cast<uint32_t>(icc[off]) << 24) | (static_cast<uint32_t>(icc[off + 1]) << 16) |
+               (static_cast<uint32_t>(icc[off + 2]) << 8) | static_cast<uint32_t>(icc[off + 3]);
+    };
+    icc_ok &= icc.size() > 240 && icc_be32(0) == icc.size();
+    icc_ok &= icc_be32(8) == 0x02100000u && icc_be32(12) == 0x6D6E7472u;
+    icc_ok &= icc_be32(16) == 0x52474220u && icc_be32(20) == 0x58595A20u && icc_be32(36) == 0x61637370u;
+    const uint32_t tag_count = icc_be32(128);
+    icc_ok &= tag_count == 9;
+    auto icc_tag_off = [&](uint32_t sig) -> size_t {
+        for (uint32_t i = 0; i < tag_count; ++i) {
+            const size_t e = 132 + static_cast<size_t>(i) * 12;
+            if (icc_be32(e) == sig) return icc_be32(e + 4);
+        }
+        return 0;
+    };
+    double col_sum[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t sigs[3] = {0x7258595Au, 0x6758595Au, 0x6258595Au};
+        const size_t off = icc_tag_off(sigs[i]);
+        icc_ok &= off != 0 && off + 20 <= icc.size() && icc_be32(off) == 0x58595A20u;
+        if (off != 0 && off + 20 <= icc.size()) {
+            for (int c = 0; c < 3; ++c) {
+                col_sum[c] += static_cast<double>(static_cast<int32_t>(icc_be32(off + 8 + c * 4))) / 65536.0;
+            }
+        }
+    }
+    icc_ok &= std::abs(col_sum[0] - 0.96420288) < 0.001 && std::abs(col_sum[1] - 1.0) < 0.001 &&
+              std::abs(col_sum[2] - 0.82490540) < 0.001;
+    const size_t trc_off = icc_tag_off(0x72545243u);
+    icc_ok &= trc_off != 0 && trc_off + 2060 <= icc.size() && icc_be32(trc_off) == 0x63757276u;
+    if (trc_off != 0 && trc_off + 2060 <= icc.size()) {
+        icc_ok &= icc_be32(trc_off + 8) == 1024;
+        icc_ok &= ((icc[trc_off + 12] << 8) | icc[trc_off + 13]) == 0;
+        icc_ok &= ((icc[trc_off + 2058] << 8) | icc[trc_off + 2059]) == 65535;
+    }
+    std::printf("[ICC-V2] bytes=%zu tags=%u d50_sum=(%.6f,%.6f,%.6f) ok=%s\n", icc.size(), tag_count,
+                col_sum[0], col_sum[1], col_sum[2], icc_ok ? "true" : "false");
+    ok &= icc_ok;
+#if defined(__ANDROID__)
+    std::string installed_icc_path;
+    const bool install_ok = install_display_rgb_color_profile(
+        icc_params, "/data/local/tmp/sai2_reg_tests", "android_display_srgb_test.icm", "Android Display sRGB",
+        &installed_icc_path);
+    char16_t active_icm[160]{};
+    uint32_t active_icm_chars = 160;
+    const bool active_read_ok = install_ok && hle_GetICMProfileW(dc_td, &active_icm_chars, active_icm);
+    std::string active_icm_ascii;
+    for (size_t i = 0; i < 160 && active_icm[i]; ++i) active_icm_ascii.push_back(static_cast<char>(active_icm[i]));
+    const bool active_path_ok = active_read_ok && active_icm_ascii == installed_icc_path &&
+                                active_display_color_profile_file_name() == "android_display_srgb_test.icm";
+    std::printf("[ICC-INSTALL] path='%s' active_path_ok=%s\n", installed_icc_path.c_str(),
+                active_path_ok ? "true" : "false");
+    ok &= active_path_ok;
+#endif
+
     std::printf("[WP2.2-GDI] td_va=0x%llx bu_va=0x%llx low39_ok=%d rowflip_ok=%d rect1px_xor_ok=%d ok=%s\n",
                 static_cast<unsigned long long>(td_bits_va),
                 static_cast<unsigned long long>(bu_bits_va),
