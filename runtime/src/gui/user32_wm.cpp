@@ -181,6 +181,22 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         destroy_window(hwnd);
         return 0;
     }
+    // Real Windows notifies the parent after a child has been created. SFL uses
+    // WM_PARENTNOTIFY to register dynamically created document/view windows and
+    // to make their canvas visible. WS_EX_NOPARENTNOTIFY suppresses it.
+    if (parent_hwnd != 0 && (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
+        uint64_t parent_proc = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto pit = windows_.find(parent_hwnd);
+            if (pit != windows_.end() && pit->second) parent_proc = pit->second->wndproc_rip;
+        }
+        if (parent_proc != 0) {
+            const uint64_t wp = 0x0001u /*WM_CREATE*/ | ((hmenu & 0xFFFFu) << 16);
+            call_window_proc_w(parent_proc, parent_hwnd, 0x0210u /*WM_PARENTNOTIFY*/, wp,
+                               static_cast<int64_t>(hwnd));
+        }
+    }
     if ((style & 0x10000000u) != 0 && actual_w > 0 && actual_h > 0) {
         request_nonclient_paint(hwnd, true);
         notify_compositor_unlocked();

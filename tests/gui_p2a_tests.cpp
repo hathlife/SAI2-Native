@@ -561,6 +561,15 @@ struct SizeCapture {
 };
 SizeCapture g_size_capture;
 
+struct ParentNotifyCapture {
+    uint64_t parent = 0;
+    uint64_t child = 0;
+    uint32_t event = 0;
+    uint32_t id = 0;
+    int32_t count = 0;
+};
+ParentNotifyCapture g_parent_notify;
+
 int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
     if (msg == kWmMove) {
         g_move_capture.hwnd = hwnd;
@@ -573,6 +582,13 @@ int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t l
         g_size_capture.cx = static_cast<int32_t>(static_cast<uint16_t>(lp & 0xFFFF));
         g_size_capture.cy = static_cast<int32_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
         ++g_size_capture.count;
+    }
+    if (msg == 0x0210u /*WM_PARENTNOTIFY*/) {
+        g_parent_notify.parent = hwnd;
+        g_parent_notify.child = static_cast<uint64_t>(lp);
+        g_parent_notify.event = static_cast<uint32_t>(wp & 0xFFFFu);
+        g_parent_notify.id = static_cast<uint32_t>((wp >> 16) & 0xFFFFu);
+        ++g_parent_notify.count;
     }
     if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
         auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
@@ -653,6 +669,22 @@ bool test_hit_testing_and_screen_rect_contracts() {
     const uint64_t empty_child = wm.create_window_ex_w(
         0, u"ContractPlainChild", u"EmptyChild", 0x50000000u, 0, 0, 0, 0, parent);
     ok &= wm.child_window_from_point_ex(parent, 0, 0, kCwpAll) == parent;
+
+    // Child creation sends WM_PARENTNOTIFY with the child HWND in lParam and
+    // WM_CREATE|menu-id in wParam. This is how SFL registers document viewers.
+    g_parent_notify = {};
+    const uint64_t notify_child = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"NotifyChild", 0x40000000u, 10, 10, 20, 20, parent, 0, 0x1234);
+    const bool create_notify_ok = notify_child != 0 && g_parent_notify.parent == parent &&
+                                  g_parent_notify.child == notify_child &&
+                                  g_parent_notify.event == 1u && g_parent_notify.id == 0x1234u &&
+                                  g_parent_notify.count == 1;
+    g_parent_notify = {};
+    const uint64_t notify_suppressed = wm.create_window_ex_w(
+        0x00000001u /*WS_EX_NOPARENTNOTIFY*/, u"ContractPlainChild", u"NotifySuppressed",
+        0x40000000u, 10, 10, 20, 20, parent, 0, 0x2345);
+    const bool notify_suppressed_ok = notify_suppressed != 0 && g_parent_notify.count == 0;
+    ok &= create_notify_ok && notify_suppressed_ok;
 
     // WindowFromPoint ignores capture, returns the true deepest topmost child,
     // and reports visible disabled windows. hit_test_window still honors capture.
@@ -764,6 +796,8 @@ bool test_hit_testing_and_screen_rect_contracts() {
     }
     wm.destroy_window(parent);
     wm.reset_for_tests();
+    std::printf("[PARENT-NOTIFY] create=%s noparentnotify_suppressed=%s\n",
+                create_notify_ok ? "true" : "false", notify_suppressed_ok ? "true" : "false");
     std::printf("[HIT-RECT] child_screen_rect_direct_child_flags_capture_disabled=%s\n", ok ? "true" : "false");
     std::printf("[WM-SIZE] SetWindowPos_MoveWindow_client_dims_not_outer=%s\n", size_ok ? "true" : "false");
     return ok;
