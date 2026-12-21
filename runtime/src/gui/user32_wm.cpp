@@ -644,6 +644,25 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     return true;
 }
 
+bool WindowManager::move_window_async(uint64_t hwnd, int32_t x, int32_t y) {
+    bool visible = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second || it->second->destroyed) return false;
+        if (it->second->x == x && it->second->y == y) return true;
+        it->second->x = x;
+        it->second->y = y;
+        it->second->needs_paint = it->second->needs_paint || it->second->visible;
+        visible = it->second->visible;
+    }
+    const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(y & 0xFFFF) << 16) |
+                                             static_cast<uint32_t>(x & 0xFFFF));
+    post_message_hwnd(hwnd, kWmMove, 0ULL, lp);
+    if (visible) notify_compositor_unlocked();
+    return true;
+}
+
 uint64_t WindowManager::get_parent(uint64_t hwnd) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
@@ -1111,7 +1130,8 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
 uint64_t WindowManager::window_from_point(int32_t logical_x, int32_t logical_y) const {
     const auto vis = get_visible_windows_in_z_order();
     for (auto it = vis.rbegin(); it != vis.rend(); ++it) {
-        if (!it->enabled || it->clip_w <= 0 || it->clip_h <= 0) continue;
+        // WindowFromPoint reports visible disabled windows too.
+        if (it->clip_w <= 0 || it->clip_h <= 0) continue;
         if (logical_x >= it->clip_x && logical_x < it->clip_x + it->clip_w &&
             logical_y >= it->clip_y && logical_y < it->clip_y + it->clip_h) {
             return it->hwnd;

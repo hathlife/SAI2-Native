@@ -688,10 +688,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 } else if (act == InputAction::Move || act == InputAction::HoverMove) {
                     recomp::gui::WinRect current{};
                     if (wm.get_window_rect(s.nc_mouse_hwnd, &current)) {
-                        wm.set_window_pos(s.nc_mouse_hwnd,
-                                          s.caption_start_window_x + gx - s.caption_start_pointer_x,
-                                          s.caption_start_window_y + gy_frame - s.caption_start_pointer_y,
-                                          0, 0, 0x0001u | 0x0004u /*NOSIZE|NOZORDER*/);
+                        wm.move_window_async(s.nc_mouse_hwnd,
+                                             s.caption_start_window_x + gx - s.caption_start_pointer_x,
+                                             s.caption_start_window_y + gy_frame - s.caption_start_pointer_y);
                     }
                 }
                 return JNI_TRUE;

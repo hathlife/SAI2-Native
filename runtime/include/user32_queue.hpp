@@ -244,6 +244,9 @@ public:
     bool client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t cy, int32_t* out_x, int32_t* out_y) const;
     bool move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint);
     bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags);
+    // UI-thread-safe position update: changes only geometry and queues WM_MOVE
+    // for the owning Guest thread (never executes Guest WndProc synchronously).
+    bool move_window_async(uint64_t hwnd, int32_t x, int32_t y);
     uint64_t get_parent(uint64_t hwnd) const;
     uint64_t get_ancestor(uint64_t hwnd, uint32_t flags) const;
     uint64_t set_parent(uint64_t hwnd, uint64_t new_parent);
