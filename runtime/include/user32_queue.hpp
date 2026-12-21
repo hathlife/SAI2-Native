@@ -21,6 +21,9 @@ extern uint32_t current_guest_tid() noexcept;
 
 namespace recomp::gui {
 
+// HWND whose window procedure is currently executing on this Guest thread.
+uint64_t current_window_context() noexcept;
+
 // Core Win32 WM_* message constants
 inline constexpr uint32_t kWmNull = 0x0000u;
 inline constexpr uint32_t kWmCreate = 0x0001u;
@@ -149,6 +152,7 @@ struct WindowObject {
     uint64_t hmenu = 0; // Win32 HMENU attached by CreateWindowExW (provisional menu POC)
     std::vector<uint8_t> extra_bytes;
     bool visible = false;
+    bool enabled = true;
     bool destroyed = false;
     bool needs_paint = false;
     WinRect dirty_rect{0, 0, 0, 0};
@@ -239,6 +243,7 @@ public:
         int32_t screen_y = 0;
         int32_t w = 0;
         int32_t h = 0;
+        bool enabled = true;
     };
     std::vector<VisibleWindowSnap> get_visible_windows_in_z_order() const;
     bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
@@ -264,6 +269,8 @@ public:
     uint64_t set_capture(uint64_t hwnd);
     bool release_capture();
     uint64_t get_capture() const noexcept { return capture_hwnd_.load(std::memory_order_acquire); }
+    bool enable_window(uint64_t hwnd, bool enable);
+    bool is_window_enabled(uint64_t hwnd) const;
     uint64_t get_dlg_item(uint64_t parent_hwnd, int32_t control_id) const;
     int32_t get_dlg_ctrl_id(uint64_t hwnd) const;
     uint64_t hit_test_window(int32_t logical_x, int32_t logical_y) const;
@@ -446,7 +453,17 @@ public:
 
     int64_t dispatch_message(const WinMsg64& msg) {
         if (msg.hwnd == 0) return 0;
-        return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        const int64_t result = dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+        // Like Win32, mouse capture lives through the button-up handler and is
+        // automatically released only after it returns. Releasing before the
+        // queued Up is consumed leaves SAI's custom controls half-pressed.
+        if (msg.message == kWmLButtonUp || msg.message == kWmRButtonUp || msg.message == kWmMButtonUp) {
+            uint64_t expected = msg.hwnd;
+            if (capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel)) {
+                post_message_hwnd(msg.hwnd, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+            }
+        }
+        return result;
     }
 
     int64_t dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp);

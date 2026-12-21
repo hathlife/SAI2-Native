@@ -34,19 +34,55 @@ int win_protect_to_posix(uint32_t prot) noexcept {
 }
 #endif
 
-// P0 low-39-bit bump/free-list fallback arena (replaced by mimalloc v2 with
-// mi_option_disallow_os_alloc=1 once third_party/mimalloc is populated in WP1.2).
+// Low-39-bit arena. The front grows as a bump allocator; freed blocks enter an
+// address-ordered coalescing free list and are reused by hle_malloc.
 std::mutex g_heap_mu;
 uint8_t* g_arena_base = nullptr;
 size_t g_arena_size = 0;
 size_t g_arena_cursor = 0;
 
-struct AllocHeader {
-    size_t size;
+struct alignas(16) AllocHeader {
+    size_t size;          // requested payload bytes
     size_t magic;
+    size_t block_size;    // complete block, including this header
+    AllocHeader* next_free;
+    size_t reserved;
 };
 
 constexpr size_t kAllocMagic = 0x5245434F4D504850ULL;
+constexpr size_t kFreeMagic = 0x5245434F4D504652ULL;
+static_assert(sizeof(AllocHeader) % 16 == 0);
+AllocHeader* g_free_head = nullptr;
+
+void insert_free_locked(AllocHeader* block) {
+    AllocHeader** link = &g_free_head;
+    while (*link && reinterpret_cast<uintptr_t>(*link) < reinterpret_cast<uintptr_t>(block))
+        link = &(*link)->next_free;
+    block->next_free = *link;
+    *link = block;
+}
+
+void release_block_locked(AllocHeader* block) {
+    block->magic = kFreeMagic;
+    block->size = 0;
+    AllocHeader** link = &g_free_head;
+    AllocHeader* previous = nullptr;
+    while (*link && reinterpret_cast<uintptr_t>(*link) < reinterpret_cast<uintptr_t>(block)) {
+        previous = *link;
+        link = &(*link)->next_free;
+    }
+    block->next_free = *link;
+    *link = block;
+    AllocHeader* next = block->next_free;
+    if (next && reinterpret_cast<uintptr_t>(block) + block->block_size == reinterpret_cast<uintptr_t>(next)) {
+        block->block_size += next->block_size;
+        block->next_free = next->next_free;
+    }
+    if (previous && reinterpret_cast<uintptr_t>(previous) + previous->block_size == reinterpret_cast<uintptr_t>(block)) {
+        previous->block_size += block->block_size;
+        previous->next_free = block->next_free;
+    }
+}
 
 } // namespace
 
@@ -260,23 +296,57 @@ bool init_guest_heap(size_t arena_bytes) noexcept {
     g_arena_base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
     g_arena_size = static_cast<size_t>(GuestVmaManager::align_up(arena_bytes, kWinAllocGranularity));
     g_arena_cursor = 0;
+    g_free_head = nullptr;
     return true;
 }
 
 void* hle_malloc(size_t bytes) noexcept {
     if (bytes == 0) bytes = 16;
+    if (bytes > static_cast<size_t>(-1) - sizeof(AllocHeader) - 15u) return nullptr;
     if (!g_arena_base && !init_guest_heap()) return nullptr;
     std::lock_guard<std::mutex> lk(g_heap_mu);
-    const size_t total = (sizeof(AllocHeader) + bytes + 15u) & ~15u;
-    if (g_arena_cursor + total > g_arena_size) return nullptr;
+    const size_t payload = (bytes + 15u) & ~size_t(15u);
+    const size_t total = sizeof(AllocHeader) + payload;
+    AllocHeader* best = nullptr;
+    for (AllocHeader* candidate = g_free_head; candidate; candidate = candidate->next_free) {
+        if (candidate->block_size >= total && (!best || candidate->block_size < best->block_size)) {
+            best = candidate;
+        }
+    }
+    if (best) {
+        AllocHeader** link = &g_free_head;
+        while (*link != best) link = &(*link)->next_free;
+        *link = best->next_free;
+        const size_t available = best->block_size;
+        best->magic = kAllocMagic;
+        best->size = bytes;
+        best->next_free = nullptr;
+        if (available >= total + sizeof(AllocHeader) + 16u) {
+            auto* remainder = reinterpret_cast<AllocHeader*>(
+                reinterpret_cast<uint8_t*>(best) + total);
+            remainder->size = 0;
+            remainder->magic = kFreeMagic;
+            remainder->block_size = available - total;
+            remainder->next_free = nullptr;
+            remainder->reserved = 0;
+            insert_free_locked(remainder);
+            best->block_size = total;
+        }
+        return best + 1;
+    }
+    if (g_arena_cursor > g_arena_size || total > g_arena_size - g_arena_cursor) return nullptr;
     auto* hdr = reinterpret_cast<AllocHeader*>(g_arena_base + g_arena_cursor);
+    g_arena_cursor += total;
     hdr->size = bytes;
     hdr->magic = kAllocMagic;
-    g_arena_cursor += total;
+    hdr->block_size = total;
+    hdr->next_free = nullptr;
+    hdr->reserved = 0;
     return reinterpret_cast<uint8_t*>(hdr) + sizeof(AllocHeader);
 }
 
 void* hle_calloc(size_t count, size_t elem_size) noexcept {
+    if (elem_size != 0 && count > static_cast<size_t>(-1) / elem_size) return nullptr;
     const size_t total = count * elem_size;
     void* p = hle_malloc(total);
     if (p) std::memset(p, 0, total);
@@ -285,16 +355,31 @@ void* hle_calloc(size_t count, size_t elem_size) noexcept {
 
 void* hle_realloc(void* ptr, size_t bytes) noexcept {
     if (!ptr) return hle_malloc(bytes);
+    if (bytes == 0) bytes = 16;
     auto* hdr = reinterpret_cast<AllocHeader*>(static_cast<uint8_t*>(ptr) - sizeof(AllocHeader));
     if (hdr->magic != kAllocMagic) return nullptr;
+    if (bytes <= hdr->block_size - sizeof(AllocHeader)) {
+        hdr->size = bytes;
+        return ptr;
+    }
     void* next = hle_malloc(bytes);
     if (!next) return nullptr;
     std::memcpy(next, ptr, std::min(hdr->size, bytes));
+    hle_free(ptr);
     return next;
 }
 
-void hle_free(void* /*ptr*/) noexcept {
-    // P0 bump arena placeholder; WP1.2 replaces allocator internals with mimalloc v2.
+void hle_free(void* ptr) noexcept {
+    if (!ptr) return;
+    std::lock_guard<std::mutex> lk(g_heap_mu);
+    if (!g_arena_base) return;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_arena_base);
+    if (address < base + sizeof(AllocHeader) || address >= base + g_arena_cursor ||
+        ((address - base - sizeof(AllocHeader)) & 15u) != 0) return;
+    auto* hdr = reinterpret_cast<AllocHeader*>(static_cast<uint8_t*>(ptr) - sizeof(AllocHeader));
+    if (hdr->magic != kAllocMagic) return;
+    release_block_locked(hdr);
 }
 
 } // namespace recomp::mem

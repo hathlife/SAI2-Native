@@ -2183,6 +2183,14 @@ void u32_GetDlgCtrlID(CPUContext* c) {
     c->gpr[0] = static_cast<uint64_t>(static_cast<uint32_t>(
         recomp::gui::WindowManager::instance().get_dlg_ctrl_id(a1(c))));
 }
+void u32_EnableWindow(CPUContext* c) {
+    note_api(1, "user32!EnableWindow");
+    c->gpr[0] = recomp::gui::WindowManager::instance().enable_window(a1(c), a2(c) != 0) ? 1ULL : 0ULL;
+}
+void u32_IsWindowEnabled(CPUContext* c) {
+    note_api(1, "user32!IsWindowEnabled");
+    c->gpr[0] = recomp::gui::WindowManager::instance().is_window_enabled(a1(c)) ? 1ULL : 0ULL;
+}
 void u32_SetCaretPos(CPUContext* c) {
     note_api(1, "user32!SetCaretPos");
     recomp::input::ImeBridge::instance().set_caret_pos(
@@ -4265,8 +4273,8 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "IsWindowVisible", &u32_IsWindowVisible);
         reg("user32.dll", "IsIconic", &u32_ret_zero);
         reg("user32.dll", "IsZoomed", &u32_ret_zero);
-        reg("user32.dll", "EnableWindow", &u32_ret_one);
-        reg("user32.dll", "IsWindowEnabled", &u32_ret_one);
+        reg("user32.dll", "EnableWindow", &u32_EnableWindow);
+        reg("user32.dll", "IsWindowEnabled", &u32_IsWindowEnabled);
         reg("user32.dll", "GetParent", &u32_GetParent);
         reg("user32.dll", "SetParent", &u32_SetParent);
         reg("user32.dll", "IsChild", &u32_IsChild);

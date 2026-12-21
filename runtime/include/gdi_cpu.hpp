@@ -63,6 +63,8 @@ enum class GdiObjKind : uint8_t { Bitmap, Brush, Pen, Font };
 
 struct GdiObject {
     uint64_t handle = 0;
+    uint64_t owner_hwnd = 0; // window whose WndProc allocated this DIB (0 = global)
+    bool owner_gone = false; // owning HWND destroyed; reclaim once no DC references it
     GdiObjKind kind = GdiObjKind::Bitmap;
 
     // Brush / Pen properties (Win32 COLORREF = 0x00BBGGRR)
@@ -178,11 +180,13 @@ public:
     // Accessor for tests & compositor inspection
     std::shared_ptr<GdiObject> get_object(uint64_t hobj) const;
     std::shared_ptr<GdiObject> get_window_surface(uint64_t hwnd);
+    void forget_window(uint64_t hwnd);
 
     void reset_for_tests();
 
 private:
     std::shared_ptr<GdiObject> resolve_dc_bitmap_locked(const GdiDc& dc);
+    void reclaim_orphaned_bitmaps_locked();
     uint64_t alloc_handle_locked() noexcept {
         const uint64_t h = next_handle_;
         next_handle_ += 4ULL;

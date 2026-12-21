@@ -1,4 +1,5 @@
 #include "guest_heap.hpp"
+#include "gdi_cpu.hpp"
 #include "ime_bridge.hpp"
 #include "user32_queue.hpp"
 
@@ -8,6 +9,13 @@
 namespace recomp::gui {
 
 namespace {
+
+thread_local uint64_t t_window_context = 0;
+struct WindowContextGuard {
+    uint64_t previous;
+    explicit WindowContextGuard(uint64_t hwnd) : previous(t_window_context) { t_window_context = hwnd; }
+    ~WindowContextGuard() { t_window_context = previous; }
+};
 
 std::u16string to_lower_u16(const char16_t* s) {
     std::u16string out;
@@ -21,6 +29,8 @@ std::u16string to_lower_u16(const char16_t* s) {
 }
 
 } // namespace
+
+uint64_t current_window_context() noexcept { return t_window_context; }
 
 uint64_t WindowManager::register_native_wndproc(NativeWndProcFn fn) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -77,16 +87,31 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->w = w > 0 ? w : 640;
         obj->h = h > 0 ? h : 480;
         obj->visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
+        obj->enabled = (style & 0x08000000u /*WS_DISABLED*/) == 0;
         obj->needs_paint = obj->visible;
         if (obj->visible) {
             obj->dirty_rect = WinRect{0, 0, obj->w, obj->h};
         }
         windows_[hwnd] = obj;
         z_order_.push_back(hwnd);
+        // SAI pre-creates a dialog's child template before creating its root
+        // window (the future parent HWND is passed explicitly). Adopt those
+        // orphans when the parent arrives so traversal, GetDlgItem and recursive
+        // DestroyWindow all see the real hierarchy instead of leaking each
+        // closed Options dialog into later frames.
+        for (uint64_t existing_hwnd : z_order_) {
+            if (existing_hwnd == hwnd) continue;
+            auto eit = windows_.find(existing_hwnd);
+            if (eit == windows_.end() || !eit->second || eit->second->destroyed) continue;
+            if (eit->second->parent_hwnd != hwnd) continue;
+            if (std::find(obj->children.begin(), obj->children.end(), existing_hwnd) == obj->children.end())
+                obj->children.push_back(existing_hwnd);
+        }
         if (parent_hwnd != 0) {
             auto pit = windows_.find(parent_hwnd);
             if (pit != windows_.end() && pit->second) {
-                pit->second->children.push_back(hwnd);
+                auto& siblings = pit->second->children;
+                if (std::find(siblings.begin(), siblings.end(), hwnd) == siblings.end()) siblings.push_back(hwnd);
             }
         }
         if (focus_hwnd_.load(std::memory_order_relaxed) == 0 && parent_hwnd == 0) {
@@ -189,15 +214,18 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
         proc = it->second->wndproc_rip;
     }
 
-    // Destroy children first, outside the lock
-    for (uint64_t child : kids) {
-        destroy_window(child);
-    }
-
-    if (proc != 0) {
-        call_window_proc_w(proc, hwnd, kWmDestroy, 0ULL, 0LL);
-        call_window_proc_w(proc, hwnd, kWmNcDestroy, 0ULL, 0LL);
-    }
+    // Win32 order: WM_DESTROY for the parent first, then recursively destroy
+    // its children, and only then WM_NCDESTROY for the parent. SAI releases
+    // dialog controls in these handlers; sending both parent notifications
+    // after all children (or before them) tears down the wrong state and
+    // corrupts later Options dialogs.
+    if (proc != 0) call_window_proc_w(proc, hwnd, kWmDestroy, 0ULL, 0LL);
+    for (uint64_t child : kids) destroy_window(child);
+    if (proc != 0) call_window_proc_w(proc, hwnd, kWmNcDestroy, 0ULL, 0LL);
+    // Window DCs and the cached window surface die with the HWND on Windows.
+    // Leaving them in hwnd_surfaces_ leaks multi-megapixel DIBs on every
+    // Options opening until later allocations/reuse corrupt painted panes.
+    GdiManager::instance().forget_window(hwnd);
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -253,6 +281,37 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
     }
     if (now_visible) notify_compositor_unlocked();
     return was_visible;
+}
+
+bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
+    bool previously_enabled = false;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second || it->second->destroyed) return false;
+        previously_enabled = it->second->enabled;
+        changed = previously_enabled != enable;
+        it->second->enabled = enable;
+        if (enable) it->second->style &= ~0x08000000u; // WS_DISABLED
+        else it->second->style |= 0x08000000u;
+        if (changed) {
+            it->second->needs_paint = true;
+            it->second->dirty_rect = WinRect{0, 0, it->second->w, it->second->h};
+            if (!enable) {
+                uint64_t expected = hwnd;
+                capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+            }
+        }
+    }
+    if (changed) notify_compositor_unlocked();
+    return previously_enabled;
+}
+
+bool WindowManager::is_window_enabled(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    return it != windows_.end() && it->second && !it->second->destroyed && it->second->enabled;
 }
 
 bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
@@ -561,7 +620,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
             const bool is_child_win = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) && (w.parent_hwnd != 0);
             const int32_t sx = is_child_win ? (parent_sx + w.x) : w.x;
             const int32_t sy = is_child_win ? (parent_sy + w.y) : w.y;
-            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h});
+            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, w.enabled});
             for (uint64_t ch : w.children) {
                 emit_tree(ch, sx, sy, depth + 1);
             }
@@ -671,6 +730,7 @@ int64_t WindowManager::get_window_long_ptr_w(uint64_t hwnd, int32_t index) const
 }
 
 int64_t WindowManager::call_window_proc_w(uint64_t proc_rip, uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    WindowContextGuard context(hwnd);
     if (proc_rip == 0 || proc_rip == kHleDefWindowProcRip) {
         return def_window_proc_w(hwnd, msg, wp, lp);
     }
@@ -785,11 +845,21 @@ uint64_t WindowManager::set_focus(uint64_t hwnd) {
 }
 
 uint64_t WindowManager::set_capture(uint64_t hwnd) {
-    return capture_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
+    const uint64_t previous = capture_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
+    if (previous != 0 && previous != hwnd) {
+        // Win32 notifies the window losing capture; SAI's custom controls use
+        // this to finish their pressed gesture state before the next click.
+        post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL,
+                          static_cast<int64_t>(hwnd));
+    }
+    return previous;
 }
 
 bool WindowManager::release_capture() {
-    capture_hwnd_.store(0ULL, std::memory_order_release);
+    const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
+    if (previous != 0) {
+        post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+    }
     return true;
 }
 
@@ -798,6 +868,7 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
     if (cap != 0) return cap;
     const auto vis = get_visible_windows_in_z_order();
     for (auto it = vis.rbegin(); it != vis.rend(); ++it) {
+        if (!it->enabled) continue;
         if (logical_x >= it->screen_x && logical_x < it->screen_x + it->w &&
             logical_y >= it->screen_y && logical_y < it->screen_y + it->h) {
             return it->hwnd;

@@ -152,13 +152,74 @@ uint64_t GdiManager::get_dc(uint64_t hwnd) {
     return dc->hdc;
 }
 
+void GdiManager::forget_window(uint64_t hwnd) {
+    uint64_t hbmp = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = dcs_.begin(); it != dcs_.end();) {
+            if (it->second && it->second->hwnd == hwnd) it = dcs_.erase(it);
+            else ++it;
+        }
+        auto it = hwnd_surfaces_.find(hwnd);
+        if (it != hwnd_surfaces_.end()) {
+            hbmp = it->second;
+            hwnd_surfaces_.erase(it);
+        }
+        // Temporary DIBs allocated inside a window's WndProc belong to that
+        // HWND. SAI's dialog teardown does not explicitly DeleteObject all of
+        // them. Mark them orphaned, but retain any bitmap still selected into
+        // a live memory DC: SAI can finish drawing into it after the window is
+        // gone. DeleteDC/SelectObject/RestoreDC reclaim the last unreferenced
+        // orphans, so a 7 MB render target can never become a dangling pointer.
+        for (auto& entry : objs_) {
+            if (entry.second && entry.second->kind == GdiObjKind::Bitmap &&
+                entry.second->owner_hwnd == hwnd && entry.second->handle != hbmp) {
+                entry.second->owner_gone = true;
+            }
+        }
+        reclaim_orphaned_bitmaps_locked();
+    }
+    if (hbmp != 0) delete_object(hbmp);
+}
+
 bool GdiManager::release_dc(uint64_t /*hwnd*/, uint64_t hdc) {
     return delete_dc(hdc);
 }
 
 bool GdiManager::delete_dc(uint64_t hdc) {
     std::lock_guard<std::mutex> lk(mu_);
-    return dcs_.erase(hdc) > 0;
+    const bool erased = dcs_.erase(hdc) > 0;
+    reclaim_orphaned_bitmaps_locked();
+    return erased;
+}
+
+void GdiManager::reclaim_orphaned_bitmaps_locked() {
+    for (auto it = objs_.begin(); it != objs_.end();) {
+        const auto& obj = it->second;
+        if (!obj || obj->kind != GdiObjKind::Bitmap || !obj->owner_gone) {
+            ++it;
+            continue;
+        }
+        bool referenced = false;
+        for (const auto& dc_entry : dcs_) {
+            const auto& dc = dc_entry.second;
+            if (!dc) continue;
+            if (dc->state.selected_bitmap == obj->handle) { referenced = true; break; }
+            for (const auto& saved : dc->saved_states) {
+                if (saved.selected_bitmap == obj->handle) { referenced = true; break; }
+            }
+            if (referenced) break;
+        }
+        if (referenced) {
+            ++it;
+            continue;
+        }
+        if (obj->guest_bits) {
+            mem::hle_free(obj->guest_bits);
+            obj->guest_bits = nullptr;
+        }
+        it = objs_.erase(it);
+    }
 }
 
 uint64_t GdiManager::begin_paint(uint64_t hwnd, PaintStruct64* out_ps) {
@@ -206,6 +267,7 @@ bool GdiManager::restore_dc(uint64_t hdc, int32_t saved_dc) {
     }
     it->second->state = stack[idx];
     stack.resize(idx);
+    reclaim_orphaned_bitmaps_locked();
     return true;
 }
 
@@ -263,6 +325,7 @@ uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* o
 
     auto obj = std::make_shared<GdiObject>();
     obj->kind = GdiObjKind::Bitmap;
+    obj->owner_hwnd = current_window_context();
     obj->width = w;
     obj->height = h;
     obj->top_down = top_down;
@@ -294,6 +357,7 @@ uint64_t GdiManager::select_object(uint64_t hdc, uint64_t hobj) {
     case GdiObjKind::Pen:    prev = st.selected_pen;    st.selected_pen = hobj;    break;
     case GdiObjKind::Font:   prev = st.selected_font;   st.selected_font = hobj;   break;
     }
+    if (oit->second->kind == GdiObjKind::Bitmap) reclaim_orphaned_bitmaps_locked();
     return prev;
 }
 
