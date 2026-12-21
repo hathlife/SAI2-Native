@@ -85,6 +85,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         safDialogBridge = SafDialogBridge(this)
+        RecompNativeBridge.hostDialogHandler = { requestId, isSave, _, _ ->
+            if (isSave) {
+                // Never reconnect real Save As to the removed demo snapshot path.
+                RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
+            } else {
+                safDialogBridge.launchOpenDialog { winPath ->
+                    // Empty string = user cancelled; non-empty = staged S:\saf path.
+                    RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, winPath ?: "")
+                }
+            }
+        }
         localeController = LocaleShellController(this)
         hudContext = localeController.createHudContext()
 

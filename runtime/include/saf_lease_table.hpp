@@ -139,7 +139,14 @@ struct OpenFileNameW64 {
     uint16_t nFileOffset;       // +0x64
     uint16_t nFileExtension;    // +0x66
     uint64_t lpstrDefExt;       // +0x68
+    uint64_t lCustData;         // +0x70
+    uint64_t lpfnHook;          // +0x78 (OFNHOOKPROC / LPOFNHOOKPROC)
+    uint64_t lpTemplateName;    // +0x80
+    uint64_t pvReserved;        // +0x88
+    uint32_t dwReserved;        // +0x90
+    uint32_t FlagsEx;           // +0x94
 };
+static_assert(sizeof(OpenFileNameW64) == 152);
 
 int32_t hle_GetOpenFileNameW(OpenFileNameW64* ofn);
 int32_t hle_GetSaveFileNameW(OpenFileNameW64* ofn);

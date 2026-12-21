@@ -827,6 +827,31 @@ uint64_t hle_CreateFileW(const char16_t* path, uint32_t access, uint32_t /*share
         return recomp::io::kInvalidHandleValue;
     }
     const std::string win_path = recomp::io::utf16_to_utf8(path);
+    // SAI's System ID probe opens the system volume as a raw device and then
+    // asks for its storage descriptor. Android cannot open a Windows volume,
+    // so give the Guest a synthetic read-only volume handle backed by the
+    // sandbox root; DeviceIoControl answers its storage queries below.
+    const std::string raw_volume = to_lower_ascii(win_path);
+    if (raw_volume == "\\\\.\\c:" || raw_volume == "\\\\.\\c:\\" ||
+        raw_volume == "\\\\.\\physicaldrive0") {
+#if defined(__linux__) || defined(__ANDROID__)
+        const int vfd = open(get_c_drive_root().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (vfd < 0) {
+            hle_SetLastError(kErrorAccessDenied);
+            return recomp::io::kInvalidHandleValue;
+        }
+        auto vent = std::make_shared<recomp::io::GuestHandleEntry>();
+        vent->kind = recomp::io::HandleKind::File;
+        vent->posix_fd = vfd;
+        vent->host_path = get_c_drive_root();
+        vent->guest_path = win_path;
+        hle_SetLastError(kErrorSuccess);
+        return recomp::io::GuestHandleTable::instance().allocate(std::move(vent));
+#else
+        hle_SetLastError(kErrorNotSupported);
+        return recomp::io::kInvalidHandleValue;
+#endif
+    }
     const std::string host_path = resolve_win_path_to_host(win_path, true);
 #if defined(__linux__) || defined(__ANDROID__)
     int oflags = 0;
@@ -1065,11 +1090,92 @@ bool hle_GetFileInformationByHandle(uint64_t handle, ByHandleFileInformation* ou
 }
 
 bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* /*in_buf*/, uint32_t /*in_sz*/,
-                         void* /*out_buf*/, uint32_t /*out_sz*/, uint32_t* out_returned) {
+                         void* out_buf, uint32_t out_sz, uint32_t* out_returned) {
     if (out_returned) *out_returned = 0;
     if (ioctl_code == kFsctlGetReparsePoint) {
         hle_SetLastError(kErrorNotAReparsePoint);
         return false;
+    }
+    // IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceProperty, PropertyStandardQuery).
+    // The real SAI startup path opens \\.\C: and consumes this descriptor's
+    // serial number when deriving its 32-bit hardware code / System ID.
+    if (ioctl_code == 0x002D1400u && out_buf && out_sz >= 40u) {
+        auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+            std::memcpy(b.data() + off, &v, sizeof(v));
+        };
+        std::string vendor = "ANDROID";
+        std::string product = "SAI2 Virtual Storage";
+        std::string revision = "1.0";
+        std::string hardware_seed = "SAI2-ANDROID";
+#if defined(__ANDROID__)
+        for (const char* key : {"ro.serialno", "ro.boot.serialno", "ro.product.manufacturer",
+                                "ro.product.model", "ro.product.device", "ro.build.fingerprint"}) {
+            char prop[PROP_VALUE_MAX]{};
+            if (__system_property_get(key, prop) > 0 && prop[0]) {
+                hardware_seed += "|";
+                hardware_seed += prop;
+            }
+        }
+#endif
+        uint64_t fnv = 1469598103934665603ULL;
+        uint64_t fnv_tail = 1099511628211ULL;
+        for (unsigned char ch : hardware_seed) { fnv ^= ch; fnv *= 1099511628211ULL; }
+        for (auto it = hardware_seed.rbegin(); it != hardware_seed.rend(); ++it) {
+            fnv_tail ^= static_cast<unsigned char>(*it);
+            fnv_tail *= 1099511628211ULL;
+        }
+        char plain_serial[40];
+        std::snprintf(plain_serial, sizeof(plain_serial), "%016llX%016llX",
+                      static_cast<unsigned long long>(fnv),
+                      static_cast<unsigned long long>(fnv_tail));
+        // The raw descriptor stores a hex string, but SAI hex-decodes pairs
+        // and swaps each adjacent pair to recover an ASCII hardware string.
+        // Encode 32 printable characters that way (64 descriptor hex digits);
+        // a short or arbitrary binary payload trims to empty and yields no ID.
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string serial;
+        serial.reserve(64);
+        for (size_t i = 0; i < 16; ++i) {
+            const unsigned char a = static_cast<unsigned char>(plain_serial[i * 2]);
+            const unsigned char b = static_cast<unsigned char>(plain_serial[i * 2 + 1]);
+            for (unsigned char byte : {b, a}) {
+                serial.push_back(kHex[byte >> 4]);
+                serial.push_back(kHex[byte & 0x0F]);
+            }
+        }
+        std::vector<uint8_t> desc(40u, 0);
+        auto append = [&](const std::string& s) -> uint32_t {
+            const uint32_t at = static_cast<uint32_t>(desc.size());
+            desc.insert(desc.end(), s.begin(), s.end());
+            desc.push_back(0);
+            return at;
+        };
+        const uint32_t off_vendor = append(vendor);
+        const uint32_t off_product = append(product);
+        const uint32_t off_revision = append(revision);
+        const uint32_t off_serial = append(serial);
+        put32(desc, 0u, 0x00000028u); // STORAGE_DEVICE_DESCRIPTOR.Version (Win10)
+        put32(desc, 4u, 40u);         // Size of fixed descriptor header
+        desc[8] = 0x07;               // FILE_DEVICE_DISK
+        desc[9] = 0;                  // DeviceTypeModifier
+        desc[10] = 0;                 // RemovableMedia
+        desc[11] = 0;                 // CommandQueueing
+        put32(desc, 12u, off_vendor);
+        put32(desc, 16u, off_product);
+        put32(desc, 20u, off_revision);
+        put32(desc, 24u, off_serial);
+        put32(desc, 28u, 15u);        // BusTypeFileBackedVirtual
+        put32(desc, 32u, 0u);         // RawPropertiesLength
+        const uint32_t need = static_cast<uint32_t>(desc.size());
+        if (out_sz < need) {
+            if (out_returned) *out_returned = need;
+            hle_SetLastError(122u /*ERROR_INSUFFICIENT_BUFFER*/);
+            return false;
+        }
+        std::memcpy(out_buf, desc.data(), need);
+        if (out_returned) *out_returned = need;
+        hle_SetLastError(kErrorSuccess);
+        return true;
     }
     hle_SetLastError(kErrorNotSupported);
     return false;
@@ -1290,9 +1396,13 @@ std::unordered_map<std::string, RegKeyNode> g_reg_tree;
 std::unordered_map<uint64_t, std::string> g_open_hkeys;
 
 std::string root_prefix(uint64_t root) {
-    if (root == kHkeyClassesRoot) return "hkcr\\";
-    if (root == kHkeyCurrentUser) return "hkcu\\";
-    if (root == kHkeyLocalMachine) return "hklm\\";
+    // Win64 registry pseudo-handles are sign-extended LONGs, e.g.
+    // HKEY_LOCAL_MACHINE arrives as 0xFFFFFFFF80000002. Compare the low
+    // 32 bits so both the SDK constants and actual Guest register values work.
+    const uint32_t root32 = static_cast<uint32_t>(root);
+    if (root32 == static_cast<uint32_t>(kHkeyClassesRoot)) return "hkcr\\";
+    if (root32 == static_cast<uint32_t>(kHkeyCurrentUser)) return "hkcu\\";
+    if (root32 == static_cast<uint32_t>(kHkeyLocalMachine)) return "hklm\\";
     auto it = g_open_hkeys.find(root);
     if (it != g_open_hkeys.end()) return it->second + "\\";
     return {};
@@ -1325,6 +1435,16 @@ void VirtualRegistry::seed_locked() {
                   u"Personal", u"C:\\Users\\android\\Documents", kRegExpandSz);
     set_sz_locked("hkcu\\software\\microsoft\\windows\\currentversion\\explorer\\shell folders",
                   u"Personal", u"C:\\Users\\android\\Documents", kRegSz);
+    // SAI probes the installed Windows edition during startup (and uses that
+    // machine description while deriving its System ID). These reads used to
+    // fail because sign-extended pseudo-handles missed root_prefix().
+    const char* winver = "hklm\\software\\microsoft\\windows nt\\currentversion";
+    set_sz_locked(winver, u"ProductName", u"Windows 10 Pro", kRegSz);
+    set_sz_locked(winver, u"EditionID", u"Professional", kRegSz);
+    set_sz_locked(winver, u"CSDVersion", u"", kRegSz);
+    set_sz_locked(winver, u"CurrentBuildNumber", u"19045", kRegSz);
+    set_sz_locked(winver, u"ReleaseID", u"2009", kRegSz);
+    set_sz_locked(winver, u"CurrentVersion", u"6.3", kRegSz);
     // 2. Lock FileOpenDialog / FileSaveDialog CLSIDs to SAF Native HLE (never hijacked by Wine ole32!)
     set_sz_locked("hkcr\\clsid\\{dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7}", u"", u"SAF Native FileOpenDialog");
     set_sz_locked("hkcr\\clsid\\{dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7}\\inprocserver32", u"",

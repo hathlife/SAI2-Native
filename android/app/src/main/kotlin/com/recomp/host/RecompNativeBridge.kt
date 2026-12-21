@@ -10,6 +10,26 @@ object RecompNativeBridge {
     var loaded: Boolean = false
         private set
 
+    // Registered by RecompGameActivity. Called from the Guest boot thread when
+    // SAI's real comdlg32 GetOpenFileNameW needs Android DocumentsUI; the
+    // result is returned through nativeCompleteHostDialogRequest on the UI thread.
+    @Volatile
+    var hostDialogHandler: ((Long, Boolean, String, String) -> Unit)? = null
+
+    @JvmStatic
+    fun onHostDialogRequest(requestId: Long, isSave: Boolean, defaultName: String, defaultExt: String) {
+        val handler = hostDialogHandler
+        if (handler == null) {
+            nativeCompleteHostDialogRequest(requestId, "")
+            return
+        }
+        try {
+            handler(requestId, isSave, defaultName, defaultExt)
+        } catch (_: Throwable) {
+            nativeCompleteHostDialogRequest(requestId, "")
+        }
+    }
+
     init {
         try {
             System.loadLibrary("recomp_runtime_core")
@@ -80,6 +100,9 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeLoadCanvasFromSafBytes(uri: String, displayName: String, bytes: ByteArray): String
+
+    @JvmStatic
+    external fun nativeCompleteHostDialogRequest(requestId: Long, chosenWinPath: String)
 
     @JvmStatic
     external fun nativeLoadRealSai2(peHostPath: String, soHostPath: String): String

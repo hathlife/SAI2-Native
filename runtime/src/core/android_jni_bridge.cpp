@@ -37,7 +37,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -118,6 +120,28 @@ InteractiveRuntimeState& rt() {
     return s;
 }
 
+// One blocking comdlg32 request at a time. The Guest UI thread waits here while
+// Android's document picker runs on the Activity UI thread; the JNI completion
+// call publishes the staged S:\saf\... path and wakes the Guest thread.
+struct HostDialogPromptGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t next_id = 1;
+    uint64_t active_id = 0;
+    bool completed = false;
+    bool accepted = false;
+    std::string chosen_win_path;
+};
+
+HostDialogPromptGate& host_dialog_gate() {
+    static HostDialogPromptGate g;
+    return g;
+}
+
+JavaVM* g_host_java_vm = nullptr;
+jclass g_bridge_class_global = nullptr;
+jmethodID g_host_dialog_request_mid = nullptr;
+
 std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     if (!js) return {};
     const char* p = env->GetStringUTFChars(js, nullptr);
@@ -125,6 +149,79 @@ std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     std::string out(p);
     env->ReleaseStringUTFChars(js, p);
     return out;
+}
+
+bool android_dialog_prompt(bool is_save, const std::string& default_name, const std::string& default_ext,
+                           std::string& out_win_path) {
+    // Real SAI's Save As is intentionally not routed through the removed NTV1
+    // snapshot writer. Only its real Open dialog uses the staged-file bridge.
+    if (is_save) {
+        LOGW("SAI dialog prompt: GetSaveFileNameW is not connected to the legacy demo writer");
+        return false;
+    }
+    if (!g_host_java_vm || !g_bridge_class_global || !g_host_dialog_request_mid) {
+        LOGW("SAI dialog prompt: Kotlin host bridge is not registered");
+        return false;
+    }
+    auto& gate = host_dialog_gate();
+    uint64_t request_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        if (gate.active_id != 0) return false;
+        request_id = gate.next_id++;
+        gate.active_id = request_id;
+        gate.completed = false;
+        gate.accepted = false;
+        gate.chosen_win_path.clear();
+    }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>("SAI2-DialogPrompt");
+        args.group = nullptr;
+        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.active_id = 0;
+            return false;
+        }
+        attached_here = true;
+    }
+    jstring j_default = env->NewStringUTF(default_name.c_str());
+    jstring j_ext = env->NewStringUTF(default_ext.c_str());
+    LOGI("SAI dialog prompt: dispatch GetOpenFileNameW request=%llu default='%s' ext='%s'",
+         static_cast<unsigned long long>(request_id), default_name.c_str(), default_ext.c_str());
+    env->CallStaticVoidMethod(g_bridge_class_global, g_host_dialog_request_mid,
+                              static_cast<jlong>(request_id), JNI_FALSE, j_default, j_ext);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        LOGW("SAI dialog prompt: Kotlin dispatch threw an exception");
+    }
+    if (j_default) env->DeleteLocalRef(j_default);
+    if (j_ext) env->DeleteLocalRef(j_ext);
+    if (attached_here) g_host_java_vm->DetachCurrentThread();
+
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lk(gate.mu);
+        gate.cv.wait_for(lk, std::chrono::seconds(120), [&]() {
+            return gate.active_id == request_id && gate.completed;
+        });
+        if (gate.active_id == request_id && gate.completed) {
+            ok = gate.accepted && !gate.chosen_win_path.empty();
+            out_win_path = gate.chosen_win_path;
+            gate.active_id = 0;
+            gate.completed = false;
+        } else {
+            LOGW("SAI dialog prompt: timed out waiting for Android document picker");
+            gate.active_id = 0;
+        }
+    }
+    LOGI("SAI dialog prompt: request=%llu completed ok=%d path='%s'",
+         static_cast<unsigned long long>(request_id), ok ? 1 : 0, out_win_path.c_str());
+    return ok;
 }
 
 inline uint8_t q15_blend_channel(uint8_t src, uint8_t dst, uint16_t alpha_q15) noexcept {
@@ -238,7 +335,7 @@ void draw_segment_locked(InteractiveRuntimeState& s, float x0, float y0, float x
 extern "C" {
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRuntime(
-    JNIEnv* env, jclass /*cls*/, jstring j_sandbox_root, jstring j_saf_root, jstring j_locale) {
+    JNIEnv* env, jclass bridge_cls, jstring j_sandbox_root, jstring j_saf_root, jstring j_locale) {
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
 
@@ -264,6 +361,24 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
         lc.lcPktRate = 240;
         s.wt_hctx = recomp::wintab::WinTabManager::instance().wt_open_w(s.hwnd, 1u, &lc, true);
         s.initialized = true;
+    }
+    if (!g_host_java_vm) {
+        JavaVM* vm = nullptr;
+        if (env->GetJavaVM(&vm) == JNI_OK && vm) {
+            jclass global_cls = static_cast<jclass>(env->NewGlobalRef(bridge_cls));
+            jmethodID mid = env->GetStaticMethodID(
+                bridge_cls, "onHostDialogRequest", "(JZLjava/lang/String;Ljava/lang/String;)V");
+            if (global_cls && mid) {
+                g_host_java_vm = vm;
+                g_bridge_class_global = global_cls;
+                g_host_dialog_request_mid = mid;
+                recomp::dialog::SafLeaseTable::instance().set_dialog_prompt_callback(&android_dialog_prompt);
+                LOGI("SAI dialog prompt: registered Kotlin document-picker callback");
+            } else {
+                env->ExceptionClear();
+                LOGW("SAI dialog prompt: Kotlin onHostDialogRequest method is missing");
+            }
+        }
     }
 
     if (!sandbox_root.empty() && !saf_root.empty()) {
@@ -321,7 +436,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
 
     const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
-    const int32_t logical_h = std::max<int32_t>(480, height / s.guest_scale);
+    // Reserve the top band for the Host-rendered real HMENU. SAI then lays out
+    // its own titlebar/tool icons inside the shorter Guest desktop instead of
+    // being painted over by the POC overlay.
+    const int32_t logical_h = std::max<int32_t>(
+        480, height / s.guest_scale - recomp::os::kSai2HostMenuBarLogicalHeight);
     // One coordinate contract for the whole interactive path: SurfaceView
     // pixels -> guest logical pixels by guest_scale. The legacy density value
     // must not rescale pen/mouse coordinates a second time.
@@ -369,6 +488,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     bool composited_guest = false;
     if (s.sai2_boot_started) {
         const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+        const int32_t guest_top = recomp::os::kSai2HostMenuBarLogicalHeight * sc;
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
         for (const auto& ws : wins) {
             auto surf = recomp::gui::GdiManager::instance().get_window_surface(ws.hwnd);
@@ -390,9 +510,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             const uint8_t* wsrc = surf->topdown_pixels();
             const size_t wstride = static_cast<size_t>(surf->width) * 4u;
             const int32_t dst_x0 = ws.screen_x * sc;
-            const int32_t dst_y0 = ws.screen_y * sc;
+            const int32_t dst_y0 = ws.screen_y * sc + guest_top;
             const int32_t dst_x1 = (ws.screen_x + surf->width) * sc;
-            const int32_t dst_y1 = (ws.screen_y + surf->height) * sc;
+            const int32_t dst_y1 = (ws.screen_y + surf->height) * sc + guest_top;
             const int32_t cx0 = std::max<int32_t>(0, dst_x0);
             const int32_t cy0 = std::max<int32_t>(0, dst_y0);
             const int32_t cx1 = std::min<int32_t>(out_buf.width, dst_x1);
@@ -521,19 +641,25 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
 
     s.last_pressure = pressure;
     if (s.sai2_boot_started) {
-        const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(std::max<int32_t>(1, s.guest_scale))));
-        const int32_t gy = static_cast<int32_t>(std::lround(y / static_cast<float>(std::max<int32_t>(1, s.guest_scale))));
-        if (recomp::os::sai2_host_menu_pointer(gx, gy, action_kind, buttons)) {
+        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+        const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
+        const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+        if (recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
             return JNI_TRUE;
         }
         // Router.accept above only filters palm/session and fills WinTab.
         // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
-        const auto dispatched = recomp::input::GuestPointerDispatcher::instance().dispatch(pkt);
+        // Remove the Host menu band from pen/touch coordinates; Guest windows
+        // live in the shorter logical desktop below that band.
+        auto guest_pkt = pkt;
+        guest_pkt.phys_y = y - static_cast<float>(recomp::os::kSai2HostMenuBarLogicalHeight * sc);
+        const int32_t guest_y = static_cast<int32_t>(std::lround(guest_pkt.phys_y / static_cast<float>(sc)));
+        const auto dispatched = recomp::input::GuestPointerDispatcher::instance().dispatch(guest_pkt);
         if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
                                   act == InputAction::Cancel || act == InputAction::HoverEnter ||
                                   act == InputAction::HoverExit)) {
             LOGI("SAI2 UnifiedPointer tool=%d act=%d phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx msg=0x%x\n",
-                 tool_type, action_kind, x, y, gx, gy,
+                 tool_type, action_kind, x, y, gx, guest_y,
                  static_cast<unsigned long long>(dispatched.hwnd), dispatched.message);
         }
         return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
@@ -651,6 +777,24 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetLocal
     if (s.active_locale.empty()) s.active_locale = "en";
     recomp::os::set_active_locale(s.active_locale);
     return env->NewStringUTF(s.active_locale.c_str());
+}
+
+JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeCompleteHostDialogRequest(
+    JNIEnv* env, jclass /*cls*/, jlong request_id, jstring j_chosen_win_path) {
+    const std::string path = jstr_to_utf8(env, j_chosen_win_path);
+    auto& gate = host_dialog_gate();
+    {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        if (gate.active_id != static_cast<uint64_t>(request_id)) {
+            LOGW("SAI dialog prompt: ignoring stale completion request=%lld active=%llu",
+                 static_cast<long long>(request_id), static_cast<unsigned long long>(gate.active_id));
+            return;
+        }
+        gate.chosen_win_path = path;
+        gate.accepted = !path.empty();
+        gate.completed = true;
+    }
+    gate.cv.notify_all();
 }
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeFlushSafLeases(

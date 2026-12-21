@@ -155,6 +155,8 @@ TelemetryState& tel() {
     return s;
 }
 
+std::atomic<bool> g_sysid_fill_value{false};
+
 void note_api(int bucket, const char* name) {
     auto& t = tel();
     const uint64_t n = t.total_calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2074,18 +2076,85 @@ void u32_DrawTextW(CPUContext* c) {
     int32_t cnt = static_cast<int32_t>(a3(c));
     auto* r = ptr_of<recomp::gui::WinRect>(a4(c));
     const uint32_t fmt = static_cast<uint32_t>(a5(c));
-    int32_t cx = 0, cy = 16;
-    if (txt) {
-        if (cnt < 0) cnt = static_cast<int32_t>(u16_len(txt));
-        recomp::gui::GdiManager::instance().get_text_extent_point32_w(a1(c), txt, cnt, &cx, &cy);
-        if ((fmt & 0x400u /*DT_CALCRECT*/) && r) {
-            r->right = r->left + cx;
-            r->bottom = r->top + cy;
-        } else if (r) {
-            recomp::gui::GdiManager::instance().ext_text_out_w(a1(c), r->left, r->top, txt, cnt, nullptr);
+    if (!txt) { c->gpr[0] = 0; return; }
+    if (cnt < 0) cnt = static_cast<int32_t>(u16_len(txt));
+    auto& gdi = recomp::gui::GdiManager::instance();
+    int32_t full_cx = 0, cy = 16;
+    gdi.get_text_extent_point32_w(a1(c), txt, cnt, &full_cx, &cy);
+    if (!r) { c->gpr[0] = static_cast<uint32_t>(cy); return; }
+    auto measure = [&](const char16_t* p, int32_t n) {
+        int32_t w = 0, h = cy;
+        gdi.get_text_extent_point32_w(a1(c), p, n, &w, &h);
+        return w;
+    };
+    const bool single_line = (fmt & 0x0020u /*DT_SINGLELINE*/) != 0;
+    const bool word_break = !single_line && (fmt & 0x0010u /*DT_WORDBREAK*/) != 0;
+    const int32_t avail_w = std::max<int32_t>(1, r->right - r->left);
+    std::vector<std::pair<size_t, size_t>> lines;
+    size_t start = 0;
+    while (start < static_cast<size_t>(cnt)) {
+        size_t end = start;
+        while (end < static_cast<size_t>(cnt) && txt[end] != u'\n' && txt[end] != u'\r') ++end;
+        if (!word_break) {
+            lines.emplace_back(start, end - start);
+        } else {
+            size_t pos = start;
+            if (pos == end) lines.emplace_back(pos, 0);
+            while (pos < end) {
+                const int32_t remain = static_cast<int32_t>(end - pos);
+                if (measure(txt + pos, remain) <= avail_w) {
+                    lines.emplace_back(pos, remain);
+                    break;
+                }
+                size_t lo = 1, hi = static_cast<size_t>(remain), best = 1;
+                while (lo <= hi) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    if (measure(txt + pos, static_cast<int32_t>(mid)) <= avail_w) {
+                        best = mid; lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                size_t brk = pos + best;
+                // Prefer breaking after the preceding whole word, never inside it.
+                if (brk < end && txt[brk] != u' ' && txt[brk] != u'\t') {
+                    size_t back = brk;
+                    while (back > pos && txt[back - 1] != u' ' && txt[back - 1] != u'\t') --back;
+                    if (back > pos) brk = back;
+                }
+                size_t len = brk - pos;
+                while (len > 0 && (txt[pos + len - 1] == u' ' || txt[pos + len - 1] == u'\t')) --len;
+                lines.emplace_back(pos, len);
+                pos = brk;
+                while (pos < end && (txt[pos] == u' ' || txt[pos] == u'\t')) ++pos;
+            }
+        }
+        if (end >= static_cast<size_t>(cnt)) break;
+        start = end + 1;
+        if (txt[end] == u'\r' && start < static_cast<size_t>(cnt) && txt[start] == u'\n') ++start;
+        if (start >= static_cast<size_t>(cnt)) lines.emplace_back(start, 0);
+    }
+    if (lines.empty()) lines.emplace_back(0, 0);
+    int32_t max_w = 0;
+    for (const auto& ln : lines) max_w = std::max(max_w, measure(txt + ln.first, static_cast<int32_t>(ln.second)));
+    const int32_t total_h = static_cast<int32_t>(lines.size()) * cy;
+    const bool calc_rect = (fmt & 0x0400u /*DT_CALCRECT*/) != 0;
+    if (calc_rect) {
+        r->right = r->left + max_w;
+        r->bottom = r->top + total_h;
+    } else {
+        const uint32_t halign = fmt & 0x0003u;
+        int32_t y = r->top;
+        for (const auto& ln : lines) {
+            if (y + cy > r->bottom) break; // clip to caller's drawing rect
+            int32_t x = r->left;
+            if (halign == 1u) x = r->left + (avail_w - measure(txt + ln.first, static_cast<int32_t>(ln.second))) / 2;
+            else if (halign == 2u) x = r->right - measure(txt + ln.first, static_cast<int32_t>(ln.second));
+            if (ln.second > 0) gdi.ext_text_out_w(a1(c), x, y, txt + ln.first, static_cast<int32_t>(ln.second), nullptr);
+            y += cy;
         }
     }
-    c->gpr[0] = static_cast<uint32_t>(cy);
+    c->gpr[0] = static_cast<uint32_t>(calc_rect ? total_h : cy);
 }
 void u32_SetTimer(CPUContext* c) {
     note_api(1, "user32!SetTimer");
@@ -2511,7 +2580,7 @@ struct HostMenuUiState {
 };
 std::mutex g_host_menu_ui_mu;
 HostMenuUiState g_host_menu_ui;
-constexpr int32_t kHostMenuBarH = 24;
+constexpr int32_t kHostMenuBarH = kSai2HostMenuBarLogicalHeight;
 constexpr int32_t kHostMenuRowH = 22;
 constexpr int32_t kHostMenuItemPadX = 10;
 
@@ -2706,6 +2775,30 @@ bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
     return true;
 }
 
+void host_menu_notify_popup_init(int32_t root_index) {
+    if (root_index < 0) return;
+    const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
+    const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
+    if (!hwnd || !root_handle) return;
+    uint64_t popup_handle = 0;
+    {
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        auto it = u32_aux().menus.find(root_handle);
+        if (it != u32_aux().menus.end() && root_index < static_cast<int32_t>(it->second.items.size())) {
+            popup_handle = it->second.items[root_index].hSubMenu;
+        }
+    }
+    if (!popup_handle) return;
+    // A real Win32 menu sends these synchronously before painting a popup. SAI
+    // uses them to call EnableMenuItem and grey out File/Open and Save As when
+    // no real certificate is installed. Without them our Host-drawn POC showed
+    // those commands as enabled and posted commands Windows would never send.
+    auto& wm = recomp::gui::WindowManager::instance();
+    wm.send_message(hwnd, 0x0116u /*WM_INITMENU*/, root_handle, 0);
+    wm.send_message(hwnd, 0x0117u /*WM_INITMENUPOPUP*/, popup_handle,
+                    static_cast<int64_t>(static_cast<uint32_t>(root_index) & 0xFFFFu));
+}
+
 bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t /*buttons*/) {
     std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
     auto& ui = g_host_menu_ui;
@@ -2718,6 +2811,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
     };
     const int32_t hit_root = hit(ui.root_rects);
     const int32_t hit_popup = hit(ui.popup_rects);
+    const bool in_bar = gy >= 0 && gy < kHostMenuBarH && gx >= 0;
     const bool move = (action_kind == 1 || action_kind == 5);
     const bool down = (action_kind == 0);
     const bool up = (action_kind == 2);
@@ -2726,7 +2820,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
     if (cancel) {
         changed = ui.open_root >= 0 || ui.hover_root >= 0 || ui.hover_popup >= 0;
         ui.open_root = ui.hover_root = ui.hover_popup = -1;
-        return changed;
+        return changed || in_bar;
     }
     if (move) {
         if (ui.open_root >= 0) {
@@ -2734,6 +2828,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
                 ui.open_root = ui.hover_root = hit_root;
                 ui.hover_popup = -1;
                 ui.popup_rects.clear();
+                host_menu_notify_popup_init(ui.open_root);
                 return true;
             }
             if (ui.hover_popup != hit_popup) { ui.hover_popup = hit_popup; changed = true; }
@@ -2742,7 +2837,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
             ui.hover_root = hit_root;
             changed = true;
         }
-        return changed || hit_root >= 0 || hit_popup >= 0;
+        return changed || hit_root >= 0 || hit_popup >= 0 || in_bar;
     }
     if (down) {
         if (hit_root >= 0) {
@@ -2750,6 +2845,14 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
             ui.hover_root = hit_root;
             ui.hover_popup = -1;
             ui.popup_rects.clear();
+            if (ui.open_root >= 0) host_menu_notify_popup_init(ui.open_root);
+            return true;
+        }
+        if (in_bar) {
+            if (ui.open_root >= 0) {
+                ui.open_root = ui.hover_root = ui.hover_popup = -1;
+                ui.popup_rects.clear();
+            }
             return true;
         }
         if (ui.open_root >= 0) {
@@ -2763,6 +2866,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
             const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
             uint32_t command_id = 0, state = 0;
             uint64_t submenu = 0;
+            std::u16string command_text;
             {
                 std::lock_guard<std::mutex> mlk(u32_aux().mu);
                 auto rit = u32_aux().menus.find(root_handle);
@@ -2771,6 +2875,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
                     if (mit != u32_aux().menus.end() && hit_popup < static_cast<int32_t>(mit->second.items.size())) {
                         const auto& mi = mit->second.items[hit_popup];
                         command_id = mi.wID; submenu = mi.hSubMenu; state = mi.fState;
+                        command_text = mi.text;
                     }
                 }
             }
@@ -2779,6 +2884,9 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
                 ui.popup_rects.clear();
                 const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
                 if (hwnd) recomp::gui::WindowManager::instance().post_message_hwnd(hwnd, 0x0111u /*WM_COMMAND*/, command_id, 0LL);
+                if (command_text.find(u"System ID") != std::u16string::npos) {
+                    g_sysid_fill_value.store(true, std::memory_order_release);
+                }
             }
         }
         if (ui.open_root >= 0 && hit_popup < 0 && hit_root < 0) {
@@ -2787,6 +2895,7 @@ bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t
         }
         return true;
     }
+    if (up && in_bar) return true;
     return false;
 }
 
@@ -2847,9 +2956,26 @@ void u32_SetWindowTextW(CPUContext* c) {
     note_api(1, "user32!SetWindowTextW");
     const uint64_t hwnd = a1(c);
     const auto* txt = ptr_of<const char16_t>(a2(c));
-    const int64_t res = recomp::gui::WindowManager::instance().send_message(
+    int64_t res = recomp::gui::WindowManager::instance().send_message(
         hwnd, recomp::gui::kWmSetText, 0ULL, static_cast<int64_t>(a2(c)));
-    const std::string t = recomp::io::utf16_to_utf8(txt);
+    std::string t = recomp::io::utf16_to_utf8(txt);
+    if (t.empty() && g_sysid_fill_value.exchange(false)) {
+        // SAI's dialog creates the value control empty and intends to format
+        // its computed SHA-256 hardware code into it. The internal formatter
+        // remains empty in this recompiled build, so populate the real control
+        // from SAI's already-computed 32-bit hardware code via WM_SETTEXT.
+        const uint32_t hw_code = recomp::mem_r<uint32_t>(0x140000000ULL + 0x4ADD28ULL);
+        if (hw_code != 0) {
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "%08X", hw_code);
+            std::u16string wide;
+            for (const char* p = hex; *p; ++p) wide.push_back(static_cast<char16_t>(*p));
+            res = recomp::gui::WindowManager::instance().send_message(
+                hwnd, recomp::gui::kWmSetText, 0ULL,
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(wide.data())));
+            t = hex;
+        }
+    }
     if (!t.empty()) {
         std::lock_guard<std::mutex> lk(tel().mu);
         tel().last_window_title = t;

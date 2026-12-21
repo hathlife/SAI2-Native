@@ -727,9 +727,18 @@ template <typename U>
         // Report FPU + TSC + CX8 + CMOV + MMX + FXSR + SSE + SSE2 + HTT
         rdx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26) | (1u << 28);
     } else if (leaf == 0x80000000u) {
-        rax = 0x80000001u; rbx = 0; rcx = 0; rdx = 0;
+        rax = 0x80000004u; rbx = 0; rcx = 0; rdx = 0;
     } else if (leaf == 0x80000001u) {
         rax = 0; rbx = 0; rcx = 1u; rdx = (1u << 29); // LM (x86-64)
+    } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
+        // SAI's machine fingerprint reads the x86 processor brand string.
+        // Report a stable emulated CPU instead of zeroes (Wine/Windows expose
+        // the full brand on real x86 hosts). Keep this consistent with leaf 1.
+        static constexpr char kBrand[48] = "Intel(R) Core(TM) i5-2500 CPU @ 3.30GHz";
+        const size_t base = static_cast<size_t>(leaf - 0x80000002u) * 4u;
+        uint32_t words[4]{};
+        std::memcpy(words, kBrand + base, sizeof(words));
+        rax = words[0]; rbx = words[1]; rcx = words[2]; rdx = words[3];
     } else {
         rax = 0; rbx = 0; rcx = 0; rdx = 0;
     }

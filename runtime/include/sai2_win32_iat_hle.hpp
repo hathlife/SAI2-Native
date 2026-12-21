@@ -6,6 +6,12 @@
 
 namespace recomp::os {
 
+// Logical height reserved above the Guest desktop for SAI's real HMENU bar.
+// WindowManager reports the remaining height as the Guest desktop, the
+// compositor shifts every Guest window down by this amount, and raw pointer
+// coordinates are translated back into the Guest client viewport.
+inline constexpr int32_t kSai2HostMenuBarLogicalHeight = 24;
+
 struct Sai2Win32TelemetrySnapshot {
     uint64_t total_api_calls = 0;
     uint64_t kernel32_calls = 0;
