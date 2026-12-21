@@ -269,22 +269,8 @@ public:
         int32_t clip_y = 0;
         int32_t clip_w = 0;
         int32_t clip_h = 0;
-        uint64_t parent_hwnd = 0;
     };
     std::vector<VisibleWindowSnap> get_visible_windows_in_z_order() const;
-    struct ScrollBarSnap {
-        uint64_t content_hwnd = 0;
-        uint64_t viewport_hwnd = 0;
-        int32_t viewport_x = 0;
-        int32_t viewport_y = 0;
-        int32_t viewport_w = 0;
-        int32_t viewport_h = 0;
-        int32_t content_h = 0;
-        int32_t offset = 0;
-        int32_t max_offset = 0;
-    };
-    // Overflowing WS_CHILD pages whose offset is controlled by custom scrolling.
-    std::vector<ScrollBarSnap> get_scrollbars() const;
     void set_cursor_pos(int32_t x, int32_t y) noexcept {
         cursor_x_.store(x, std::memory_order_relaxed);
         cursor_y_.store(y, std::memory_order_relaxed);

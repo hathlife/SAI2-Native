@@ -89,17 +89,6 @@ struct InteractiveRuntimeState {
     float prev_x = 0.0f;
     float prev_y = 0.0f;
 
-    // Host-rendered scrollbar for SAI's custom overflow pages. SAI offsets the
-    // content child with SetWindowPos; the bar geometry is derived from that
-    // live rectangle so it stays synchronized with wheel scrolling.
-    bool scroll_drag_active = false;
-    int32_t scroll_drag_pointer = -1;
-    int32_t scroll_drag_start_y = 0;
-    int32_t scroll_drag_start_offset = 0;
-    int32_t scroll_drag_sent_steps = 0;
-    int32_t scroll_drag_travel = 1;
-    int32_t scroll_drag_max_offset = 0;
-    uint64_t scroll_drag_content = 0;
     bool nc_mouse_active = false;
     bool nc_client_mode = false;
     int32_t nc_mouse_hit = 1;

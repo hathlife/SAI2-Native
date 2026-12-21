@@ -813,8 +813,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
                 clip_bottom = std::max(clip_top, std::min(clip_bottom, parent_clip->bottom));
             }
             out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled,
-                                            clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top,
-                                            w.parent_hwnd});
+                                            clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top});
             const int32_t client_left = sx + w.client_rect.left;
             const int32_t client_top = sy + w.client_rect.top;
             const int32_t client_right = sx + w.client_rect.right;
@@ -834,35 +833,6 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
         emit_tree(h, 0, 0, 0, true, nullptr);
     }
     return out;
-}
-
-std::vector<WindowManager::ScrollBarSnap> WindowManager::get_scrollbars() const {
-    const auto windows = get_visible_windows_in_z_order();
-    std::vector<ScrollBarSnap> bars;
-    for (const auto& child : windows) {
-        if (child.parent_hwnd == 0 || child.clip_w <= 0 || child.clip_h <= 0) continue;
-        const VisibleWindowSnap* viewport = nullptr;
-        for (const auto& candidate : windows) {
-            if (candidate.hwnd == child.parent_hwnd) { viewport = &candidate; break; }
-        }
-        if (!viewport || viewport->w <= 0 || viewport->h <= 0) continue;
-        const int32_t max_offset = child.h - viewport->h;
-        if (max_offset <= 0) continue;
-        ScrollBarSnap bar{};
-        bar.content_hwnd = child.hwnd;
-        bar.viewport_hwnd = viewport->hwnd;
-        bar.viewport_x = viewport->screen_x;
-        bar.viewport_y = viewport->screen_y;
-        bar.viewport_w = viewport->w;
-        bar.viewport_h = viewport->h;
-        bar.content_h = child.h;
-        // SAI moves the content child with SetWindowPos; a negative client Y is
-        // the current vertical scroll offset.
-        bar.offset = std::clamp(viewport->screen_y - child.screen_y, 0, max_offset);
-        bar.max_offset = max_offset;
-        bars.push_back(bar);
-    }
-    return bars;
 }
 
 bool WindowManager::screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const {
