@@ -425,6 +425,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         }
     }
 
+    if (s.sai2_boot_started) {
+        recomp::os::sai2_host_menu_render(
+            dst, out_buf.width, out_buf.height, static_cast<int32_t>(dst_stride), s.guest_scale);
+    }
+
     ANativeWindow_unlockAndPost(win);
     ANativeWindow_release(win);
     s.present_count++;
@@ -514,6 +519,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         const int32_t gx = static_cast<int32_t>(x) / sc;
         const int32_t gy = static_cast<int32_t>(y) / sc;
         auto& wm = recomp::gui::WindowManager::instance();
+        if (recomp::os::sai2_host_menu_pointer(gx, gy, action_kind, buttons)) {
+            return JNI_TRUE;
+        }
         wm.set_cursor_pos(gx, gy);
         const uint64_t target = wm.hit_test_window(gx, gy);
         if (target != 0) {

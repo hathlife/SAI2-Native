@@ -145,6 +145,7 @@ struct WindowObject {
     int64_t user_data = 0;
     uint64_t hinstance = 0x140000000ULL;
     int64_t menu_or_id = 0;
+    uint64_t hmenu = 0; // Win32 HMENU attached by CreateWindowExW (provisional menu POC)
     std::vector<uint8_t> extra_bytes;
     bool visible = false;
     bool destroyed = false;
@@ -210,7 +211,7 @@ public:
     uint16_t register_class_w(const char16_t* class_name, uint64_t wndproc_rip, uint32_t style = 0);
     uint64_t create_window_ex_w(uint32_t ex_style, const char16_t* class_name, const char16_t* title,
                                 uint32_t style, int32_t x, int32_t y, int32_t w, int32_t h,
-                                uint64_t parent_hwnd, int64_t create_param = 0);
+                                uint64_t parent_hwnd, int64_t create_param = 0, uint64_t hmenu = 0);
     bool destroy_window(uint64_t hwnd);
     bool show_window(uint64_t hwnd, int32_t cmd_show);
     bool invalidate_rect(uint64_t hwnd, const WinRect* rect);
@@ -227,6 +228,7 @@ public:
     int64_t get_class_long_ptr_w(uint64_t hwnd, int32_t index) const;
     bool set_window_text_w(uint64_t hwnd, const char16_t* text);
     std::u16string get_window_text_w(uint64_t hwnd) const;
+    uint64_t get_menu_handle(uint64_t hwnd) const;
     std::vector<uint64_t> get_child_windows(uint64_t parent) const;
     std::vector<uint64_t> get_thread_windows(uint32_t tid) const;
 

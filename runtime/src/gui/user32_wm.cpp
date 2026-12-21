@@ -49,7 +49,7 @@ uint16_t WindowManager::register_class_w(const char16_t* class_name, uint64_t wn
 
 uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* class_name, const char16_t* title,
                                            uint32_t style, int32_t x, int32_t y, int32_t w, int32_t h,
-                                           uint64_t parent_hwnd, int64_t create_param) {
+                                           uint64_t parent_hwnd, int64_t create_param, uint64_t hmenu) {
     const std::u16string key = to_lower_u16(class_name);
     uint64_t hwnd = 0;
     uint64_t wndproc_rip = kHleDefWindowProcRip;
@@ -66,6 +66,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->owner_tid = current_guest_tid();
         obj->wndproc_rip = wndproc_rip;
         obj->parent_hwnd = parent_hwnd;
+        obj->hmenu = hmenu;
         obj->class_name = key;
         obj->title = title ? std::u16string(title) : std::u16string();
         obj->style = style;
@@ -130,7 +131,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         }
         cs->lpCreateParams = static_cast<uint64_t>(create_param);
         cs->hInstance = 0x140000000ULL;
-        cs->hMenu = 0ULL;
+        cs->hMenu = hmenu;
         cs->hwndParent = parent_hwnd;
         cs->cy = (h > 0) ? h : 480;
         cs->cx = (w > 0) ? w : 640;
@@ -167,6 +168,12 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         notify_compositor_unlocked();
     }
     return hwnd;
+}
+
+uint64_t WindowManager::get_menu_handle(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    return (it != windows_.end() && it->second) ? it->second->hmenu : 0ULL;
 }
 
 bool WindowManager::destroy_window(uint64_t hwnd) {

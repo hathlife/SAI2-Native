@@ -492,13 +492,64 @@ FindManager& find_mgr() {
 // ============================================================================
 // Lightweight User32 Auxiliary State (Props, Menus, Regions, Clipboard, Caret)
 // ============================================================================
+// Win64 ABI image of MENUITEMINFOW, MENUINFO and the clean-room menu model.
+// SAI builds its top-level menus with CreateMenu/InsertMenuItemW and queries
+// them back with GetMenuItemInfoW/GetMenuInfo to draw its own functional top
+// bar. Keep the model in the HLE process rather than in a host UI toolkit.
+struct MenuItemInfoW64 {
+    uint32_t cbSize;
+    uint32_t fMask;
+    uint32_t fType;
+    uint32_t fState;
+    uint32_t wID;
+    uint64_t hSubMenu;
+    uint64_t hbmpChecked;
+    uint64_t hbmpUnchecked;
+    uint64_t dwItemData;
+    uint64_t dwTypeData;
+    uint32_t cch;
+    uint64_t hbmpItem;
+};
+
+struct MenuInfoW64 {
+    uint32_t cbSize;
+    uint32_t fMask;
+    uint32_t dwStyle;
+    uint32_t cyMax;
+    uint64_t hbrBack;
+    uint32_t dwContextHelpID;
+    uint64_t dwMenuData;
+};
+
+struct MenuItemState {
+    uint32_t fType = 0; // MFT_STRING=0, MFT_SEPARATOR=0x800, ...
+    uint32_t fState = 0; // MFS_DISABLED/GRAYED=0x3, MFS_CHECKED=0x8, ...
+    uint32_t wID = 0;
+    std::u16string text;
+    uint64_t hSubMenu = 0;
+    uint64_t hbmpChecked = 0;
+    uint64_t hbmpUnchecked = 0;
+    uint64_t dwItemData = 0;
+    uint64_t hbmpItem = 0;
+};
+
+struct MenuState {
+    bool popup = false;
+    uint32_t style = 0;
+    uint32_t cyMax = 0;
+    uint64_t hbrBack = 0;
+    uint32_t context_help_id = 0;
+    uint64_t menu_data = 0;
+    std::vector<MenuItemState> items;
+};
+
 struct User32AuxState {
     std::mutex mu;
     uint64_t next_menu = 0x0000000030000100ULL;
     uint64_t next_rgn = 0x0000000031000100ULL;
     uint64_t next_clip_fmt = 0xC100ULL;
     std::unordered_map<uint64_t, std::unordered_map<std::string, uint64_t>> hwnd_props;
-    std::unordered_map<uint64_t, std::vector<uint32_t>> menus;
+    std::unordered_map<uint64_t, MenuState> menus;
     std::unordered_map<uint64_t, recomp::gui::WinRect> regions;
     std::unordered_map<uint32_t, uint64_t> clipboard;
     std::unordered_map<std::string, uint32_t> clip_formats;
@@ -1696,6 +1747,8 @@ void k32_FormatMessageW(CPUContext* c) {
 // ============================================================================
 // USER32.dll Thunks (128/128 real sai2.exe imports)
 // ============================================================================
+extern std::atomic<uint64_t> g_host_main_hwnd;
+extern std::atomic<uint64_t> g_host_menu_root;
 void u32_RegisterClassExW(CPUContext* c) {
     note_api(1, "user32!RegisterClassExW");
     const auto* wc = ptr_of<const uint8_t>(a1(c));
@@ -1728,6 +1781,7 @@ void u32_CreateWindowExW(CPUContext* c) {
     int32_t w = static_cast<int32_t>(a7(c));
     int32_t h = static_cast<int32_t>(a8(c));
     const uint64_t parent = a9(c);
+    const uint64_t hmenu = a10(c);
     const int64_t create_param = static_cast<int64_t>(a12(c));
     if (x == static_cast<int32_t>(0x80000000u)) x = 0;
     if (y == static_cast<int32_t>(0x80000000u)) y = 0;
@@ -1739,9 +1793,12 @@ void u32_CreateWindowExW(CPUContext* c) {
     else cname = ptr_of<const char16_t>(cls_va);
 
     const uint64_t hwnd = recomp::gui::WindowManager::instance().create_window_ex_w(
-        ex_style, cname.c_str(), title_w ? title_w : u"", style, x, y, w, h, parent, create_param);
+        ex_style, cname.c_str(), title_w ? title_w : u"", style, x, y, w, h, parent, create_param, hmenu);
     const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
     if (hwnd) {
+        if (parent == 0 && w >= 640 && t8.find("PaintTool SAI") != std::string::npos) {
+            g_host_main_hwnd.store(hwnd, std::memory_order_release);
+        }
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
@@ -1750,9 +1807,10 @@ void u32_CreateWindowExW(CPUContext* c) {
             std::lock_guard<std::mutex> lk(tel().mu);
             tel().last_window_title = t8;
         }
-        SAI2_LOGW("CreateWindowExW(class='%s', title='%s', %dx%d, style=0x%x, parent=0x%llx) -> hwnd=0x%llx\n",
+        SAI2_LOGW("CreateWindowExW(class='%s', title='%s', %dx%d, style=0x%x, parent=0x%llx, hmenu=0x%llx) -> hwnd=0x%llx\n",
                   recomp::io::utf16_to_utf8(cname.c_str()).c_str(), t8.c_str(), w, h, style,
-                  static_cast<unsigned long long>(parent), static_cast<unsigned long long>(hwnd));
+                  static_cast<unsigned long long>(parent), static_cast<unsigned long long>(hmenu),
+                  static_cast<unsigned long long>(hwnd));
     } else {
         SAI2_LOGW("CreateWindowExW FAILED (class='%s', title='%s', %dx%d, style=0x%x, parent=0x%llx)\n",
                   recomp::io::utf16_to_utf8(cname.c_str()).c_str(), t8.c_str(), w, h, style,
@@ -2171,12 +2229,73 @@ void u32_GetPropW(CPUContext* c) {
     }
     c->gpr[0] = 0ULL;
 }
+// MIIM_* / MFT_* / MFS_* / MF_* values from the public Win32 menu ABI.
+constexpr uint32_t kMiimState = 0x00000001u;
+constexpr uint32_t kMiimId = 0x00000002u;
+constexpr uint32_t kMiimSubmenu = 0x00000004u;
+constexpr uint32_t kMiimCheckMarks = 0x00000008u;
+constexpr uint32_t kMiimType = 0x00000010u;
+constexpr uint32_t kMiimData = 0x00000020u;
+constexpr uint32_t kMiimString = 0x00000040u;
+constexpr uint32_t kMiimBitmap = 0x00000080u;
+constexpr uint32_t kMiimFType = 0x00000100u;
+constexpr uint32_t kMftBitmap = 0x00000004u;
+constexpr uint32_t kMftOwnerDraw = 0x00000100u;
+constexpr uint32_t kMftSeparator = 0x00000800u;
+constexpr uint32_t kMfsChecked = 0x00000008u;
+constexpr uint32_t kMfsDisabled = 0x00000003u;
+constexpr uint32_t kMfPopup = 0x00000010u;
+constexpr uint32_t kMfSeparator = 0x00000800u;
+constexpr uint32_t kMfByPosition = 0x00000400u;
+constexpr uint32_t kMfGreyed = 0x00000001u;
+constexpr uint32_t kMfDisabled = 0x00000002u;
+constexpr uint32_t kMfChecked = 0x00000008u;
+constexpr uint32_t kMimMaxHeight = 0x00000001u;
+constexpr uint32_t kMimBackground = 0x00000002u;
+constexpr uint32_t kMimHelpId = 0x00000004u;
+constexpr uint32_t kMimMenuData = 0x00000008u;
+constexpr uint32_t kMimStyle = 0x00000010u;
+std::atomic<uint64_t> g_host_main_hwnd{0};
+std::atomic<uint64_t> g_host_menu_root{0};
+
+MenuItemState* find_menu_item(MenuState& menu, uint32_t item, bool by_position) {
+    if (by_position) return item < menu.items.size() ? &menu.items[item] : nullptr;
+    for (auto& mi : menu.items) {
+        if (mi.wID == item) return &mi;
+    }
+    return nullptr;
+}
+
+void copy_menu_text_out(MenuItemInfoW64& out, const std::u16string& text) {
+    out.cch = static_cast<uint32_t>(text.size());
+    if (out.dwTypeData == 0 || out.cch == 0) return;
+    auto* dst = ptr_of<char16_t>(out.dwTypeData);
+    if (!dst) return;
+    const size_t cap = out.cch;
+    const size_t n = std::min(text.size(), cap - 1u);
+    if (n) std::memcpy(dst, text.data(), n * sizeof(char16_t));
+    dst[n] = 0;
+    out.cch = static_cast<uint32_t>(n);
+}
+
 void u32_CreateMenu(CPUContext* c) {
     note_api(1, "user32!CreateMenu");
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     const uint64_t h = u32_aux().next_menu;
     u32_aux().next_menu += 4ULL;
-    u32_aux().menus[h] = {};
+    u32_aux().menus[h] = MenuState{};
+    uint64_t expected = 0;
+    g_host_menu_root.compare_exchange_strong(expected, h, std::memory_order_acq_rel);
+    c->gpr[0] = h;
+}
+void u32_CreatePopupMenu(CPUContext* c) {
+    note_api(1, "user32!CreatePopupMenu");
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    const uint64_t h = u32_aux().next_menu;
+    u32_aux().next_menu += 4ULL;
+    MenuState menu{};
+    menu.popup = true;
+    u32_aux().menus[h] = std::move(menu);
     c->gpr[0] = h;
 }
 void u32_DestroyMenu(CPUContext* c) {
@@ -2189,21 +2308,488 @@ void u32_GetMenuItemCount(CPUContext* c) {
     note_api(1, "user32!GetMenuItemCount");
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto it = u32_aux().menus.find(a1(c));
-    c->gpr[0] = (it != u32_aux().menus.end()) ? it->second.size() : 0ULL;
+    c->gpr[0] = (it != u32_aux().menus.end()) ? static_cast<int32_t>(it->second.items.size()) : -1LL;
 }
+
+void insert_menu_item(uint64_t hmenu, uint32_t item, bool by_position, MenuItemState mi) {
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto& items = u32_aux().menus[hmenu].items;
+    size_t pos = items.size();
+    if (by_position) {
+        pos = std::min<size_t>(item, items.size());
+    } else {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].wID == item) { pos = i; break; }
+        }
+    }
+    items.insert(items.begin() + static_cast<std::ptrdiff_t>(pos), std::move(mi));
+}
+
+MenuItemState read_menu_item_info(CPUContext* c) {
+    MenuItemState mi{};
+    auto* src = ptr_of<uint8_t>(a4(c));
+    if (!src) return mi;
+    MenuItemInfoW64 info{};
+    uint32_t cb = 0;
+    std::memcpy(&cb, src, sizeof(cb));
+    const size_t n = cb > 0 ? std::min<size_t>(sizeof(info), cb) : sizeof(info);
+    std::memcpy(&info, src, n);
+    if ((info.fMask & (kMiimFType | kMiimType)) != 0) mi.fType = info.fType;
+    if ((info.fMask & kMiimState) != 0) mi.fState = info.fState;
+    if ((info.fMask & kMiimId) != 0) mi.wID = info.wID;
+    if ((info.fMask & kMiimSubmenu) != 0) mi.hSubMenu = info.hSubMenu;
+    if ((info.fMask & kMiimCheckMarks) != 0) {
+        mi.hbmpChecked = info.hbmpChecked;
+        mi.hbmpUnchecked = info.hbmpUnchecked;
+    }
+    if ((info.fMask & kMiimData) != 0) mi.dwItemData = info.dwItemData;
+    if ((info.fMask & kMiimBitmap) != 0) mi.hbmpItem = info.hbmpItem;
+    if ((info.fMask & (kMiimString | kMiimType)) != 0 && info.dwTypeData != 0) {
+        if ((mi.fType & (kMftBitmap | kMftOwnerDraw)) == 0 &&
+            (mi.fType & kMftSeparator) == 0) {
+            mi.text = ptr_of<char16_t>(info.dwTypeData);
+        }
+    }
+    return mi;
+}
+
 void u32_InsertMenuItemW(CPUContext* c) {
     note_api(1, "user32!InsertMenuItemW");
-    std::lock_guard<std::mutex> lk(u32_aux().mu);
-    u32_aux().menus[a1(c)].push_back(static_cast<uint32_t>(a2(c)));
+    const uint64_t hmenu = a1(c);
+    auto mi = read_menu_item_info(c);
+    insert_menu_item(hmenu, static_cast<uint32_t>(a2(c)), a3(c) != 0, std::move(mi));
     c->gpr[0] = 1ULL;
 }
+
+void u32_InsertMenuW(CPUContext* c) {
+    note_api(1, "user32!InsertMenuW");
+    const uint64_t hmenu = a1(c);
+    const uint32_t pos = static_cast<uint32_t>(a2(c));
+    const uint32_t flags = static_cast<uint32_t>(a3(c));
+    const uint64_t new_item = a4(c);
+    MenuItemState mi{};
+    mi.fType = flags & (kMftBitmap | 0x00000020u /*MENUBARBREAK*/ | 0x00000040u /*MENUBREAK*/ |
+                        kMftOwnerDraw | 0x00000200u /*RADIOCHECK*/ | kMftSeparator);
+    if ((flags & kMfPopup) != 0) {
+        mi.hSubMenu = new_item;
+    } else if ((flags & kMfSeparator) == 0) {
+        mi.wID = static_cast<uint32_t>(new_item);
+    }
+    if (a5(c) != 0) mi.text = ptr_of<char16_t>(a5(c));
+    insert_menu_item(hmenu, pos, (flags & kMfByPosition) != 0, std::move(mi));
+    c->gpr[0] = 1ULL;
+}
+
 void u32_DeleteMenu(CPUContext* c) {
     note_api(1, "user32!DeleteMenu");
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto it = u32_aux().menus.find(a1(c));
-    if (it != u32_aux().menus.end() && !it->second.empty()) it->second.pop_back();
+    if (it == u32_aux().menus.end()) { c->gpr[0] = 0ULL; return; }
+    auto& items = it->second.items;
+    MenuItemState* mi = find_menu_item(it->second, static_cast<uint32_t>(a2(c)), (static_cast<uint32_t>(a3(c)) & kMfByPosition) != 0);
+    if (mi) items.erase(items.begin() + (mi - items.data()));
     c->gpr[0] = 1ULL;
 }
+
+int32_t update_menu_item_state(uint64_t hmenu, uint32_t item, uint32_t flags,
+                               uint32_t clear_mask, uint32_t set_mask) {
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto it = u32_aux().menus.find(hmenu);
+    if (it == u32_aux().menus.end()) return -1;
+    MenuItemState* mi = find_menu_item(it->second, item, (flags & kMfByPosition) != 0);
+    if (!mi) return -1;
+    const int32_t old = static_cast<int32_t>(mi->fState);
+    mi->fState = (mi->fState & ~clear_mask) | set_mask;
+    return old;
+}
+
+void u32_EnableMenuItem(CPUContext* c) {
+    note_api(1, "user32!EnableMenuItem");
+    const uint32_t flags = static_cast<uint32_t>(a3(c));
+    const uint32_t new_state = (flags & (kMfGreyed | kMfDisabled)) != 0 ? kMfsDisabled : 0u;
+    c->gpr[0] = static_cast<uint64_t>(static_cast<int64_t>(
+        update_menu_item_state(a1(c), static_cast<uint32_t>(a2(c)), flags, kMfsDisabled, new_state)));
+}
+
+void u32_CheckMenuItem(CPUContext* c) {
+    note_api(1, "user32!CheckMenuItem");
+    const uint32_t flags = static_cast<uint32_t>(a3(c));
+    const uint32_t set = (flags & kMfChecked) != 0 ? kMfsChecked : 0u;
+    c->gpr[0] = static_cast<uint64_t>(static_cast<int64_t>(
+        update_menu_item_state(a1(c), static_cast<uint32_t>(a2(c)), flags, kMfsChecked, set)));
+}
+
+void u32_GetMenuItemInfoW(CPUContext* c) {
+    note_api(1, "user32!GetMenuItemInfoW");
+    auto* out_ptr = ptr_of<MenuItemInfoW64>(a4(c));
+    if (!out_ptr) { c->gpr[0] = 0ULL; return; }
+    MenuItemInfoW64 out{};
+    std::memcpy(&out, out_ptr, sizeof(out));
+    MenuItemState copy{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        auto it = u32_aux().menus.find(a1(c));
+        if (it != u32_aux().menus.end()) {
+            MenuItemState* mi = find_menu_item(it->second, static_cast<uint32_t>(a2(c)), a3(c) != 0);
+            if (mi) { copy = *mi; found = true; }
+        }
+    }
+    if (!found) { c->gpr[0] = 0ULL; return; }
+    const uint32_t mask = out.fMask;
+    if ((mask & (kMiimFType | kMiimType)) != 0) out.fType = copy.fType;
+    if ((mask & kMiimState) != 0) out.fState = copy.fState;
+    if ((mask & kMiimId) != 0) out.wID = copy.wID;
+    if ((mask & kMiimSubmenu) != 0) out.hSubMenu = copy.hSubMenu;
+    if ((mask & kMiimCheckMarks) != 0) {
+        out.hbmpChecked = copy.hbmpChecked;
+        out.hbmpUnchecked = copy.hbmpUnchecked;
+    }
+    if ((mask & kMiimData) != 0) out.dwItemData = copy.dwItemData;
+    if ((mask & kMiimBitmap) != 0) out.hbmpItem = copy.hbmpItem;
+    if ((mask & (kMiimString | kMiimType)) != 0 &&
+        (copy.fType & (kMftBitmap | kMftOwnerDraw | kMftSeparator)) == 0) {
+        copy_menu_text_out(out, copy.text);
+    }
+    std::memcpy(out_ptr, &out, sizeof(out));
+    c->gpr[0] = 1ULL;
+}
+
+void u32_SetMenuInfo(CPUContext* c) {
+    note_api(1, "user32!SetMenuInfo");
+    auto* src = ptr_of<const MenuInfoW64>(a2(c));
+    if (!src) { c->gpr[0] = 0ULL; return; }
+    const MenuInfoW64 in = *src;
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto it = u32_aux().menus.find(a1(c));
+    if (it == u32_aux().menus.end()) { c->gpr[0] = 0ULL; return; }
+    if ((in.fMask & kMimStyle) != 0) it->second.style = in.dwStyle;
+    if ((in.fMask & kMimMaxHeight) != 0) it->second.cyMax = in.cyMax;
+    if ((in.fMask & kMimBackground) != 0) it->second.hbrBack = in.hbrBack;
+    if ((in.fMask & kMimHelpId) != 0) it->second.context_help_id = in.dwContextHelpID;
+    if ((in.fMask & kMimMenuData) != 0) it->second.menu_data = in.dwMenuData;
+    c->gpr[0] = 1ULL;
+}
+
+void u32_GetMenuInfo(CPUContext* c) {
+    note_api(1, "user32!GetMenuInfo");
+    auto* out = ptr_of<MenuInfoW64>(a2(c));
+    if (!out) { c->gpr[0] = 0ULL; return; }
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto it = u32_aux().menus.find(a1(c));
+    if (it == u32_aux().menus.end()) { c->gpr[0] = 0ULL; return; }
+    const uint32_t old_mask = out->fMask;
+    MenuInfoW64 result{};
+    result.cbSize = sizeof(result);
+    result.fMask = old_mask;
+    result.dwStyle = it->second.style;
+    result.cyMax = it->second.cyMax;
+    result.hbrBack = it->second.hbrBack;
+    result.dwContextHelpID = it->second.context_help_id;
+    result.dwMenuData = it->second.menu_data;
+    *out = result;
+    c->gpr[0] = 1ULL;
+}
+
+void u32_GetMenu(CPUContext* c) {
+    note_api(2, "user32!GetMenu");
+    c->gpr[0] = recomp::gui::WindowManager::instance().get_menu_handle(a1(c));
+}
+
+// POC host non-client menu bar. SAI builds its HMENU tree but never queries or
+// sets it on a window; a native Windows non-client area would paint it.
+struct HostMenuHitRect {
+    int32_t x = 0, y = 0, w = 0, h = 0;
+    int32_t index = -1;
+};
+struct HostMenuUiState {
+    int32_t open_root = -1;
+    int32_t hover_root = -1;
+    int32_t hover_popup = -1;
+    std::vector<HostMenuHitRect> root_rects;
+    std::vector<HostMenuHitRect> popup_rects;
+};
+std::mutex g_host_menu_ui_mu;
+HostMenuUiState g_host_menu_ui;
+constexpr int32_t kHostMenuBarH = 24;
+constexpr int32_t kHostMenuRowH = 22;
+constexpr int32_t kHostMenuItemPadX = 10;
+
+std::u16string host_menu_label(const std::u16string& raw) {
+    std::u16string out;
+    bool escaped_amp = false;
+    for (char16_t ch : raw) {
+        if (ch == u'\t' || ch == 0) break;
+        if (ch == u'&') {
+            if (escaped_amp) out.push_back(u'&');
+            escaped_amp = !escaped_amp;
+            continue;
+        }
+        escaped_amp = false;
+        out.push_back(ch);
+    }
+    return out;
+}
+
+bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
+                           int32_t fb_stride_bytes, int32_t guest_scale) {
+    const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
+    if (!root_handle || !rgba || fb_width <= 0 || fb_height <= 0 || guest_scale <= 0) return false;
+    MenuState root;
+    {
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        auto it = u32_aux().menus.find(root_handle);
+        if (it == u32_aux().menus.end() || it->second.items.empty()) return false;
+        root = it->second;
+    }
+    const int32_t logical_w = std::max(1, fb_width / guest_scale);
+    const int32_t logical_h = std::max(1, fb_height / guest_scale);
+    struct Scratch {
+        int32_t w = 0, h = 0;
+        uint64_t hdc = 0, hbmp = 0, font = 0;
+    };
+    static Scratch scratch;
+    auto& gdi = recomp::gui::GdiManager::instance();
+    if (scratch.w != logical_w || scratch.h != logical_h) {
+        if (scratch.hdc) gdi.delete_dc(scratch.hdc);
+        if (scratch.hbmp) gdi.delete_object(scratch.hbmp);
+        if (scratch.font) gdi.delete_object(scratch.font);
+        scratch = {};
+        recomp::gui::BitmapInfoHeader bmi{};
+        bmi.biSize = sizeof(bmi);
+        bmi.biWidth = logical_w;
+        bmi.biHeight = -logical_h;
+        bmi.biPlanes = 1;
+        bmi.biBitCount = 32;
+        uint64_t bits = 0;
+        scratch.hbmp = gdi.create_dib_section(bmi, &bits);
+        scratch.hdc = gdi.create_compatible_dc(0);
+        if (!scratch.hbmp || !scratch.hdc) return false;
+        gdi.select_object(scratch.hdc, scratch.hbmp);
+        scratch.font = gdi.create_font_w(14, 400, false, u"Tahoma");
+        if (scratch.font) gdi.select_object(scratch.hdc, scratch.font);
+        gdi.set_bk_mode(scratch.hdc, recomp::gui::kBkTransparent);
+        scratch.w = logical_w;
+        scratch.h = logical_h;
+    }
+    auto bmp = gdi.get_object(scratch.hbmp);
+    if (!bmp || !bmp->topdown_pixels()) return false;
+    uint8_t* pixels = bmp->topdown_pixels();
+    auto fill = [&](int32_t x, int32_t y, int32_t w, int32_t h, uint32_t bgra) {
+        x = std::max(0, x); y = std::max(0, y);
+        w = std::min(w, logical_w - x); h = std::min(h, logical_h - y);
+        for (int32_t yy = y; yy < y + h; ++yy) {
+            auto* row = reinterpret_cast<uint32_t*>(pixels + static_cast<size_t>(yy) * bmp->stride_bytes);
+            for (int32_t xx = x; xx < x + w; ++xx) row[xx] = bgra;
+        }
+    };
+    auto label_width = [&](const std::u16string& label) -> int32_t {
+        int32_t cx = 0, cy = 0;
+        if (!gdi.get_text_extent_point32_w(scratch.hdc, label.data(), static_cast<int32_t>(label.size()), &cx, &cy)) {
+            cx = static_cast<int32_t>(label.size()) * 7;
+        }
+        return std::max(12, cx);
+    };
+    auto draw_label = [&](int32_t x, int32_t y, const std::u16string& label, bool selected, bool disabled) {
+        gdi.set_text_color(scratch.hdc, selected ? 0x00FFFFFFu : (disabled ? 0x00808080u : 0x00202020u));
+        gdi.ext_text_out_w(scratch.hdc, x, y + 4, label.data(), static_cast<int32_t>(label.size()), nullptr);
+    };
+    fill(0, 0, logical_w, kHostMenuBarH, 0xFFF0F0F0u);
+    fill(0, kHostMenuBarH - 1, logical_w, 1, 0xFFA0A0A0u);
+    HostMenuUiState next_ui;
+    int32_t hover_root = -1, hover_popup = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
+        next_ui.open_root = g_host_menu_ui.open_root;
+        hover_root = g_host_menu_ui.hover_root;
+        hover_popup = g_host_menu_ui.hover_popup;
+    }
+    int32_t cursor_x = 4;
+    for (size_t i = 0; i < root.items.size(); ++i) {
+        const auto& item = root.items[i];
+        if ((item.fType & kMftSeparator) != 0) continue;
+        const std::u16string label = host_menu_label(item.text);
+        if (label.empty()) continue;
+        const int32_t item_w = label_width(label) + kHostMenuItemPadX * 2;
+        HostMenuHitRect rc{cursor_x, 0, item_w, kHostMenuBarH, static_cast<int32_t>(i)};
+        next_ui.root_rects.push_back(rc);
+        const bool selected = next_ui.open_root == static_cast<int32_t>(i) ||
+                              (next_ui.open_root < 0 && hover_root == static_cast<int32_t>(i));
+        if (selected) fill(rc.x, 0, rc.w, kHostMenuBarH - 1, 0xFFE5E5E5u);
+        draw_label(cursor_x + kHostMenuItemPadX, 0, label, false, (item.fState & kMfsDisabled) == kMfsDisabled);
+        cursor_x += item_w;
+        if (cursor_x + 36 >= logical_w) break;
+    }
+    int32_t popup_h = 0, popup_x = 0, popup_w = 0;
+    if (next_ui.open_root >= 0 && next_ui.open_root < static_cast<int32_t>(root.items.size())) {
+        const uint64_t popup_handle = root.items[next_ui.open_root].hSubMenu;
+        if (popup_handle) {
+            MenuState popup;
+            {
+                std::lock_guard<std::mutex> lk(u32_aux().mu);
+                auto it = u32_aux().menus.find(popup_handle);
+                if (it != u32_aux().menus.end()) popup = it->second;
+            }
+            if (!popup.items.empty()) {
+                int32_t max_w = 160;
+                for (const auto& item : popup.items) {
+                    if ((item.fType & kMftSeparator) != 0) continue;
+                    const std::u16string label = host_menu_label(item.text);
+                    const int32_t extra = item.hSubMenu ? 20 : 0;
+                    max_w = std::max(max_w, label_width(label) + kHostMenuItemPadX * 2 + 12 + extra + 8);
+                }
+                popup_w = std::min(max_w, logical_w - 4);
+                popup_h = static_cast<int32_t>(popup.items.size()) * kHostMenuRowH + 4;
+                popup_x = 4;
+                for (const auto& rr : next_ui.root_rects) {
+                    if (rr.index == next_ui.open_root) {
+                        popup_x = std::clamp(rr.x, 2, std::max(2, logical_w - popup_w - 2));
+                        break;
+                    }
+                }
+                if (kHostMenuBarH + popup_h > logical_h) popup_h = std::max(0, logical_h - kHostMenuBarH);
+                if (popup_h > 0) {
+                    fill(popup_x - 1, kHostMenuBarH - 1, popup_w + 2, popup_h + 2, 0xFF9A9A9Au);
+                    fill(popup_x, kHostMenuBarH, popup_w, popup_h, 0xFFF8F8F8u);
+                    int32_t py = kHostMenuBarH + 2;
+                    for (size_t i = 0; i < popup.items.size(); ++i) {
+                        const auto& item = popup.items[i];
+                        HostMenuHitRect row{popup_x, py, popup_w, kHostMenuRowH, static_cast<int32_t>(i)};
+                        if ((item.fType & kMftSeparator) != 0) {
+                            fill(popup_x + 8, py + kHostMenuRowH / 2, popup_w - 16, 1, 0xFFB0B0B0u);
+                        } else {
+                            next_ui.popup_rects.push_back(row);
+                            const bool hov = hover_popup == static_cast<int32_t>(i);
+                            if (hov) fill(row.x + 1, row.y, row.w - 2, row.h, 0xFF2F7FD8u);
+                            std::u16string label = host_menu_label(item.text);
+                            if (item.hSubMenu) label += u" >";
+                            draw_label(row.x + kHostMenuItemPadX, row.y, label, hov, (item.fState & kMfsDisabled) == kMfsDisabled);
+                        }
+                        py += kHostMenuRowH;
+                        if (py >= logical_h) break;
+                    }
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
+        g_host_menu_ui.root_rects = next_ui.root_rects;
+        g_host_menu_ui.popup_rects = next_ui.popup_rects;
+    }
+    auto blit = [&](int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+        const int32_t px0 = std::max(0, rx);
+        const int32_t py0 = std::max(0, ry);
+        const int32_t px1 = std::min(logical_w, rx + rw);
+        const int32_t py1 = std::min(logical_h, ry + rh);
+        for (int32_t sy = py0; sy < py1; ++sy) {
+            for (int32_t sx = px0; sx < px1; ++sx) {
+                const auto* src = reinterpret_cast<const uint8_t*>(pixels + static_cast<size_t>(sy) * bmp->stride_bytes) + sx * 4;
+                for (int32_t dy = 0; dy < guest_scale; ++dy) {
+                    const int32_t oy = sy * guest_scale + dy;
+                    if (oy < 0 || oy >= fb_height) continue;
+                    uint8_t* out = rgba + static_cast<size_t>(oy) * fb_stride_bytes;
+                    for (int32_t dx = 0; dx < guest_scale; ++dx) {
+                        const int32_t ox = sx * guest_scale + dx;
+                        if (ox < 0 || ox >= fb_width) continue;
+                        out[ox * 4 + 0] = src[2];
+                        out[ox * 4 + 1] = src[1];
+                        out[ox * 4 + 2] = src[0];
+                        out[ox * 4 + 3] = 255u;
+                    }
+                }
+            }
+        }
+    };
+    blit(0, 0, logical_w, kHostMenuBarH);
+    if (popup_h > 0) blit(popup_x - 1, kHostMenuBarH - 1, popup_w + 2, popup_h + 2);
+    return true;
+}
+
+bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t /*buttons*/) {
+    std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
+    auto& ui = g_host_menu_ui;
+    if (ui.root_rects.empty()) return false;
+    auto hit = [&](const std::vector<HostMenuHitRect>& rects) -> int32_t {
+        for (const auto& r : rects) {
+            if (gx >= r.x && gy >= r.y && gx < r.x + r.w && gy < r.y + r.h) return r.index;
+        }
+        return -1;
+    };
+    const int32_t hit_root = hit(ui.root_rects);
+    const int32_t hit_popup = hit(ui.popup_rects);
+    const bool move = (action_kind == 1 || action_kind == 5);
+    const bool down = (action_kind == 0);
+    const bool up = (action_kind == 2);
+    const bool cancel = (action_kind == 3);
+    bool changed = false;
+    if (cancel) {
+        changed = ui.open_root >= 0 || ui.hover_root >= 0 || ui.hover_popup >= 0;
+        ui.open_root = ui.hover_root = ui.hover_popup = -1;
+        return changed;
+    }
+    if (move) {
+        if (ui.open_root >= 0) {
+            if (hit_root >= 0 && hit_root != ui.open_root) {
+                ui.open_root = ui.hover_root = hit_root;
+                ui.hover_popup = -1;
+                ui.popup_rects.clear();
+                return true;
+            }
+            if (ui.hover_popup != hit_popup) { ui.hover_popup = hit_popup; changed = true; }
+            if (ui.hover_root != hit_root) { ui.hover_root = hit_root; }
+        } else if (ui.hover_root != hit_root) {
+            ui.hover_root = hit_root;
+            changed = true;
+        }
+        return changed || hit_root >= 0 || hit_popup >= 0;
+    }
+    if (down) {
+        if (hit_root >= 0) {
+            ui.open_root = (ui.open_root == hit_root) ? -1 : hit_root;
+            ui.hover_root = hit_root;
+            ui.hover_popup = -1;
+            ui.popup_rects.clear();
+            return true;
+        }
+        if (ui.open_root >= 0) {
+            if (hit_popup < 0) { ui.open_root = ui.hover_root = ui.hover_popup = -1; ui.popup_rects.clear(); }
+            return true;
+        }
+        return false;
+    }
+    if (up && ui.open_root >= 0) {
+        if (hit_popup >= 0) {
+            const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
+            uint32_t command_id = 0, state = 0;
+            uint64_t submenu = 0;
+            {
+                std::lock_guard<std::mutex> mlk(u32_aux().mu);
+                auto rit = u32_aux().menus.find(root_handle);
+                if (rit != u32_aux().menus.end() && ui.open_root < static_cast<int32_t>(rit->second.items.size())) {
+                    auto mit = u32_aux().menus.find(rit->second.items[ui.open_root].hSubMenu);
+                    if (mit != u32_aux().menus.end() && hit_popup < static_cast<int32_t>(mit->second.items.size())) {
+                        const auto& mi = mit->second.items[hit_popup];
+                        command_id = mi.wID; submenu = mi.hSubMenu; state = mi.fState;
+                    }
+                }
+            }
+            if (submenu == 0 && command_id != 0 && (state & kMfsDisabled) != kMfsDisabled) {
+                ui.open_root = ui.hover_root = ui.hover_popup = -1;
+                ui.popup_rects.clear();
+                const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
+                if (hwnd) recomp::gui::WindowManager::instance().post_message_hwnd(hwnd, 0x0111u /*WM_COMMAND*/, command_id, 0LL);
+            }
+        }
+        if (ui.open_root >= 0 && hit_popup < 0 && hit_root < 0) {
+            ui.open_root = ui.hover_root = ui.hover_popup = -1;
+            ui.popup_rects.clear();
+        }
+        return true;
+    }
+    return false;
+}
+
 void u32_RegisterClipboardFormatW(CPUContext* c) {
     note_api(1, "user32!RegisterClipboardFormatW");
     const std::string n = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a1(c)));
@@ -2746,6 +3332,15 @@ std::once_flag g_sai2_iat_once;
 
 } // namespace
 
+bool sai2_host_menu_render(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
+                           int32_t fb_stride_bytes, int32_t guest_scale) {
+    return host_menu_render_impl(rgba, fb_width, fb_height, fb_stride_bytes, guest_scale);
+}
+
+bool sai2_host_menu_pointer(int32_t gx, int32_t gy, int32_t action_kind, int32_t buttons) {
+    return host_menu_pointer_impl(gx, gy, action_kind, buttons);
+}
+
 void register_sai2_win32_iat_hle() {
     register_core_hle_modules_and_exports();
     std::call_once(g_sai2_iat_once, []() {
@@ -3013,18 +3608,19 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "EnumDisplayDevicesW", &u32_EnumDisplayDevicesW);
 
         reg("user32.dll", "CreateMenu", &u32_CreateMenu);
-        reg("user32.dll", "CreatePopupMenu", &u32_CreateMenu);
+        reg("user32.dll", "CreatePopupMenu", &u32_CreatePopupMenu);
         reg("user32.dll", "DestroyMenu", &u32_DestroyMenu);
         reg("user32.dll", "GetSystemMenu", &u32_CreateMenu);
-        reg("user32.dll", "SetMenuInfo", &u32_ret_one);
-        reg("user32.dll", "GetMenuInfo", &u32_ret_one);
-        reg("user32.dll", "InsertMenuW", &u32_InsertMenuItemW);
+        reg("user32.dll", "GetMenu", &u32_GetMenu);
+        reg("user32.dll", "SetMenuInfo", &u32_SetMenuInfo);
+        reg("user32.dll", "GetMenuInfo", &u32_GetMenuInfo);
+        reg("user32.dll", "InsertMenuW", &u32_InsertMenuW);
         reg("user32.dll", "InsertMenuItemW", &u32_InsertMenuItemW);
         reg("user32.dll", "DeleteMenu", &u32_DeleteMenu);
-        reg("user32.dll", "EnableMenuItem", &u32_ret_zero);
-        reg("user32.dll", "CheckMenuItem", &u32_ret_zero);
+        reg("user32.dll", "EnableMenuItem", &u32_EnableMenuItem);
+        reg("user32.dll", "CheckMenuItem", &u32_CheckMenuItem);
         reg("user32.dll", "GetMenuItemCount", &u32_GetMenuItemCount);
-        reg("user32.dll", "GetMenuItemInfoW", &u32_ret_zero);
+        reg("user32.dll", "GetMenuItemInfoW", &u32_GetMenuItemInfoW);
         reg("user32.dll", "GetScrollPos", &u32_ret_zero);
         reg("user32.dll", "SetScrollPos", &u32_ret_zero);
         reg("user32.dll", "SetScrollRange", &u32_ret_one);
