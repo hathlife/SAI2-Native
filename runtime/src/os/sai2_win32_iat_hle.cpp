@@ -2020,8 +2020,40 @@ void u32_GetWindowLongPtrW(CPUContext* c) {
 }
 void u32_SetWindowLongPtrW(CPUContext* c) {
     note_api(1, "user32!SetWindowLongPtrW");
+    uint64_t effective = static_cast<uint64_t>(static_cast<int64_t>(a3(c)));
+    bool restore_caption = false;
+    if (static_cast<int32_t>(a2(c)) == -16 /*GWL_STYLE*/) {
+        const uint32_t old_style = static_cast<uint32_t>(
+            recomp::gui::WindowManager::instance().get_window_long_ptr_w(a1(c), -16));
+        constexpr uint32_t kSflCaptionBits = 0x00049000u; // WS_THICKFRAME + SFL caption flags
+        if ((old_style & 0x40000000u) != 0 && (old_style & kSflCaptionBits) == kSflCaptionBits &&
+            (static_cast<uint32_t>(effective) & kSflCaptionBits) != kSflCaptionBits) {
+            // SFL sends a staged GWL_STYLE update that drops its caption flags while
+            // a document view is settling. Windows keeps those nonstandard style bits;
+            // preserve them so the following WM_NCPAINT still draws the caption.
+            effective = (effective & ~static_cast<uint64_t>(kSflCaptionBits)) |
+                        (static_cast<uint64_t>(old_style & kSflCaptionBits));
+            restore_caption = true;
+        }
+    }
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().set_window_long_ptr_w(
-        a1(c), static_cast<int32_t>(a2(c)), static_cast<int64_t>(a3(c))));
+        a1(c), static_cast<int32_t>(a2(c)), static_cast<int64_t>(effective)));
+    if (restore_caption) {
+        const uint64_t style = static_cast<uint32_t>(c->gpr[0]);
+        {
+            std::lock_guard<std::mutex> lk(u32_aux().mu);
+            auto hit = u32_aux().hwnd_props.find(a1(c));
+            if (hit != u32_aux().hwnd_props.end()) {
+                auto pit = hit->second.find("SYSTEMAX-WININFO");
+                if (pit != hit->second.end() && pit->second != 0) {
+                    auto* info = ptr_of<uint8_t>(pit->second);
+                    *reinterpret_cast<uint32_t*>(info + 0xc0) =
+                        static_cast<uint32_t>(style) | 0x00F00000u;
+                }
+            }
+        }
+        recomp::gui::WindowManager::instance().request_nonclient_paint(a1(c), false);
+    }
 }
 void u32_GetMessageW(CPUContext* c) {
     note_api(1, "user32!GetMessageW");
