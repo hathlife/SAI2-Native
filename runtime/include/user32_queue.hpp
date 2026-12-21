@@ -193,6 +193,10 @@ struct WindowObject {
     bool needs_paint = false;
     WinRect dirty_rect{0, 0, 0, 0};
     int32_t x = 0, y = 0, w = 0, h = 0;
+    // Per-window placement state for ShowWindow's SW_MAXIMIZE / SW_MINIMIZE / SW_RESTORE.
+    bool minimized = false;
+    bool maximized = false;
+    int32_t restore_x = 0, restore_y = 0, restore_w = 0, restore_h = 0;
     // Client rectangle in window-local (outer window) coordinates. Maintained
     // by SAI's own WM_NCCALCSIZE handler; GetClientRect returns 0..size.
     WinRect client_rect{0, 0, 0, 0};
@@ -270,6 +274,8 @@ public:
     // Screen-coordinate rectangle (Win32 GetWindowRect semantics for both
     // top-level and WS_CHILD windows).
     bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
+    // WINDOWPLACEMENT normal rectangle in screen coordinates and show state.
+    bool get_window_placement(uint64_t hwnd, uint32_t* show_cmd, WinRect* normal_rect) const;
     // Outer rectangle in the coordinate space accepted by MoveWindow /
     // SetWindowPos: screen coordinates for top-level windows, parent-client
     // coordinates for WS_CHILD windows.

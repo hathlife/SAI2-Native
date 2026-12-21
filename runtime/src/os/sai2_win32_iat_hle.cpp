@@ -1824,7 +1824,7 @@ void u32_CreateWindowExW(CPUContext* c) {
     const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
     if (hwnd) {
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
-        if (parent == 0 && tel().primary_hwnd.load() == 0) {
+        if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
         }
         if (!t8.empty()) {
@@ -1848,10 +1848,46 @@ void u32_DestroyWindow(CPUContext* c) {
     const uint64_t hwnd = a1(c);
     c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
 }
+// SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO+0xc0.
+// Placement bits (WS_MAXIMIZE/WS_MINIMIZE) live in the same word as the
+// caption bits consumed by the non-client painter.
+static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto hit = u32_aux().hwnd_props.find(hwnd);
+    if (hit == u32_aux().hwnd_props.end()) return;
+    auto pit = hit->second.find("SYSTEMAX-WININFO");
+    if (pit == hit->second.end() || pit->second == 0) return;
+    auto* info = ptr_of<uint8_t>(pit->second);
+    auto* style = reinterpret_cast<uint32_t*>(info + 0xc0);
+    *style = (*style & ~0x21000000u /*WS_MAXIMIZE|WS_MINIMIZE*/) |
+             (placement_bits & 0x21000000u);
+}
+
 void u32_ShowWindow(CPUContext* c) {
     note_api(1, "user32!ShowWindow");
-    SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), static_cast<int32_t>(a2(c)));
-    c->gpr[0] = recomp::gui::WindowManager::instance().show_window(a1(c), static_cast<int32_t>(a2(c))) ? 1ULL : 0ULL;
+    int32_t cmd = static_cast<int32_t>(a2(c));
+    if (cmd == 1 /*SW_SHOWNORMAL*/ && a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        cmd = 3; // SAI's primary window starts maximized on the Android display.
+    }
+    SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), cmd);
+    auto& wm = recomp::gui::WindowManager::instance();
+    const uint32_t old_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16));
+    const bool sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
+                                     (old_style & 0x00049000u) == 0x00049000u;
+    if (sfl_decorated_child) {
+        uint32_t predicted = old_style;
+        if (cmd == 3) predicted = (predicted | 0x01000000u) & ~0x20000000u;
+        else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) predicted = (predicted | 0x20000000u) & ~0x01000000u;
+        else if (cmd == 9 || cmd == 1) predicted &= ~0x21000000u;
+        // Publish the placement bit before ShowWindow sends WM_MOVE/WM_SIZE.
+        // SFL's layout code reads this word while deciding whether the new
+        // size is the document's normal (restored) rectangle.
+        sfl_set_virtual_placement_style(a1(c), predicted);
+    }
+    c->gpr[0] = recomp::gui::WindowManager::instance().show_window(a1(c), cmd) ? 1ULL : 0ULL;
+    if (sfl_decorated_child) {
+        sfl_set_virtual_placement_style(a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
+    }
 }
 void u32_UpdateWindow(CPUContext* c) {
     note_api(1, "user32!UpdateWindow");
@@ -1899,6 +1935,18 @@ void u32_EndDeferWindowPos(CPUContext* c) { note_api(1, "user32!EndDeferWindowPo
 void u32_IsWindowVisible(CPUContext* c) {
     note_api(1, "user32!IsWindowVisible");
     c->gpr[0] = recomp::gui::WindowManager::instance().is_window_visible(a1(c)) ? 1ULL : 0ULL;
+}
+void u32_IsZoomed(CPUContext* c) {
+    note_api(1, "user32!IsZoomed");
+    const int64_t style = recomp::gui::WindowManager::instance().get_window_long_ptr_w(
+        a1(c), recomp::gui::kGwlStyle);
+    c->gpr[0] = (static_cast<uint32_t>(style) & 0x01000000u /*WS_MAXIMIZE*/) != 0 ? 1ULL : 0ULL;
+}
+void u32_IsIconic(CPUContext* c) {
+    note_api(1, "user32!IsIconic");
+    const int64_t style = recomp::gui::WindowManager::instance().get_window_long_ptr_w(
+        a1(c), recomp::gui::kGwlStyle);
+    c->gpr[0] = (static_cast<uint32_t>(style) & 0x20000000u /*WS_MINIMIZE*/) != 0 ? 1ULL : 0ULL;
 }
 void u32_GetParent(CPUContext* c) {
     note_api(1, "user32!GetParent");
@@ -2003,12 +2051,11 @@ void u32_GetWindowPlacement(CPUContext* c) {
     if (p) {
         std::memset(p, 0, 44u);
         uint32_t len = 44u, show = 1u;
+        recomp::gui::WinRect normal{};
+        recomp::gui::WindowManager::instance().get_window_placement(a1(c), &show, &normal);
         std::memcpy(p + 0, &len, 4);
         std::memcpy(p + 8, &show, 4);
-        recomp::gui::WinRect r{0, 0, recomp::gui::WindowManager::instance().get_system_metrics(0),
-                               recomp::gui::WindowManager::instance().get_system_metrics(1)};
-        recomp::gui::WindowManager::instance().get_window_rect(a1(c), &r);
-        std::memcpy(p + 28, &r, 16);
+        std::memcpy(p + 28, &normal, 16);
     }
     c->gpr[0] = 1ULL;
 }
@@ -2022,11 +2069,14 @@ void u32_SetWindowLongPtrW(CPUContext* c) {
     note_api(1, "user32!SetWindowLongPtrW");
     uint64_t effective = static_cast<uint64_t>(static_cast<int64_t>(a3(c)));
     bool restore_caption = false;
+    bool sfl_decorated_child = false;
     if (static_cast<int32_t>(a2(c)) == -16 /*GWL_STYLE*/) {
         const uint32_t old_style = static_cast<uint32_t>(
             recomp::gui::WindowManager::instance().get_window_long_ptr_w(a1(c), -16));
         constexpr uint32_t kSflCaptionBits = 0x00049000u; // WS_THICKFRAME + SFL caption flags
-        if ((old_style & 0x40000000u) != 0 && (old_style & kSflCaptionBits) == kSflCaptionBits &&
+        sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
+                              (old_style & kSflCaptionBits) == kSflCaptionBits;
+        if (sfl_decorated_child &&
             (static_cast<uint32_t>(effective) & kSflCaptionBits) != kSflCaptionBits) {
             // SFL sends a staged GWL_STYLE update that drops its caption flags while
             // a document view is settling. Windows keeps those nonstandard style bits;
@@ -2038,20 +2088,24 @@ void u32_SetWindowLongPtrW(CPUContext* c) {
     }
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().set_window_long_ptr_w(
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int64_t>(effective)));
+    if (sfl_decorated_child) {
+        // Keep WS_MAXIMIZE/WS_MINIMIZE coherent in both the OS style and the
+        // SFL virtual style word used by layout and non-client rendering.
+        sfl_set_virtual_placement_style(a1(c), static_cast<uint32_t>(effective));
+    }
     if (restore_caption) {
-        const uint64_t style = static_cast<uint32_t>(c->gpr[0]);
-        {
-            std::lock_guard<std::mutex> lk(u32_aux().mu);
-            auto hit = u32_aux().hwnd_props.find(a1(c));
-            if (hit != u32_aux().hwnd_props.end()) {
-                auto pit = hit->second.find("SYSTEMAX-WININFO");
-                if (pit != hit->second.end() && pit->second != 0) {
-                    auto* info = ptr_of<uint8_t>(pit->second);
-                    *reinterpret_cast<uint32_t*>(info + 0xc0) =
-                        static_cast<uint32_t>(style) | 0x00F00000u;
-                }
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        auto hit = u32_aux().hwnd_props.find(a1(c));
+        if (hit != u32_aux().hwnd_props.end()) {
+            auto pit = hit->second.find("SYSTEMAX-WININFO");
+            if (pit != hit->second.end() && pit->second != 0) {
+                auto* info = ptr_of<uint8_t>(pit->second);
+                *reinterpret_cast<uint32_t*>(info + 0xc0) =
+                    static_cast<uint32_t>(effective) | 0x00F00000u;
             }
         }
+    }
+    if (restore_caption) {
         recomp::gui::WindowManager::instance().request_nonclient_paint(a1(c), false);
     }
 }
@@ -4067,8 +4121,8 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "GetWindowPlacement", &u32_GetWindowPlacement);
         reg("user32.dll", "SetWindowPlacement", &u32_SetWindowPlacement);
         reg("user32.dll", "IsWindowVisible", &u32_IsWindowVisible);
-        reg("user32.dll", "IsIconic", &u32_ret_zero);
-        reg("user32.dll", "IsZoomed", &u32_ret_zero);
+        reg("user32.dll", "IsIconic", &u32_IsIconic);
+        reg("user32.dll", "IsZoomed", &u32_IsZoomed);
         reg("user32.dll", "EnableWindow", &u32_EnableWindow);
         reg("user32.dll", "IsWindowEnabled", &u32_IsWindowEnabled);
         reg("user32.dll", "GetParent", &u32_GetParent);

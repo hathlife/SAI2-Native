@@ -83,6 +83,10 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->y = actual_y;
         obj->w = actual_w;
         obj->h = actual_h;
+        obj->restore_x = actual_x;
+        obj->restore_y = actual_y;
+        obj->restore_w = actual_w;
+        obj->restore_h = actual_h;
         obj->client_rect = WinRect{0, 0, obj->w, obj->h};
         obj->visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
         obj->enabled = (style & 0x08000000u /*WS_DISABLED*/) == 0;
@@ -293,13 +297,85 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
 bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
     bool was_visible = false;
     bool now_visible = false;
+    bool relocate = false;
+    int32_t target_x = 0, target_y = 0, target_w = 0, target_h = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return false;
+        auto& win = *it->second;
         was_visible = it->second->visible;
         now_visible = (cmd_show != 0);
         it->second->visible = now_visible;
+        // SW_SHOWMAXIMIZED / SW_MAXIMIZE and SW_RESTORE change placement, not
+        // just visibility. SAI's caption buttons call ShowWindow(SW_SHOWMAXIMIZED)
+        // for a document child; maximize it inside its parent's client area.
+        constexpr int32_t kSwShowMinimized = 2;
+        constexpr int32_t kSwShowMaximized = 3;
+        constexpr int32_t kSwMinimize = 6;
+        constexpr int32_t kSwShowMinNoActive = 7;
+        constexpr int32_t kSwRestore = 9;
+        constexpr int32_t kSwForceMinimize = 11;
+        const bool want_max = (cmd_show == kSwShowMaximized);
+        const bool want_min = (cmd_show == kSwShowMinimized || cmd_show == kSwMinimize ||
+                               cmd_show == kSwShowMinNoActive || cmd_show == kSwForceMinimize);
+        const bool normal_show = (cmd_show == 1 || cmd_show == 4 || cmd_show == 5 ||
+                                  cmd_show == 8 || cmd_show == 10);
+        const bool want_restore = (cmd_show == kSwRestore) ||
+                                  (normal_show && (win.maximized || win.minimized));
+        if (want_max && !win.maximized) {
+            if (!win.minimized) {
+                win.restore_x = win.x;
+                win.restore_y = win.y;
+                win.restore_w = win.w;
+                win.restore_h = win.h;
+            }
+            win.maximized = true;
+            win.minimized = false;
+            win.style |= 0x01000000u /*WS_MAXIMIZE*/;
+            win.style &= ~0x20000000u /*WS_MINIMIZE*/;
+            target_x = 0;
+            target_y = 0;
+            target_w = desktop_w_.load(std::memory_order_relaxed);
+            target_h = desktop_h_.load(std::memory_order_relaxed);
+            if ((win.style & 0x40000000u /*WS_CHILD*/) != 0 && win.parent_hwnd != 0) {
+                auto pit = windows_.find(win.parent_hwnd);
+                if (pit != windows_.end() && pit->second) {
+                    const auto& pc = pit->second->client_rect;
+                    target_w = std::max<int32_t>(0, pc.right - pc.left);
+                    target_h = std::max<int32_t>(0, pc.bottom - pc.top);
+                }
+            }
+            relocate = target_x != win.x || target_y != win.y ||
+                       target_w != win.w || target_h != win.h;
+        } else if (want_min && !win.minimized) {
+            if (!win.maximized) {
+                win.restore_x = win.x;
+                win.restore_y = win.y;
+                win.restore_w = win.w;
+                win.restore_h = win.h;
+            }
+            win.minimized = true;
+            win.maximized = false;
+            win.style |= 0x20000000u /*WS_MINIMIZE*/;
+            win.style &= ~0x01000000u /*WS_MAXIMIZE*/;
+            target_x = win.restore_x;
+            target_y = win.restore_y;
+            target_w = std::min<int32_t>(win.restore_w, 160);
+            target_h = std::min<int32_t>(win.restore_h, 24);
+            relocate = target_x != win.x || target_y != win.y ||
+                       target_w != win.w || target_h != win.h;
+        } else if (want_restore && (win.maximized || win.minimized)) {
+            win.maximized = false;
+            win.minimized = false;
+            win.style &= ~(0x01000000u | 0x20000000u) /*WS_MAXIMIZE|WS_MINIMIZE*/;
+            target_x = win.restore_x;
+            target_y = win.restore_y;
+            target_w = win.restore_w;
+            target_h = win.restore_h;
+            relocate = target_x != win.x || target_y != win.y ||
+                       target_w != win.w || target_h != win.h;
+        }
         if (now_visible) {
             const bool has_area = it->second->w > 0 && it->second->h > 0;
             it->second->needs_paint = has_area;
@@ -316,6 +392,9 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
                 }
             }
         }
+    }
+    if (relocate) {
+        move_window(hwnd, target_x, target_y, target_w, target_h, true);
     }
     if (now_visible) {
         WinRect outer{};
@@ -474,6 +553,34 @@ bool WindowManager::get_window_rect_local(uint64_t hwnd, WinRect* out_rect) cons
     out_rect->top = w.y;
     out_rect->right = w.x + w.w;
     out_rect->bottom = w.y + w.h;
+    return true;
+}
+
+bool WindowManager::get_window_placement(uint64_t hwnd, uint32_t* show_cmd, WinRect* normal_rect) const {
+    if (!show_cmd || !normal_rect) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    const auto& w = *it->second;
+    *show_cmd = w.maximized ? 3u /*SW_SHOWMAXIMIZED*/ :
+                (w.minimized ? 2u /*SW_SHOWMINIMIZED*/ : 1u /*SW_SHOWNORMAL*/);
+    // rcNormalPosition is in screen coordinates. Stored placement is in the
+    // parent's client space for child windows, so add the client origins of
+    // the ancestor chain (the same coordinate transform as GetWindowRect).
+    int32_t ox = w.restore_x;
+    int32_t oy = w.restore_y;
+    uint64_t cur = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) ? w.parent_hwnd : 0ULL;
+    for (int depth = 0; cur != 0 && depth < 32; ++depth) {
+        auto pit = windows_.find(cur);
+        if (pit == windows_.end() || !pit->second) break;
+        ox += pit->second->x + pit->second->client_rect.left;
+        oy += pit->second->y + pit->second->client_rect.top;
+        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+    }
+    normal_rect->left = ox;
+    normal_rect->top = oy;
+    normal_rect->right = ox + w.restore_w;
+    normal_rect->bottom = oy + w.restore_h;
     return true;
 }
 
@@ -1060,6 +1167,10 @@ int64_t WindowManager::set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64
     case kGwlStyle:
         prev = static_cast<int64_t>(w.style);
         w.style = static_cast<uint32_t>(new_val);
+        // Keep the placement state in sync when the Guest clears or sets the
+        // state bits directly (SFL does this while restoring a document).
+        w.maximized = (w.style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
+        w.minimized = (w.style & 0x20000000u /*WS_MINIMIZE*/) != 0;
         break;
     case kGwlExStyle:
         prev = static_cast<int64_t>(w.ex_style);
@@ -1141,11 +1252,23 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
     case kWmCancelMode:
         if (capture_hwnd_.load(std::memory_order_acquire) == hwnd) release_capture();
         return 0;
-    case kWmSysCommand:
-        if ((static_cast<uint32_t>(wp) & 0xFFF0u) == kScClose) {
-            return send_message(hwnd, kWmClose, 0ULL, 0LL);
+    case kWmSysCommand: {
+        const uint32_t sc = static_cast<uint32_t>(wp) & 0xFFF0u;
+        if (sc == kScClose) return send_message(hwnd, kWmClose, 0ULL, 0LL);
+        if (sc == 0xF020u /*SC_MINIMIZE*/) {
+            show_window(hwnd, 6 /*SW_MINIMIZE*/);
+            return 0;
+        }
+        if (sc == 0xF030u /*SC_MAXIMIZE*/) {
+            show_window(hwnd, 3 /*SW_SHOWMAXIMIZED*/);
+            return 0;
+        }
+        if (sc == 0xF120u /*SC_RESTORE*/) {
+            show_window(hwnd, 9 /*SW_RESTORE*/);
+            return 0;
         }
         return 0;
+    }
     case kWmPaint:
         validate_rect(hwnd, nullptr);
         return 0;

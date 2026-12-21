@@ -463,6 +463,70 @@ bool test_cancel_mode_and_syscommand_defaults() {
     return ok;
 }
 
+bool test_window_placement_state() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+    const uint64_t root = wm.create_window_ex_w(
+        0, u"PlacementRootClass", u"Root", 0, 30, 40, 500, 400, 0);
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"PlacementChildClass", u"Document", 0x460f9820u, 10, 20, 100, 80, root);
+    bool ok = root != 0 && child != 0;
+    uint32_t show = 0;
+    WinRect normal{}, rect{};
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
+          normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
+
+    // SW_SHOWMAXIMIZED fills the parent's client area and retains the normal
+    // rectangle separately from the maximized bounds.
+    ok &= !wm.show_window(child, 3); // ShowWindow returns the previous visibility.
+    const uint32_t max_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
+    ok &= (max_style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
+          rect.right == 500 && rect.bottom == 400;
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 3 &&
+          normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
+
+    // SW_RESTORE returns to the saved normal rectangle and clears both state bits.
+    ok &= wm.show_window(child, 9);
+    const uint32_t restored_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
+    ok &= (restored_style & 0x21000000u) == 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
+          rect.right == 110 && rect.bottom == 100;
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1;
+
+    // SFL clears WS_MAXIMIZE directly through SetWindowLong before repositioning
+    // the restored document. The cached placement state must follow that edit.
+    ok &= wm.show_window(child, 3);
+    const uint32_t zoomed_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
+    ok &= (zoomed_style & 0x01000000u) != 0;
+    wm.set_window_long_ptr_w(child, kGwlStyle, static_cast<int64_t>(zoomed_style & ~0x01000000u));
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
+          normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
+    ok &= wm.move_window(child, 10, 20, 100, 80, false);
+
+    // Default SC_MAXIMIZE / SC_RESTORE / SC_MINIMIZE handling follows the same
+    // placement state machine used by the caption buttons.
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF030u, 0) == 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x01000000u) != 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.right == 500 && rect.bottom == 400;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x21000000u) == 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
+          rect.right == 110 && rect.bottom == 100;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF020u, 0) == 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x20000000u) != 0;
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 2;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
+          rect.right == 110 && rect.bottom == 100;
+
+    wm.destroy_window(root);
+    wm.reset_for_tests();
+    std::printf("[WINDOW-PLACEMENT] maximize_restore_minimize_normal_rect=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
 int32_t g_create_cx = -1;
 int32_t g_create_cy = -1;
 
@@ -1391,6 +1455,7 @@ int main() {
     if (!test_enable_window_semantics()) fail_mask |= (1u << 5);
     if (!test_queue_synchronized_pointer_button_state()) fail_mask |= (1u << 6);
     if (!test_cancel_mode_and_syscommand_defaults()) fail_mask |= (1u << 10);
+    if (!test_window_placement_state()) fail_mask |= (1u << 11);
     if (!test_zero_size_window_contracts()) fail_mask |= (1u << 7);
     if (!test_hit_testing_and_screen_rect_contracts()) fail_mask |= (1u << 8);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);

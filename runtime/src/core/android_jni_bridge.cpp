@@ -723,10 +723,18 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 if (pointer_id != s.close_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up) {
                     if (std::abs(gx - s.close_start_x) <= 24 && std::abs(gy_frame - s.close_start_y) <= 24) {
-                        // A real caption close goes through the system menu
-                        // command so the Guest can intercept SC_CLOSE.
-                        wm.post_message_hwnd(s.close_target, recomp::gui::kWmSysCommand,
-                                             static_cast<uint64_t>(recomp::gui::kScClose), 0LL);
+                        // SFL caption buttons issue the corresponding system-menu
+                        // command on release; the hit code selected on press decides
+                        // whether this is close, minimize, or maximize/restore.
+                        uint64_t command = recomp::gui::kScClose;
+                        if (s.nc_mouse_hit == 8 /*HTMINBUTTON*/) command = 0xF020u; // SC_MINIMIZE
+                        else if (s.nc_mouse_hit == 9 /*HTMAXBUTTON*/) {
+                            const uint32_t style = static_cast<uint32_t>(
+                                wm.get_window_long_ptr_w(s.close_target, recomp::gui::kGwlStyle));
+                            command = (style & 0x01000000u /*WS_MAXIMIZE*/) != 0
+                                          ? 0xF120u /*SC_RESTORE*/ : 0xF030u /*SC_MAXIMIZE*/;
+                        }
+                        wm.post_message_hwnd(s.close_target, recomp::gui::kWmSysCommand, command, 0LL);
                     }
                     s.close_armed = false;
                     s.close_pointer_id = -1;
@@ -833,9 +841,12 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
             const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
-            if (act == InputAction::Down && hit_code == 20 /*HTCLOSE*/) {
+            if (act == InputAction::Down && (hit_code == 20 /*HTCLOSE*/ ||
+                                             hit_code == 8 /*HTMINBUTTON*/ ||
+                                             hit_code == 9 /*HTMAXBUTTON*/)) {
                 s.close_armed = true;
                 s.nc_mouse_active = true;
+                s.nc_mouse_hit = hit_code;
                 s.close_target = nc_target;
                 s.close_pointer_id = pointer_id;
                 s.close_start_x = gx;
