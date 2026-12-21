@@ -615,8 +615,9 @@ std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
 std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows_in_z_order() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<VisibleWindowSnap> out;
-    std::function<void(uint64_t, int32_t, int32_t, int, bool)> emit_tree =
-        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth, bool parent_enabled) {
+    std::function<void(uint64_t, int32_t, int32_t, int, bool, const WinRect*)> emit_tree =
+        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth, bool parent_enabled,
+            const WinRect* parent_clip) {
             if (depth > 32) return;
             auto it = windows_.find(h);
             if (it == windows_.end() || !it->second || !it->second->visible) return;
@@ -625,9 +626,21 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
             const int32_t sx = is_child_win ? (parent_sx + w.x) : w.x;
             const int32_t sy = is_child_win ? (parent_sy + w.y) : w.y;
             const bool effectively_enabled = w.enabled && (!is_child_win || parent_enabled);
-            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled});
+            int32_t clip_left = sx;
+            int32_t clip_top = sy;
+            int32_t clip_right = sx + w.w;
+            int32_t clip_bottom = sy + w.h;
+            if (is_child_win && parent_clip) {
+                clip_left = std::max(clip_left, parent_clip->left);
+                clip_top = std::max(clip_top, parent_clip->top);
+                clip_right = std::max(clip_left, std::min(clip_right, parent_clip->right));
+                clip_bottom = std::max(clip_top, std::min(clip_bottom, parent_clip->bottom));
+            }
+            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled,
+                                            clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top});
+            const WinRect visible_clip{clip_left, clip_top, clip_right, clip_bottom};
             for (uint64_t ch : w.children) {
-                emit_tree(ch, sx, sy, depth + 1, effectively_enabled);
+                emit_tree(ch, sx, sy, depth + 1, effectively_enabled, &visible_clip);
             }
         };
     for (uint64_t h : z_order_) {
@@ -635,7 +648,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
         if (it == windows_.end() || !it->second || !it->second->visible) continue;
         const bool is_child_win = ((it->second->style & 0x40000000u) != 0) && (it->second->parent_hwnd != 0);
         if (is_child_win) continue; // Children are emitted right after their parent
-        emit_tree(h, 0, 0, 0, true);
+        emit_tree(h, 0, 0, 0, true, nullptr);
     }
     return out;
 }
@@ -872,9 +885,9 @@ uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) co
     if (cap != 0) return cap;
     const auto vis = get_visible_windows_in_z_order();
     for (auto it = vis.rbegin(); it != vis.rend(); ++it) {
-        if (!it->enabled) continue;
-        if (logical_x >= it->screen_x && logical_x < it->screen_x + it->w &&
-            logical_y >= it->screen_y && logical_y < it->screen_y + it->h) {
+        if (!it->enabled || it->clip_w <= 0 || it->clip_h <= 0) continue;
+        if (logical_x >= it->clip_x && logical_x < it->clip_x + it->clip_w &&
+            logical_y >= it->clip_y && logical_y < it->clip_y + it->clip_h) {
             return it->hwnd;
         }
     }

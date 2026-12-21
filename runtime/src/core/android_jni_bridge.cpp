@@ -494,6 +494,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         const int32_t guest_top = recomp::os::kSai2HostMenuBarLogicalHeight * sc;
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
         for (const auto& ws : wins) {
+            if (ws.clip_w <= 0 || ws.clip_h <= 0) continue;
             // Compositing is read-only: never allocate (or resurrect) a
             // surface for a HWND that has just been destroyed by the Guest.
             auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
@@ -518,10 +519,14 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             const int32_t dst_y0 = ws.screen_y * sc + guest_top;
             const int32_t dst_x1 = (ws.screen_x + surf->width) * sc;
             const int32_t dst_y1 = (ws.screen_y + surf->height) * sc + guest_top;
-            const int32_t cx0 = std::max<int32_t>(0, dst_x0);
-            const int32_t cy0 = std::max<int32_t>(0, dst_y0);
-            const int32_t cx1 = std::min<int32_t>(out_buf.width, dst_x1);
-            const int32_t cy1 = std::min<int32_t>(out_buf.height, dst_y1);
+            const int32_t clip_x0 = ws.clip_x * sc;
+            const int32_t clip_y0 = ws.clip_y * sc + guest_top;
+            const int32_t clip_x1 = (ws.clip_x + ws.clip_w) * sc;
+            const int32_t clip_y1 = (ws.clip_y + ws.clip_h) * sc + guest_top;
+            const int32_t cx0 = std::max<int32_t>({0, dst_x0, clip_x0});
+            const int32_t cy0 = std::max<int32_t>({0, dst_y0, clip_y0});
+            const int32_t cx1 = std::min<int32_t>({out_buf.width, dst_x1, clip_x1});
+            const int32_t cy1 = std::min<int32_t>({out_buf.height, dst_y1, clip_y1});
             for (int32_t y = cy0; y < cy1; ++y) {
                 const int32_t sy = (y - dst_y0) / sc;
                 const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;

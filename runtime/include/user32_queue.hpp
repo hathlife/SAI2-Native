@@ -241,6 +241,12 @@ public:
         int32_t w = 0;
         int32_t h = 0;
         bool enabled = true;
+        // Visible client rectangle in Guest screen coordinates. WS_CHILD
+        // windows are clipped by every ancestor's client area.
+        int32_t clip_x = 0;
+        int32_t clip_y = 0;
+        int32_t clip_w = 0;
+        int32_t clip_h = 0;
     };
     std::vector<VisibleWindowSnap> get_visible_windows_in_z_order() const;
     bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;

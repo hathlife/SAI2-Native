@@ -326,6 +326,24 @@ bool test_enable_window_semantics() {
     ok &= initial && !disable_return && !after_disable && enable_return && after_enable;
     ok &= !parent_disable_return && !parent_enabled && !child_via_disabled_parent && hit == 0;
     ok &= parent_enable_return && child_after_parent_enable;
+    const uint64_t overflow = wm.create_window_ex_w(
+        0, u"EnableSemanticsOverflow", u"Overflow", 0x50000000u, 250, 150, 100, 80, parent, 0, 0);
+    bool clip_ok = overflow != 0;
+    bool saw_overflow = false;
+    for (const auto& visible : wm.get_visible_windows_in_z_order()) {
+        if (visible.hwnd != overflow) continue;
+        saw_overflow = true;
+        clip_ok &= (visible.screen_x == 260 && visible.screen_y == 160 &&
+                    visible.w == 100 && visible.h == 80 &&
+                    visible.clip_x == 260 && visible.clip_y == 160 &&
+                    visible.clip_w == 50 && visible.clip_h == 50);
+    }
+    clip_ok &= saw_overflow;
+    clip_ok &= (wm.hit_test_window(300, 190) == overflow);
+    clip_ok &= (wm.hit_test_window(330, 190) != overflow);
+    clip_ok &= (wm.hit_test_window(300, 230) != overflow);
+    std::printf("[CHILD-CLIP] visible_rect_hit=%s\n", clip_ok ? "true" : "false");
+    ok &= clip_ok;
     ok &= wm.destroy_window(parent);
     std::printf("[ENABLE-WINDOW] return_parent_propagation=%s\n", ok ? "true" : "false");
     return ok;
