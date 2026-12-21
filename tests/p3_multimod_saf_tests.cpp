@@ -650,6 +650,52 @@ bool test_gate6_ntdll_kernel_and_cleanroom_ini() {
         return false;
     }
 
+    // Overlapped ReadFile uses OVERLAPPED.Offset, not the shared file cursor.
+    // SAI's async .sai2 reader issues non-sequential chunks (262144-byte reads
+    // at arbitrary offsets); pread64 must leave the cursor untouched.
+    std::vector<uint8_t> overlap_pattern(1024);
+    for (size_t i = 0; i < overlap_pattern.size(); ++i) {
+        overlap_pattern[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    uint32_t overlap_written = 0;
+    const uint64_t h_ov_write = hle_CreateFileW(
+        u"C:\\his\\overlap_read.dat", kGenericRead | kGenericWrite, 0, kCreateAlways);
+    hle_WriteFile(h_ov_write, overlap_pattern.data(),
+                  static_cast<uint32_t>(overlap_pattern.size()), &overlap_written);
+    hle_CloseHandle(h_ov_write);
+    const uint64_t h_ov_read = hle_CreateFileW(
+        u"C:\\his\\overlap_read.dat", kGenericRead, 0, kOpenExisting);
+    int64_t overlap_cursor = 0;
+    hle_SetFilePointerEx(h_ov_read, 5, &overlap_cursor, 0);
+    uint8_t overlap_hi[4]{};
+    uint8_t overlap_lo[4]{};
+    uint32_t overlap_hi_n = 0;
+    uint32_t overlap_lo_n = 0;
+    const bool overlap_hi_ok = hle_ReadFile(h_ov_read, overlap_hi, 4, &overlap_hi_n, 260);
+    int64_t overlap_cursor_after_hi = -1;
+    hle_SetFilePointerEx(h_ov_read, 0, &overlap_cursor_after_hi, 1);
+    const bool overlap_lo_ok = hle_ReadFile(h_ov_read, overlap_lo, 4, &overlap_lo_n);
+    int64_t overlap_cursor_after_lo = -1;
+    hle_SetFilePointerEx(h_ov_read, 0, &overlap_cursor_after_lo, 1);
+    hle_CloseHandle(h_ov_read);
+    const bool overlap_ok = overlap_written == overlap_pattern.size() && overlap_hi_ok &&
+                            overlap_lo_ok && overlap_hi_n == 4 && overlap_lo_n == 4 &&
+                            std::memcmp(overlap_hi, overlap_pattern.data() + 260, 4) == 0 &&
+                            std::memcmp(overlap_lo, overlap_pattern.data() + 5, 4) == 0 &&
+                            overlap_cursor_after_hi == 5 && overlap_cursor_after_lo == 9;
+    if (!overlap_ok) {
+        std::fprintf(stderr,
+                     "[P3-OVERLAP] FAIL: written=%u hi_ok=%d hi_n=%u lo_ok=%d lo_n=%u "
+                     "cursor=%lld hi=%02x%02x%02x%02x lo=%02x%02x%02x%02x\n",
+                     overlap_written, overlap_hi_ok ? 1 : 0, overlap_hi_n,
+                     overlap_lo_ok ? 1 : 0, overlap_lo_n,
+                     static_cast<long long>(overlap_cursor_after_hi),
+                     overlap_hi[0], overlap_hi[1], overlap_hi[2], overlap_hi[3],
+                     overlap_lo[0], overlap_lo[1], overlap_lo[2], overlap_lo[3]);
+        return false;
+    }
+    std::printf("[P3-OVERLAP] explicit_offset_read=true cursor_preserved=true ok=true\n");
+
     // 3. Clean-room line-preserving INI HLE
     auto& ini = PrivateProfileStore::instance();
     ini.clear_cache();

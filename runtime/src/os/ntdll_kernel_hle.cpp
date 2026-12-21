@@ -898,14 +898,17 @@ uint64_t hle_CreateFileW(const char16_t* path, uint32_t access, uint32_t /*share
 #endif
 }
 
-bool hle_ReadFile(uint64_t handle, void* buf, uint32_t bytes_to_read, uint32_t* out_read) {
+bool hle_ReadFile(uint64_t handle, void* buf, uint32_t bytes_to_read, uint32_t* out_read,
+                  uint64_t overlapped_offset) {
     auto ent = recomp::io::GuestHandleTable::instance().lookup(handle);
     if (!ent || ent->posix_fd < 0 || !buf) {
         hle_SetLastError(kErrorInvalidHandle);
         return false;
     }
 #if defined(__linux__) || defined(__ANDROID__)
-    const ssize_t r = read(ent->posix_fd, buf, bytes_to_read);
+    const ssize_t r = (overlapped_offset != UINT64_MAX)
+        ? pread64(ent->posix_fd, buf, bytes_to_read, static_cast<off64_t>(overlapped_offset))
+        : read(ent->posix_fd, buf, bytes_to_read);
     if (r < 0) {
         hle_SetLastError(kErrorAccessDenied);
         return false;

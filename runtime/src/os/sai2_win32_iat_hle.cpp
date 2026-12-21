@@ -1330,9 +1330,35 @@ void k32_CreateFileA(CPUContext* c) {
 void k32_ReadFile(CPUContext* c) {
     note_api(0, "kernel32!ReadFile");
     uint32_t got = 0;
-    const bool ok = hle_ReadFile(a1(c), ptr_of<void>(a2(c)), static_cast<uint32_t>(a3(c)), &got);
+    const uint64_t ov = a5(c);
+    uint64_t ov_off = ~0ULL;
+    if (ov) {
+        // Win64 OVERLAPPED: union at +16 is { uint32 Offset, uint32 OffsetHigh }.
+        // Overlapped reads address this offset instead of the shared file cursor.
+        const auto* p = ptr_of<const uint8_t>(ov);
+        ov_off = static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(p + 16)) |
+                 (static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(p + 20)) << 32);
+    }
+    const bool ok = hle_ReadFile(a1(c), ptr_of<void>(a2(c)), static_cast<uint32_t>(a3(c)), &got,
+                                  ov ? ov_off : UINT64_MAX);
     if (a4(c)) *ptr_of<uint32_t>(a4(c)) = got;
     c->gpr[0] = ok ? 1ULL : 0ULL;
+    if (ov && ok) {
+        auto* p = ptr_of<uint8_t>(ov);
+        *reinterpret_cast<uint64_t*>(p + 0) = 0; // Internal = STATUS_SUCCESS
+        *reinterpret_cast<uint64_t*>(p + 8) = got; // InternalHigh = bytes transferred
+        const uint64_t event_handle = *reinterpret_cast<const uint64_t*>(p + 24);
+        if (event_handle != 0) {
+            if (auto event = sync_mgr().find(event_handle);
+                event && event->kind == SyncKind::Event) {
+                {
+                    std::lock_guard<std::mutex> lk(event->mu);
+                    event->signaled = true;
+                }
+                event->cv.notify_all();
+            }
+        }
+    }
 }
 void k32_CloseHandle(CPUContext* c) {
     note_api(0, "kernel32!CloseHandle");
