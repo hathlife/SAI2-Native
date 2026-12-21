@@ -604,7 +604,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
     uint64_t proc = 0;
     bool size_changed = false;
     bool pos_changed = false;
-    int32_t nw = 0, nh = 0, nx = 0, ny = 0;
+    int32_t nx = 0, ny = 0;
     const int32_t requested_w = std::max<int32_t>(0, w);
     const int32_t requested_h = std::max<int32_t>(0, h);
     {
@@ -620,8 +620,6 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         win.h = requested_h;
         nx = win.x;
         ny = win.y;
-        nw = win.w;
-        nh = win.h;
         proc = win.wndproc_rip;
         if (repaint && win.visible && win.w > 0 && win.h > 0) {
             win.needs_paint = true;
@@ -642,8 +640,14 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
     }
     if (size_changed && proc != 0) {
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(nh & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(nw & 0xFFFF));
+        // WM_SIZE reports the CLIENT area size, not the outer frame size.
+        // SFL dialogs lay out their bottom button row directly from lParam.
+        WinRect client{};
+        get_client_bounds(hwnd, &client);
+        const int32_t client_w = std::max<int32_t>(0, client.right - client.left);
+        const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(client_w & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
     }
     if (repaint && size_changed) request_nonclient_paint(hwnd, false);
@@ -661,7 +665,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     bool size_changed = false;
     bool pos_changed = false;
     bool now_vis = false;
-    int32_t nw = 0, nh = 0, nx = 0, ny = 0;
+    int32_t nx = 0, ny = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
@@ -683,8 +687,6 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         if (flags & kSwpHideWindow) win.visible = false;
         nx = win.x;
         ny = win.y;
-        nw = win.w;
-        nh = win.h;
         now_vis = win.visible;
         proc = win.wndproc_rip;
         if (win.visible && win.w > 0 && win.h > 0 && (size_changed || (flags & kSwpShowWindow))) {
@@ -704,8 +706,12 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
     }
     if (size_changed && proc != 0) {
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(nh & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(nw & 0xFFFF));
+        WinRect client{};
+        get_client_bounds(hwnd, &client);
+        const int32_t client_w = std::max<int32_t>(0, client.right - client.left);
+        const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(client_w & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
     }
     if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {

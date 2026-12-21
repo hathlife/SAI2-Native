@@ -553,12 +553,26 @@ struct MoveCapture {
 };
 MoveCapture g_move_capture;
 
+struct SizeCapture {
+    uint64_t hwnd = 0;
+    int32_t cx = 0;
+    int32_t cy = 0;
+    int32_t count = 0;
+};
+SizeCapture g_size_capture;
+
 int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
     if (msg == kWmMove) {
         g_move_capture.hwnd = hwnd;
         g_move_capture.x = static_cast<int16_t>(static_cast<uint16_t>(lp & 0xFFFF));
         g_move_capture.y = static_cast<int16_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
         ++g_move_capture.count;
+    }
+    if (msg == kWmSize) {
+        g_size_capture.hwnd = hwnd;
+        g_size_capture.cx = static_cast<int32_t>(static_cast<uint16_t>(lp & 0xFFFF));
+        g_size_capture.cy = static_cast<int32_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
+        ++g_size_capture.count;
     }
     if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
         auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
@@ -693,6 +707,20 @@ bool test_hit_testing_and_screen_rect_contracts() {
     if (got_async_move) wm.dispatch_message(move_msg);
     ok &= g_move_capture.hwnd == parent && g_move_capture.x == 120 && g_move_capture.y == 150;
 
+    // WM_SIZE carries CLIENT width/height, not the outer frame dimensions.
+    // The inset WndProc above turns outer 340x230 into a 322x204 client area.
+    bool size_ok = true;
+    g_size_capture = {};
+    size_ok &= wm.set_window_pos(parent, 120, 140, 340, 230, 0);
+    size_ok &= g_size_capture.count > 0 && g_size_capture.hwnd == parent &&
+               g_size_capture.cx == 322 && g_size_capture.cy == 204;
+    // MoveWindow: outer 360x240 -> client 342x214 (insets 10,20,18,26 total).
+    g_size_capture = {};
+    size_ok &= wm.move_window(parent, 130, 150, 360, 240, false);
+    size_ok &= g_size_capture.count > 0 && g_size_capture.hwnd == parent &&
+               g_size_capture.cx == 342 && g_size_capture.cy == 214;
+    ok &= size_ok;
+
     if (!ok) {
         WinRect dr{}, dl{};
         wm.get_client_bounds(parent, &cb);
@@ -737,6 +765,7 @@ bool test_hit_testing_and_screen_rect_contracts() {
     wm.destroy_window(parent);
     wm.reset_for_tests();
     std::printf("[HIT-RECT] child_screen_rect_direct_child_flags_capture_disabled=%s\n", ok ? "true" : "false");
+    std::printf("[WM-SIZE] SetWindowPos_MoveWindow_client_dims_not_outer=%s\n", size_ok ? "true" : "false");
     return ok;
 }
 
