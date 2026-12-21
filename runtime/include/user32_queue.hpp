@@ -37,7 +37,10 @@ inline constexpr uint32_t kWmClose = 0x0010u;
 inline constexpr uint32_t kWmQuit = 0x0012u;
 inline constexpr uint32_t kWmNcCreate = 0x0081u;
 inline constexpr uint32_t kWmNcDestroy = 0x0082u;
+inline constexpr uint32_t kWmNcCalcSize = 0x0083u;
 inline constexpr uint32_t kWmNcHitTest = 0x0084u;
+inline constexpr uint32_t kWmNcPaint = 0x0085u;
+inline constexpr uint32_t kWmNcActivate = 0x0086u;
 inline constexpr uint32_t kWmKeyDown = 0x0100u;
 inline constexpr uint32_t kWmKeyUp = 0x0101u;
 inline constexpr uint32_t kWmChar = 0x0102u;
@@ -56,6 +59,10 @@ inline constexpr uint32_t kWmMButtonUp = 0x0208u;
 inline constexpr uint32_t kWmMouseWheel = 0x020Au;
 inline constexpr uint32_t kWmMouseHWheel = 0x020Eu;
 inline constexpr uint32_t kWmMouseLeave = 0x02A3u;
+inline constexpr uint32_t kWmNcMouseMove = 0x00A0u;
+inline constexpr uint32_t kWmNcLButtonDown = 0x00A1u;
+inline constexpr uint32_t kWmNcLButtonUp = 0x00A2u;
+inline constexpr uint32_t kWmNcMouseLeave = 0x02A2u;
 inline constexpr uint32_t kWmPointerUpdate = 0x0245u;
 inline constexpr uint32_t kWmPointerDown = 0x0246u;
 inline constexpr uint32_t kWmPointerUp = 0x0247u;
@@ -154,6 +161,14 @@ struct WindowObject {
     bool needs_paint = false;
     WinRect dirty_rect{0, 0, 0, 0};
     int32_t x = 0, y = 0, w = 0, h = 0;
+    // Client rectangle in window-local (outer window) coordinates. Maintained
+    // by SAI's own WM_NCCALCSIZE handler; GetClientRect returns 0..size.
+    WinRect client_rect{0, 0, 0, 0};
+    std::vector<uint8_t> nc_hit_map;
+    int32_t nc_cell = 4;
+    int32_t nc_cols = 0;
+    int32_t nc_rows = 0;
+    bool nc_hit_dirty = true;
 };
 
 struct ThreadMessageQueue {
@@ -219,7 +234,14 @@ public:
     bool invalidate_rect(uint64_t hwnd, const WinRect* rect);
     bool validate_rect(uint64_t hwnd, const WinRect* rect);
     bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
+    bool get_client_bounds(uint64_t hwnd, WinRect* out_rect) const;
     bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
+    void refresh_nonclient_metrics(uint64_t hwnd);
+    void rebuild_nonclient_hit_cache(uint64_t hwnd);
+    void request_nonclient_paint(uint64_t hwnd, bool activate = false);
+    int nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, int32_t screen_y) const;
+    bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
+    bool client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t cy, int32_t* out_x, int32_t* out_y) const;
     bool move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint);
     bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags);
     uint64_t get_parent(uint64_t hwnd) const;
@@ -263,7 +285,6 @@ public:
     };
     // Overflowing WS_CHILD pages whose offset is controlled by custom scrolling.
     std::vector<ScrollBarSnap> get_scrollbars() const;
-    bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
     void set_cursor_pos(int32_t x, int32_t y) noexcept {
         cursor_x_.store(x, std::memory_order_relaxed);
         cursor_y_.store(y, std::memory_order_relaxed);
@@ -282,6 +303,9 @@ public:
     bool kill_timer(uint64_t hwnd, uint64_t timer_id);
 
     uint64_t set_focus(uint64_t hwnd);
+    // Cross-thread/UI-thread safe focus update: publishes the new focus
+    // immediately and queues WM_KILLFOCUS/WM_SETFOCUS without blocking the caller.
+    uint64_t request_focus_async(uint64_t hwnd);
     uint64_t get_focus() const noexcept { return focus_hwnd_.load(std::memory_order_acquire); }
     uint64_t set_capture(uint64_t hwnd);
     bool release_capture();

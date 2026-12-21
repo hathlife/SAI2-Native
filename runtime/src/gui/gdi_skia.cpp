@@ -100,7 +100,9 @@ uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
 
 std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
     WinRect rc{};
-    if (!WindowManager::instance().get_client_rect(hwnd, &rc)) return nullptr;
+    // One window DIB covers the entire outer window. Client DCs translate by
+    // the WM_NCCALCSIZE inset; GetWindowDC paints the frame in the same DIB.
+    if (!WindowManager::instance().get_window_rect(hwnd, &rc)) return nullptr;
     const int32_t w = std::max<int32_t>(1, rc.right - rc.left);
     const int32_t h = std::max<int32_t>(1, rc.bottom - rc.top);
 
@@ -132,6 +134,13 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         std::lock_guard<std::mutex> lk(mu_);
         auto fit = objs_.find(hbmp);
         if (fit != objs_.end()) fresh = fit->second;
+        if (fresh && fresh->topdown_pixels()) {
+            // Guest heap reuse is common after closing Options. Never expose
+            // stale pixels from a retired surface while a control has not yet
+            // painted its entire new client/non-client DIB.
+            std::memset(fresh->topdown_pixels(), 0, static_cast<size_t>(fresh->stride_bytes) * fresh->height);
+            fresh->has_pixels = true;
+        }
         // A second allocator may have installed a correctly sized surface
         // while we released mu_ to allocate. Keep that one and discard ours.
         auto current = hwnd_surfaces_.find(hwnd);
@@ -191,8 +200,34 @@ uint64_t GdiManager::get_dc(uint64_t hwnd) {
     dc->state.selected_font = 0x35000001ULL;
     dc->state.selected_brush = 0x35000002ULL;
     dc->state.selected_pen = 0x35000003ULL;
+    WinRect client{};
+    if (WindowManager::instance().get_client_bounds(hwnd, &client)) {
+        dc->state.viewport_org_x = client.left;
+        dc->state.viewport_org_y = client.top;
+        dc->clip_left = client.left;
+        dc->clip_top = client.top;
+        dc->clip_right = client.right;
+        dc->clip_bottom = client.bottom;
+    }
     dcs_[dc->hdc] = dc;
     return dc->hdc;
+}
+
+uint64_t GdiManager::get_window_dc(uint64_t hwnd) {
+    WinRect wr{};
+    WindowManager::instance().get_window_rect(hwnd, &wr);
+    const uint64_t hdc = get_dc(hwnd);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = dcs_.find(hdc);
+    if (it != dcs_.end() && it->second) {
+        it->second->state.viewport_org_x = 0;
+        it->second->state.viewport_org_y = 0;
+        it->second->clip_left = 0;
+        it->second->clip_top = 0;
+        it->second->clip_right = wr.right - wr.left;
+        it->second->clip_bottom = wr.bottom - wr.top;
+    }
+    return hdc;
 }
 
 void GdiManager::forget_window(uint64_t hwnd) {

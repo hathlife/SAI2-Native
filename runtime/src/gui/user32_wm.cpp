@@ -77,6 +77,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->y = y;
         obj->w = w > 0 ? w : 640;
         obj->h = h > 0 ? h : 480;
+        obj->client_rect = WinRect{0, 0, obj->w, obj->h};
         obj->visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
         obj->enabled = (style & 0x08000000u /*WS_DISABLED*/) == 0;
         obj->needs_paint = obj->visible;
@@ -162,12 +163,18 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         destroy_window(hwnd);
         return 0;
     }
+    // Real Windows performs WM_NCCALCSIZE after WM_NCCREATE and before
+    // WM_CREATE. SAI uses GetClientRect during WM_CREATE to lay out children,
+    // so publishing the SFL inset only after WM_CREATE would shift Windows
+    // away from their painted/interactive positions.
+    refresh_nonclient_metrics(hwnd);
     const int64_t cr_res = call_window_proc_w(wndproc_rip, hwnd, kWmCreate, 0ULL, cs_lparam);
     free_cs();
     if (cr_res == -1) {
         destroy_window(hwnd);
         return 0;
     }
+    if ((style & 0x10000000u) != 0) request_nonclient_paint(hwnd, true);
     if ((style & 0x10000000u) != 0) {
         notify_compositor_unlocked();
     }
@@ -257,7 +264,10 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
             }
         }
     }
-    if (now_visible) notify_compositor_unlocked();
+    if (now_visible) {
+        request_nonclient_paint(hwnd, true);
+        notify_compositor_unlocked();
+    }
     return was_visible;
 }
 
@@ -360,8 +370,17 @@ bool WindowManager::get_client_rect(uint64_t hwnd, WinRect* out_rect) const {
     if (it == windows_.end() || !it->second) return false;
     out_rect->left = 0;
     out_rect->top = 0;
-    out_rect->right = it->second->w;
-    out_rect->bottom = it->second->h;
+    out_rect->right = std::max<int32_t>(1, it->second->client_rect.right - it->second->client_rect.left);
+    out_rect->bottom = std::max<int32_t>(1, it->second->client_rect.bottom - it->second->client_rect.top);
+    return true;
+}
+
+bool WindowManager::get_client_bounds(uint64_t hwnd, WinRect* out_rect) const {
+    if (!out_rect) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    *out_rect = it->second->client_rect;
     return true;
 }
 
@@ -375,6 +394,153 @@ bool WindowManager::get_window_rect(uint64_t hwnd, WinRect* out_rect) const {
     out_rect->right = it->second->x + it->second->w;
     out_rect->bottom = it->second->y + it->second->h;
     return true;
+}
+
+void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
+    WinRect outer{};
+    WinRect old_client{};
+    if (!get_window_rect(hwnd, &outer) || !get_client_bounds(hwnd, &old_client)) return;
+    // Win64 NCCALCSIZE_PARAMS: RECT rgrc[3] followed by PWINDOWPOS lppos.
+    // SAI's SFL handler reads and rewrites rgrc[0] in place, so the structure
+    // must live in Guest-accessible memory.
+    struct NcCalcSizeParams64 {
+        WinRect rgrc[3];
+        uint64_t lppos;
+    };
+    static_assert(sizeof(NcCalcSizeParams64) == 56);
+    auto* params = static_cast<NcCalcSizeParams64*>(
+        recomp::mem::hle_calloc(1, sizeof(NcCalcSizeParams64)));
+    if (!params) return;
+    params->rgrc[0] = outer;
+    params->rgrc[1] = outer;
+    params->rgrc[2] = WinRect{outer.left + old_client.left, outer.top + old_client.top,
+                              outer.left + old_client.right, outer.top + old_client.bottom};
+    params->lppos = 0;
+    send_message(hwnd, kWmNcCalcSize, 1ULL, static_cast<int64_t>(reinterpret_cast<uintptr_t>(params)));
+    const WinRect desired = params->rgrc[0];
+    recomp::mem::hle_free(params);
+    const int32_t w = outer.right - outer.left;
+    const int32_t h = outer.bottom - outer.top;
+    WinRect client{desired.left - outer.left, desired.top - outer.top,
+                   desired.right - outer.left, desired.bottom - outer.top};
+    // Reject a default/empty result or an invalid inset. The authored SFL
+    // handler returns a non-empty sub-rectangle for its skinned windows.
+    if (client.right <= client.left || client.bottom <= client.top ||
+        client.left < 0 || client.top < 0 || client.right > w || client.bottom > h) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return;
+        it->second->client_rect = client;
+        it->second->nc_hit_dirty = true;
+    }
+    GdiManager::instance().forget_window(hwnd);
+}
+
+void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {
+    const auto vis = get_visible_windows_in_z_order();
+    const VisibleWindowSnap* snap = nullptr;
+    for (const auto& v : vis) {
+        if (v.hwnd == hwnd) { snap = &v; break; }
+    }
+    if (!snap) return;
+    WinRect client{};
+    uint32_t style = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return;
+        client = it->second->client_rect;
+        style = it->second->style;
+    }
+    constexpr int32_t cell = 4;
+    const int32_t cols = (snap->w + cell - 1) / cell;
+    const int32_t rows = (snap->h + cell - 1) / cell;
+    if (cols <= 0 || rows <= 0 || cols > 2048 || rows > 2048) return;
+    if ((style & 0x40000000u) != 0 && client.left == 0 && client.top == 0 &&
+        client.right == snap->w && client.bottom == snap->h) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it != windows_.end() && it->second) {
+            it->second->nc_hit_map.clear();
+            it->second->nc_cols = 0;
+            it->second->nc_rows = 0;
+            it->second->nc_hit_dirty = false;
+        }
+        return;
+    }
+    std::vector<uint8_t> map(static_cast<size_t>(cols) * rows, 1u); // HTCLIENT
+    for (int32_t row = 0; row < rows; ++row) {
+        const int32_t ly = std::min(snap->h - 1, row * cell + cell / 2);
+        for (int32_t col = 0; col < cols; ++col) {
+            const int32_t lx = std::min(snap->w - 1, col * cell + cell / 2);
+            // Custom top-level SFL popups paint and hit-test their whole
+            // surface through WM_NCHITTEST even when no frame inset remains.
+            const bool is_child = (style & 0x40000000u) != 0;
+            if (is_child && lx >= client.left && lx < client.right && ly >= client.top && ly < client.bottom) continue;
+            const int32_t sx = snap->screen_x + lx;
+            const int32_t sy = snap->screen_y + ly;
+            const int64_t lp = static_cast<int64_t>(
+                (static_cast<uint32_t>(sy & 0xFFFF) << 16) | static_cast<uint32_t>(sx & 0xFFFF));
+            const int64_t code = send_message(hwnd, kWmNcHitTest, 0ULL, lp);
+            if (code >= 0 && code <= 255) map[static_cast<size_t>(row) * cols + col] = static_cast<uint8_t>(code);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second || it->second->w != snap->w || it->second->h != snap->h) return;
+        it->second->nc_hit_map = std::move(map);
+        it->second->nc_cell = cell;
+        it->second->nc_cols = cols;
+        it->second->nc_rows = rows;
+        it->second->nc_hit_dirty = false;
+    }
+}
+
+int WindowManager::nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, int32_t screen_y) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return 1;
+    const auto& w = *it->second;
+    if (w.nc_hit_map.empty() || w.nc_cols <= 0 || w.nc_rows <= 0) return 1;
+    int32_t ox = w.x;
+    int32_t oy = w.y;
+    int32_t sx = screen_x, sy = screen_y;
+    if ((w.style & 0x40000000u) != 0) {
+        // Convert the point to this window's outer-local frame by using its
+        // screen origin from the same coordinate walk as snapshots.
+        uint64_t cur = w.parent_hwnd;
+        for (int depth = 0; cur != 0 && depth < 32; ++depth) {
+            auto pit = windows_.find(cur);
+            if (pit == windows_.end() || !pit->second) break;
+            ox += pit->second->x + pit->second->client_rect.left;
+            oy += pit->second->y + pit->second->client_rect.top;
+            cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+        }
+    }
+    const int32_t lx = sx - ox;
+    const int32_t ly = sy - oy;
+    if (lx < 0 || ly < 0 || lx >= w.w || ly >= w.h) return 1;
+    const int32_t col = lx / w.nc_cell;
+    const int32_t row = ly / w.nc_cell;
+    if (col < 0 || row < 0 || col >= w.nc_cols || row >= w.nc_rows) return 1;
+    return w.nc_hit_map[static_cast<size_t>(row) * w.nc_cols + col];
+}
+
+void WindowManager::request_nonclient_paint(uint64_t hwnd, bool activate) {
+    bool dirty = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return;
+        dirty = it->second->nc_hit_dirty || it->second->nc_hit_map.empty();
+    }
+    if (dirty) rebuild_nonclient_hit_cache(hwnd);
+    if (activate) send_message(hwnd, kWmNcActivate, 1ULL, 0LL);
+    send_message(hwnd, kWmNcPaint, 1ULL, 0LL);
 }
 
 bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint) {
@@ -403,6 +569,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
             win.dirty_rect = WinRect{0, 0, win.w, win.h};
         }
     }
+    if (size_changed) refresh_nonclient_metrics(hwnd);
     if (pos_changed && proc != 0) {
         const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
                                                 static_cast<uint32_t>(nx & 0xFFFF));
@@ -413,6 +580,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
                                                 static_cast<uint32_t>(nw & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
     }
+    if (repaint && size_changed) request_nonclient_paint(hwnd, false);
     if (repaint) notify_compositor_unlocked();
     return true;
 }
@@ -422,6 +590,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     constexpr uint32_t kSwpNoMove = 0x0002u;
     constexpr uint32_t kSwpShowWindow = 0x0040u;
     constexpr uint32_t kSwpHideWindow = 0x0080u;
+    constexpr uint32_t kSwpFrameChanged = 0x0020u;
     uint64_t proc = 0;
     bool size_changed = false;
     bool pos_changed = false;
@@ -457,6 +626,8 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             win.dirty_rect = WinRect{0, 0, win.w, win.h};
         }
     }
+    const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
+    if (refresh_frame) refresh_nonclient_metrics(hwnd);
     if (pos_changed && proc != 0) {
         const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
                                                 static_cast<uint32_t>(nx & 0xFFFF));
@@ -466,6 +637,9 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(nh & 0xFFFF) << 16) |
                                                 static_cast<uint32_t>(nw & 0xFFFF));
         call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
+    }
+    if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {
+        request_nonclient_paint(hwnd, false);
     }
     if (now_vis) notify_compositor_unlocked();
     return true;
@@ -616,15 +790,17 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<VisibleWindowSnap> out;
     std::function<void(uint64_t, int32_t, int32_t, int, bool, const WinRect*)> emit_tree =
-        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth, bool parent_enabled,
+        [&](uint64_t h, int32_t parent_client_sx, int32_t parent_client_sy, int depth, bool parent_enabled,
             const WinRect* parent_clip) {
             if (depth > 32) return;
             auto it = windows_.find(h);
             if (it == windows_.end() || !it->second || !it->second->visible) return;
             const auto& w = *it->second;
             const bool is_child_win = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) && (w.parent_hwnd != 0);
-            const int32_t sx = is_child_win ? (parent_sx + w.x) : w.x;
-            const int32_t sy = is_child_win ? (parent_sy + w.y) : w.y;
+            // WS_CHILD x/y are relative to the parent's client origin, not its
+            // outer frame/title bar.
+            const int32_t sx = is_child_win ? (parent_client_sx + w.x) : w.x;
+            const int32_t sy = is_child_win ? (parent_client_sy + w.y) : w.y;
             const bool effectively_enabled = w.enabled && (!is_child_win || parent_enabled);
             int32_t clip_left = sx;
             int32_t clip_top = sy;
@@ -639,9 +815,15 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
             out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled,
                                             clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top,
                                             w.parent_hwnd});
-            const WinRect visible_clip{clip_left, clip_top, clip_right, clip_bottom};
+            const int32_t client_left = sx + w.client_rect.left;
+            const int32_t client_top = sy + w.client_rect.top;
+            const int32_t client_right = sx + w.client_rect.right;
+            const int32_t client_bottom = sy + w.client_rect.bottom;
+            const WinRect visible_clip{
+                std::max(client_left, clip_left), std::max(client_top, clip_top),
+                std::min(client_right, clip_right), std::min(client_bottom, clip_bottom)};
             for (uint64_t ch : w.children) {
-                emit_tree(ch, sx, sy, depth + 1, effectively_enabled, &visible_clip);
+                emit_tree(ch, client_left, client_top, depth + 1, effectively_enabled, &visible_clip);
             }
         };
     for (uint64_t h : z_order_) {
@@ -687,18 +869,38 @@ bool WindowManager::screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t s
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second) return false;
-    int32_t ox = it->second->x;
-    int32_t oy = it->second->y;
+    int32_t ox = it->second->x + it->second->client_rect.left;
+    int32_t oy = it->second->y + it->second->client_rect.top;
     uint64_t cur = ((it->second->style & 0x40000000u) != 0) ? it->second->parent_hwnd : 0ULL;
     for (int depth = 0; cur != 0 && depth < 32; ++depth) {
         auto pit = windows_.find(cur);
         if (pit == windows_.end() || !pit->second) break;
-        ox += pit->second->x;
-        oy += pit->second->y;
+        ox += pit->second->x + pit->second->client_rect.left;
+        oy += pit->second->y + pit->second->client_rect.top;
         cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
     }
     if (out_x) *out_x = sx - ox;
     if (out_y) *out_y = sy - oy;
+    return true;
+}
+
+bool WindowManager::client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t cy,
+                                            int32_t* out_x, int32_t* out_y) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    int32_t ox = it->second->x + it->second->client_rect.left;
+    int32_t oy = it->second->y + it->second->client_rect.top;
+    uint64_t cur = ((it->second->style & 0x40000000u) != 0) ? it->second->parent_hwnd : 0ULL;
+    for (int depth = 0; cur != 0 && depth < 32; ++depth) {
+        auto pit = windows_.find(cur);
+        if (pit == windows_.end() || !pit->second) break;
+        ox += pit->second->x + pit->second->client_rect.left;
+        oy += pit->second->y + pit->second->client_rect.top;
+        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+    }
+    if (out_x) *out_x = cx + ox;
+    if (out_y) *out_y = cy + oy;
     return true;
 }
 
@@ -849,7 +1051,8 @@ int64_t WindowManager::dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg,
         if (it == windows_.end() || !it->second) return 0;
         proc_rip = it->second->wndproc_rip;
     }
-    return call_window_proc_w(proc_rip, hwnd, msg, wp, lp);
+    const int64_t result = call_window_proc_w(proc_rip, hwnd, msg, wp, lp);
+    return result;
 }
 
 uint64_t WindowManager::set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elapse_ms, uint64_t timer_proc_rip) {
@@ -887,6 +1090,17 @@ uint64_t WindowManager::set_focus(uint64_t hwnd) {
     if (prev != hwnd) {
         if (prev != 0) send_message(prev, kWmKillFocus, hwnd, 0);
         if (hwnd != 0) send_message(hwnd, kWmSetFocus, prev, 0);
+    }
+    return prev;
+}
+
+uint64_t WindowManager::request_focus_async(uint64_t hwnd) {
+    const uint64_t prev = focus_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
+    if (prev != hwnd) {
+        // Never use send_message here: Android UI/input threads may hold locks
+        // that the Guest thread needs while it waits for a host action (SAF).
+        if (prev != 0) post_message_hwnd(prev, kWmKillFocus, hwnd, 0);
+        if (hwnd != 0) post_message_hwnd(hwnd, kWmSetFocus, prev, 0);
     }
     return prev;
 }

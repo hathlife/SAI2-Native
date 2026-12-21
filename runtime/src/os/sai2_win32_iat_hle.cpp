@@ -1843,7 +1843,11 @@ void u32_UpdateWindow(CPUContext* c) {
 }
 void u32_RedrawWindow(CPUContext* c) {
     note_api(1, "user32!RedrawWindow");
-    recomp::gui::WindowManager::instance().invalidate_rect(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)));
+    auto& wm = recomp::gui::WindowManager::instance();
+    wm.invalidate_rect(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)));
+    if ((static_cast<uint32_t>(a4(c)) & 0x0400u /*RDW_FRAME*/) != 0) {
+        wm.request_nonclient_paint(a1(c), false);
+    }
     c->gpr[0] = 1ULL;
 }
 void u32_InvalidateRgn(CPUContext* c) {
@@ -1932,21 +1936,23 @@ void u32_GetWindowRect(CPUContext* c) {
 void u32_AdjustWindowRectEx(CPUContext* c) { note_api(1, "user32!AdjustWindowRectEx"); c->gpr[0] = 1ULL; }
 void u32_ClientToScreen(CPUContext* c) {
     note_api(1, "user32!ClientToScreen");
-    recomp::gui::WinRect r{};
-    if (a2(c) && recomp::gui::WindowManager::instance().get_window_rect(a1(c), &r)) {
-        auto* pt = ptr_of<int32_t>(a2(c));
-        pt[0] += r.left;
-        pt[1] += r.top;
+    auto* pt = ptr_of<int32_t>(a2(c));
+    int32_t sx = 0, sy = 0;
+    if (pt && recomp::gui::WindowManager::instance().client_to_screen_coords(
+                  a1(c), pt[0], pt[1], &sx, &sy)) {
+        pt[0] = sx;
+        pt[1] = sy;
     }
     c->gpr[0] = 1ULL;
 }
 void u32_ScreenToClient(CPUContext* c) {
     note_api(1, "user32!ScreenToClient");
-    recomp::gui::WinRect r{};
-    if (a2(c) && recomp::gui::WindowManager::instance().get_window_rect(a1(c), &r)) {
-        auto* pt = ptr_of<int32_t>(a2(c));
-        pt[0] -= r.left;
-        pt[1] -= r.top;
+    auto* pt = ptr_of<int32_t>(a2(c));
+    int32_t cx = 0, cy = 0;
+    if (pt && recomp::gui::WindowManager::instance().screen_to_client_coords(
+                  a1(c), pt[0], pt[1], &cx, &cy)) {
+        pt[0] = cx;
+        pt[1] = cy;
     }
     c->gpr[0] = 1ULL;
 }
@@ -2066,6 +2072,7 @@ void u32_EndPaint(CPUContext* c) {
     c->gpr[0] = recomp::gui::GdiManager::instance().end_paint(a1(c), ptr_of<const recomp::gui::PaintStruct64>(a2(c))) ? 1ULL : 0ULL;
 }
 void u32_GetDC(CPUContext* c) { note_api(1, "user32!GetDC"); c->gpr[0] = recomp::gui::GdiManager::instance().get_dc(a1(c)); }
+void u32_GetWindowDC(CPUContext* c) { note_api(1, "user32!GetWindowDC"); c->gpr[0] = recomp::gui::GdiManager::instance().get_window_dc(a1(c)); }
 void u32_ReleaseDC(CPUContext* c) { note_api(1, "user32!ReleaseDC"); c->gpr[0] = recomp::gui::GdiManager::instance().release_dc(a1(c), a2(c)) ? 1ULL : 0ULL; }
 void u32_FillRect(CPUContext* c) {
     note_api(1, "user32!FillRect");
@@ -4311,7 +4318,7 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "BeginPaint", &u32_BeginPaint);
         reg("user32.dll", "EndPaint", &u32_EndPaint);
         reg("user32.dll", "GetDC", &u32_GetDC);
-        reg("user32.dll", "GetWindowDC", &u32_GetDC);
+    reg("user32.dll", "GetWindowDC", &u32_GetWindowDC);
         reg("user32.dll", "ReleaseDC", &u32_ReleaseDC);
         reg("user32.dll", "FillRect", &u32_FillRect);
         reg("user32.dll", "FrameRect", &u32_FrameRect);

@@ -100,6 +100,10 @@ struct InteractiveRuntimeState {
     int32_t scroll_drag_travel = 1;
     int32_t scroll_drag_max_offset = 0;
     uint64_t scroll_drag_content = 0;
+    bool nc_mouse_active = false;
+    bool nc_client_mode = false;
+    int32_t nc_mouse_hit = 1;
+    uint64_t nc_mouse_hwnd = 0;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -130,96 +134,6 @@ struct InteractiveRuntimeState {
 InteractiveRuntimeState& rt() {
     static InteractiveRuntimeState s;
     return s;
-}
-
-constexpr int32_t kGuestScrollbarWidth = 17;
-constexpr int32_t kGuestScrollbarThumbWidth = 11;
-constexpr int32_t kGuestScrollStep = 15;
-
-struct GuestScrollbarMetrics {
-    int32_t track_x = 0;
-    int32_t track_y = 0;
-    int32_t track_h = 0;
-    int32_t thumb_y = 0;
-    int32_t thumb_h = 0;
-    int32_t travel = 1;
-};
-
-GuestScrollbarMetrics guest_scrollbar_metrics(const recomp::gui::WindowManager::ScrollBarSnap& bar) {
-    GuestScrollbarMetrics m{};
-    m.track_x = bar.viewport_x + bar.viewport_w - kGuestScrollbarWidth;
-    m.track_y = bar.viewport_y;
-    m.track_h = bar.viewport_h;
-    const int64_t proportional = static_cast<int64_t>(bar.viewport_h) * bar.viewport_h /
-                                 std::max<int32_t>(1, bar.content_h);
-    m.thumb_h = std::min<int32_t>(bar.viewport_h, std::max<int32_t>(28, static_cast<int32_t>(proportional)));
-    m.travel = std::max<int32_t>(1, bar.viewport_h - m.thumb_h);
-    m.thumb_y = bar.viewport_y + (bar.max_offset > 0
-        ? static_cast<int32_t>(std::lround(static_cast<double>(bar.offset) * m.travel / bar.max_offset))
-        : 0);
-    return m;
-}
-
-bool guest_scrollbar_hit(const recomp::gui::WindowManager::ScrollBarSnap& bar,
-                         const GuestScrollbarMetrics& m, int32_t gx, int32_t gy) {
-    return gx >= m.track_x && gx < m.track_x + kGuestScrollbarWidth &&
-           gy >= m.track_y && gy < m.track_y + m.track_h;
-}
-
-void draw_guest_scrollbars(InteractiveRuntimeState& s, uint8_t* dst, int32_t fb_w, int32_t fb_h,
-                           size_t dst_stride, int32_t scale, int32_t guest_top) {
-    auto fill = [&](int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint8_t r, uint8_t g, uint8_t b) {
-        x0 = std::max<int32_t>(0, x0);
-        y0 = std::max<int32_t>(0, y0);
-        x1 = std::min<int32_t>(fb_w, x1);
-        y1 = std::min<int32_t>(fb_h, y1);
-        for (int32_t y = y0; y < y1; ++y) {
-            uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
-            for (int32_t x = x0; x < x1; ++x) {
-                row[x * 4 + 0] = r;
-                row[x * 4 + 1] = g;
-                row[x * 4 + 2] = b;
-                row[x * 4 + 3] = 0xFFu;
-            }
-        }
-    };
-    for (const auto& bar : recomp::gui::WindowManager::instance().get_scrollbars()) {
-        const auto m = guest_scrollbar_metrics(bar);
-        const int32_t x0 = m.track_x * scale;
-        const int32_t x1 = (m.track_x + kGuestScrollbarWidth) * scale;
-        const int32_t y0 = m.track_y * scale + guest_top;
-        const int32_t y1 = (m.track_y + m.track_h) * scale + guest_top;
-        fill(x0, y0, x1, y1, 228, 228, 228);
-        const int32_t thumb_x0 = (m.track_x + (kGuestScrollbarWidth - kGuestScrollbarThumbWidth) / 2) * scale;
-        const int32_t thumb_x1 = thumb_x0 + kGuestScrollbarThumbWidth * scale;
-        const int32_t thumb_y0 = m.thumb_y * scale + guest_top;
-        const int32_t thumb_y1 = (m.thumb_y + m.thumb_h) * scale + guest_top;
-        fill(thumb_x0, thumb_y0, thumb_x1, thumb_y1, 112, 112, 112);
-    }
-}
-
-void update_guest_scrollbar_drag(InteractiveRuntimeState& s, int32_t gx, int32_t gy) {
-    if (!s.scroll_drag_active || s.scroll_drag_travel <= 0) return;
-    const double range = static_cast<double>(s.scroll_drag_max_offset);
-    const int32_t desired = std::clamp<int32_t>(
-        s.scroll_drag_start_offset + static_cast<int32_t>(std::lround(
-            static_cast<double>(gy - s.scroll_drag_start_y) * range / s.scroll_drag_travel)),
-        0, s.scroll_drag_max_offset);
-    // SAI maps a negative wheel notch to a negative child Y (positive scroll
-    // offset), so the sent-step bookkeeping is signed opposite to the offset.
-    const int32_t target_steps = -static_cast<int32_t>(
-        std::lround(desired / static_cast<double>(kGuestScrollStep)));
-    const int32_t delta_steps = target_steps - s.scroll_drag_sent_steps;
-    if (delta_steps == 0 || s.scroll_drag_content == 0) return;
-    const int16_t delta = static_cast<int16_t>(std::clamp(delta_steps, -200, 200) * 120);
-    const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
-    auto& wm = recomp::gui::WindowManager::instance();
-    wm.set_cursor_pos(gx, gy);
-    const int64_t lparam = static_cast<int64_t>(
-        (static_cast<uint32_t>(gy & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
-    if (wm.post_message_hwnd(s.scroll_drag_content, recomp::gui::kWmMouseWheel, wparam, lparam)) {
-        s.scroll_drag_sent_steps += std::clamp(delta_steps, -200, 200);
-    }
 }
 
 // One blocking comdlg32 request at a time. The Guest UI thread waits here while
@@ -508,8 +422,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     if (width <= 0 || height <= 0) return JNI_FALSE;
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.scroll_drag_active = false;
-    s.scroll_drag_pointer = -1;
 
     if (s.width == width && s.height == height && s.dib_va != 0) {
         return JNI_TRUE;
@@ -595,7 +507,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     bool composited_guest = false;
     if (s.sai2_boot_started) {
         const int32_t sc = std::max<int32_t>(1, s.guest_scale);
-        const int32_t guest_top = recomp::os::kSai2HostMenuBarLogicalHeight * sc;
+        // SAI now renders its own SFL title bar, menu row and non-client frame
+        // at desktop origin (0,0). The old in-surface host menu reservation
+        // would cover the native title bar and shift all pointer coordinates.
+        const int32_t guest_top = 0;
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
         for (const auto& ws : wins) {
             if (ws.clip_w <= 0 || ws.clip_h <= 0) continue;
@@ -666,12 +581,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     }
 
     if (s.sai2_boot_started) {
-        recomp::os::sai2_host_menu_render(
-            dst, out_buf.width, out_buf.height, static_cast<int32_t>(dst_stride), s.guest_scale);
-        draw_guest_scrollbars(s, dst, out_buf.width, out_buf.height, dst_stride, s.guest_scale,
-                              recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale);
+        recomp::os::sai2_host_menu_render(dst, out_buf.width, out_buf.height,
+                                          static_cast<int32_t>(dst_stride), s.guest_scale);
     }
-
     ANativeWindow_unlockAndPost(win);
     ANativeWindow_release(win);
     s.present_count++;
@@ -742,71 +654,116 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
-    const int32_t guest_gy = std::max<int32_t>(
-        0, gy_frame - recomp::os::kSai2HostMenuBarLogicalHeight);
-
+    if (s.sai2_boot_started &&
+        recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
+        return JNI_TRUE;
+    }
     if (s.sai2_boot_started) {
         auto& wm = recomp::gui::WindowManager::instance();
-        if (s.scroll_drag_active && pointer_id == s.scroll_drag_pointer) {
-            if (act == InputAction::Move || act == InputAction::Up || act == InputAction::Cancel) {
-                update_guest_scrollbar_drag(s, gx, guest_gy);
-            }
-            if (act == InputAction::Up || act == InputAction::Cancel) {
-                s.scroll_drag_active = false;
-                s.scroll_drag_pointer = -1;
+        auto screen_lparam = [&]() -> int64_t {
+            return static_cast<int64_t>(
+                (static_cast<uint32_t>(gy_frame & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
+        };
+        if (s.nc_mouse_active) {
+            const uint64_t capture = wm.get_capture();
+            const bool captured_by_other = capture != 0 && capture != s.nc_mouse_hwnd;
+            const bool normal_mouse = captured_by_other || s.nc_client_mode;
+            const uint64_t capture_target = capture != 0 ? capture : s.nc_mouse_hwnd;
+                        if (act == InputAction::Move || act == InputAction::HoverMove) {
+                wm.set_cursor_pos(gx, gy_frame);
+                if (normal_mouse) {
+                    int32_t lx = 0, ly = 0;
+                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
+                        const int64_t lp = static_cast<int64_t>(
+                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                        wm.post_message_hwnd(capture_target, recomp::gui::kWmMouseMove, 1ULL, lp);
+                    }
+                } else {
+                    wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcMouseMove,
+                                         static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());
+                }
+            } else if (act == InputAction::Up) {
+                wm.set_cursor_pos(gx, gy_frame);
+                if (normal_mouse) {
+                    int32_t lx = 0, ly = 0;
+                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
+                        const int64_t lp = static_cast<int64_t>(
+                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                        wm.post_message_hwnd(capture_target, recomp::gui::kWmLButtonUp, 0ULL, lp);
+                    }
+                } else {
+                    wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcLButtonUp,
+                                         static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());
+                }
+                s.nc_mouse_active = false;
+                s.nc_client_mode = false;
+            } else if (act == InputAction::Cancel) {
+                s.nc_mouse_active = false;
             }
             return JNI_TRUE;
         }
-        if (!s.scroll_drag_active && act == InputAction::Down) {
-            for (const auto& bar : wm.get_scrollbars()) {
-                const auto m = guest_scrollbar_metrics(bar);
-                if (!guest_scrollbar_hit(bar, m, gx, guest_gy)) continue;
-                wm.set_cursor_pos(gx, guest_gy);
-                wm.set_focus(bar.content_hwnd);
-                s.scroll_drag_active = true;
-                s.scroll_drag_pointer = pointer_id;
-                s.scroll_drag_content = bar.content_hwnd;
-                s.scroll_drag_start_y = guest_gy;
-                s.scroll_drag_sent_steps = -static_cast<int32_t>(std::lround(
-                    bar.offset / static_cast<double>(kGuestScrollStep)));
-                s.scroll_drag_max_offset = bar.max_offset;
-                s.scroll_drag_travel = m.travel;
-                int32_t target = bar.offset;
-                if (guest_gy < m.thumb_y || guest_gy >= m.thumb_y + m.thumb_h) {
-                    // Click on the track centers the thumb under the pointer.
-                    const double ratio = static_cast<double>(guest_gy - m.track_y - m.thumb_h / 2) / m.travel;
-                    target = std::clamp<int32_t>(static_cast<int32_t>(std::lround(ratio * bar.max_offset)),
-                                                 0, bar.max_offset);
-                    s.scroll_drag_start_offset = target;
-                    update_guest_scrollbar_drag(s, gx, guest_gy);
+        const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
+        if (nc_target != 0) {
+            const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            recomp::gui::WinRect captured_rect{};
+            if (act == InputAction::Down && hit_code == 1 && wm.get_capture() == nc_target &&
+                wm.get_window_rect(nc_target, &captured_rect) &&
+                captured_rect.right - captured_rect.left >= 1600 &&
+                captured_rect.bottom - captured_rect.top >= 1000) {
+                int32_t lx = 0, ly = 0;
+                if (wm.screen_to_client_coords(nc_target, gx, gy_frame, &lx, &ly)) {
+                    const int64_t lp = static_cast<int64_t>(
+                        (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                    wm.post_message_hwnd(nc_target, recomp::gui::kWmLButtonDown, 1ULL, lp);
+                    s.nc_mouse_active = true;
+                    s.nc_client_mode = true;
+                    s.nc_mouse_hit = hit_code;
+                    s.nc_mouse_hwnd = nc_target;
+                    return JNI_TRUE;
                 }
-                s.scroll_drag_start_offset = target;
-                return JNI_TRUE;
+            }
+            if (hit_code != 1 || wm.get_capture() != 0) {
+                recomp::gui::WinRect wr{}, cr{};
+                wm.get_window_rect(nc_target, &wr);
+                wm.get_client_bounds(nc_target, &cr);
+                            }
+            if (hit_code != 1 /*HTCLIENT*/) {
+                wm.set_cursor_pos(gx, gy_frame);
+                const int64_t lp = screen_lparam();
+                wm.post_message_hwnd(nc_target, recomp::gui::kWmNcMouseMove,
+                                     static_cast<uint64_t>(hit_code), lp);
+                if (act == InputAction::Down) {
+                    wm.post_message_hwnd(nc_target, recomp::gui::kWmNcLButtonDown,
+                                         static_cast<uint64_t>(hit_code), lp);
+                    if (hit_code == 6 || hit_code == 7) {
+                        int32_t lx = 0, ly = 0;
+                        if (wm.screen_to_client_coords(nc_target, gx, gy_frame, &lx, &ly)) {
+                            const int64_t client_lp = static_cast<int64_t>(
+                                (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                            wm.post_message_hwnd(nc_target, recomp::gui::kWmLButtonDown, 1ULL, client_lp);
+                        }
+                    }
+                    s.nc_mouse_active = true;
+                    // SFL's non-client scrollbar tracker captures its pane and
+                    // consumes ordinary pressed mouse moves after the NC hit.
+                    s.nc_client_mode = (hit_code == 6 || hit_code == 7);
+                    s.nc_mouse_hit = hit_code;
+                    s.nc_mouse_hwnd = nc_target;
+                }
+                if (act == InputAction::Down || act == InputAction::HoverMove ||
+                    act == InputAction::HoverEnter) {
+                    return JNI_TRUE;
+                }
             }
         }
     }
 
+    if (s.sai2_boot_started &&
+        recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
+        return JNI_TRUE;
+    }
     auto& router = StylusInputRouter::instance();
     auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
-    if (s.sai2_boot_started) {
-        // A press that began on the canvas owns the pointer until Up/Cancel,
-        // even if it moves into or releases inside the Host menu band. Skipping
-        // the Host hit-test here lets that release reach SAI instead of leaving
-        // GuestPointerDispatcher stuck in its pressed state.
-        const bool pointer_captured = router.has_active_stylus() || dispatcher.has_pressed_pointer();
-        if (!pointer_captured &&
-            recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
-            return JNI_TRUE;
-        }
-        // The Guest desktop and WinTab logical desktop both start below the
-        // Host menu bar. Shift every sample, including history, before Router
-        // normalizes it into the SPSC ring; no pen sample may leak into the bar.
-        const float inset = static_cast<float>(
-            recomp::os::kSai2HostMenuBarLogicalHeight * sc);
-        pkt.phys_y = std::max(0.0f, y - inset);
-        for (auto& hp : hist) hp.phys_y = std::max(0.0f, hp.phys_y - inset);
-    }
-
     const bool accepted = router.process_packet(pkt);
     if (!accepted) {
         if (tt == InputToolType::Finger) s.palm_rejected++;
@@ -875,10 +832,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouse
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
-    if (gy_frame < recomp::os::kSai2HostMenuBarLogicalHeight) return JNI_FALSE;
-    const int32_t gy = static_cast<int32_t>(std::lround(
-        (y - static_cast<float>(recomp::os::kSai2HostMenuBarLogicalHeight * sc)) /
-        static_cast<float>(sc)));
+    const int32_t gy = gy_frame;
     auto& wm = recomp::gui::WindowManager::instance();
     wm.set_cursor_pos(gx, gy);
     const uint64_t hit = wm.hit_test_window(gx, gy);
@@ -904,19 +858,23 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouse
         scroll_owner = parent;
     }
     const uint64_t target = scrollable ? scroll_owner : hit;
-    if (scrollable && wm.get_focus() != target) wm.set_focus(target);
+    if (scrollable && wm.get_focus() != target) wm.request_focus_async(target);
     // WM_MOUSEWHEEL carries screen coordinates in lParam and a signed delta in
     // the high word of wParam (120 per wheel notch).
     const int64_t lparam = static_cast<int64_t>(
         (static_cast<uint32_t>(gy & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
+    auto wheel_delta = [](float axis) -> int16_t {
+        return static_cast<int16_t>(std::clamp<long>(
+            std::lround(static_cast<double>(axis) * 120.0), -32768L, 32767L));
+    };
     bool posted = false;
     if (std::fabs(static_cast<float>(v_scroll)) > 1e-4f) {
-        const int16_t delta = static_cast<int16_t>(std::lround(static_cast<float>(v_scroll) * 120.0f));
+        const int16_t delta = wheel_delta(v_scroll);
         const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
         posted |= wm.post_message_hwnd(target, recomp::gui::kWmMouseWheel, wparam, lparam);
     }
     if (std::fabs(static_cast<float>(h_scroll)) > 1e-4f) {
-        const int16_t delta = static_cast<int16_t>(std::lround(static_cast<float>(h_scroll) * 120.0f));
+        const int16_t delta = wheel_delta(h_scroll);
         const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
         posted |= wm.post_message_hwnd(target, recomp::gui::kWmMouseHWheel, wparam, lparam);
     }

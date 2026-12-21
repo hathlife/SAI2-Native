@@ -119,6 +119,12 @@ struct GdiDc {
     uint64_t hwnd = 0; // Non-zero for window DCs, 0 for memory DCs
     GdiDcState state{};
     std::vector<GdiDcState> saved_states;
+    // Surface-space clip bounds. Client DCs exclude the non-client frame;
+    // GetWindowDC covers the whole window surface. Memory DCs stay unbounded.
+    int32_t clip_left = -0x3fffffff;
+    int32_t clip_top = -0x3fffffff;
+    int32_t clip_right = 0x3fffffff;
+    int32_t clip_bottom = 0x3fffffff;
 };
 
 // Convert Win32 COLORREF (0x00BBGGRR) -> BGRA8 little-endian uint32_t (0xFFRRGGBB in mem: B, G, R, A)
@@ -138,6 +144,7 @@ public:
 
     uint64_t create_compatible_dc(uint64_t ref_hdc = 0);
     uint64_t get_dc(uint64_t hwnd);
+    uint64_t get_window_dc(uint64_t hwnd);
     bool release_dc(uint64_t hwnd, uint64_t hdc);
     bool delete_dc(uint64_t hdc);
 

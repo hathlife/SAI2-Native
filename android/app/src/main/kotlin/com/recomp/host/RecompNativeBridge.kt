@@ -112,5 +112,6 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
+    @JvmStatic
     external fun nativeOnMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float): Boolean
 }

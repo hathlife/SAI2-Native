@@ -727,22 +727,42 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if ((ev.source and InputDevice.SOURCE_STYLUS) != 0 ||
-            (ev.source and InputDevice.SOURCE_MOUSE) != 0 ||
-            (ev.source and InputDevice.SOURCE_CLASS_POINTER) != 0
+        val sv = hostSurfaceView
+        if (sv != null && (
+            (ev.source and InputDevice.SOURCE_STYLUS) != 0 ||
+                (ev.source and InputDevice.SOURCE_MOUSE) != 0 ||
+                (ev.source and InputDevice.SOURCE_CLASS_POINTER) != 0
+            )
         ) {
+            // Activity-level generic motion coordinates are relative to the
+            // DecorView, while native pointer/wheel input expects the same
+            // hostSurfaceView-local coordinates as onTouchEvent.
+            val loc = IntArray(2)
+            sv.getLocationInWindow(loc)
+            val localX = ev.x - loc[0]
+            val localY = ev.y - loc[1]
+            val inside = localX >= 0f && localY >= 0f &&
+                localX < sv.width && localY < sv.height
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
+                    if (!inside) return super.dispatchGenericMotionEvent(ev)
                     val vScroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     val hScroll = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                    onMouseWheel(vScroll, hScroll, ev.x, ev.y, ev.eventTime)
+                    onMouseWheel(vScroll, hScroll, localX, localY, ev.eventTime)
                     return true
                 }
                 MotionEvent.ACTION_HOVER_ENTER,
                 MotionEvent.ACTION_HOVER_MOVE,
                 MotionEvent.ACTION_HOVER_EXIT -> {
-                    handleCanvasMotionEvent(ev)
-                    onMouseHover(ev.x, ev.y, ev.eventTime)
+                    if (!inside) return super.dispatchGenericMotionEvent(ev)
+                    val local = MotionEvent.obtain(ev)
+                    try {
+                        local.offsetLocation(-loc[0].toFloat(), -loc[1].toFloat())
+                        handleCanvasMotionEvent(local)
+                    } finally {
+                        local.recycle()
+                    }
+                    onMouseHover(localX, localY, ev.eventTime)
                     return true
                 }
             }
