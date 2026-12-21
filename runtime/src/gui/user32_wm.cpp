@@ -299,7 +299,7 @@ bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
         // EnableWindow reports whether the window was previously *disabled*.
         // Disabling a parent notifies only that HWND; child input is suppressed
         // implicitly by the WS_CHILD ancestry check in hit testing.
-        send_message(hwnd, 0x00A0u /*WM_ENABLE*/, enable ? 1ULL : 0ULL, 0LL);
+        send_message(hwnd, 0x000Au /*WM_ENABLE*/, enable ? 1ULL : 0ULL, 0LL);
         if (cancelled_capture != 0) send_message(cancelled_capture, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
         notify_compositor_unlocked();
     }

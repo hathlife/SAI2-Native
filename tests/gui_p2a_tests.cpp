@@ -293,9 +293,18 @@ bool test_guest_heap_recycling() {
 
 // EnableWindow returns TRUE only when the previous state was disabled. A
 // disabled WS_CHILD is excluded from hit testing through its parent's state.
+std::vector<uint64_t> g_enable_wparams;
+
+int64_t enable_test_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == 0x000Au /*WM_ENABLE*/) g_enable_wparams.push_back(wp);
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
 bool test_enable_window_semantics() {
     auto& wm = WindowManager::instance();
     wm.reset_for_tests();
+    g_enable_wparams.clear();
+    wm.register_class_w(u"EnableSemanticsChild", wm.register_native_wndproc(&enable_test_wndproc));
     const uint64_t parent = wm.create_window_ex_w(
         0, u"EnableSemanticsParent", u"Parent", 0x10000000u, 10, 10, 300, 200, 0, 0, 0);
     const uint64_t child = wm.create_window_ex_w(
@@ -313,6 +322,7 @@ bool test_enable_window_semantics() {
     const uint64_t hit = wm.hit_test_window(50, 50);
     const bool parent_enable_return = wm.enable_window(parent, true);
     const bool child_after_parent_enable = wm.is_window_enabled(child);
+    ok &= (g_enable_wparams.size() == 2 && g_enable_wparams[0] == 0 && g_enable_wparams[1] == 1);
     ok &= initial && !disable_return && !after_disable && enable_return && after_enable;
     ok &= !parent_disable_return && !parent_enabled && !child_via_disabled_parent && hit == 0;
     ok &= parent_enable_return && child_after_parent_enable;
