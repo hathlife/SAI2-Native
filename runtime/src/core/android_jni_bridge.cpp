@@ -96,6 +96,7 @@ struct InteractiveRuntimeState {
     bool native_scroll_drag = false;
     int32_t native_scroll_last_y = 0;
     int32_t native_scroll_accum = 0;
+    uint32_t pointer_button_vk = 0;
 
     // Live telemetry
     uint64_t present_count = 0;
@@ -646,6 +647,27 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+    {
+        auto& ime = recomp::input::ImeBridge::instance();
+        if (act == InputAction::Down) {
+            const uint32_t button = (buttons & 0x2u) != 0 ? 2u : ((buttons & 0x4u) != 0 ? 3u : 1u);
+            s.pointer_button_vk = button == 2u ? 0x02u /*VK_RBUTTON*/ :
+                                  (button == 3u ? 0x04u /*VK_MBUTTON*/ : 0x01u /*VK_LBUTTON*/);
+            ime.set_pointer_button_state(s.pointer_button_vk, true);
+        } else if (act == InputAction::Up || act == InputAction::Cancel) {
+            const uint32_t released_vk = s.pointer_button_vk;
+            s.pointer_button_vk = 0;
+            if (released_vk != 0) {
+                // Pointer messages are posted asynchronously. Keep the button
+                // bit set until the Guest has consumed the queued move/down/up
+                // sequence, otherwise SFL sees a release before its own press.
+                std::thread([released_vk]() {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    recomp::input::ImeBridge::instance().set_pointer_button_state(released_vk, false);
+                }).detach();
+            }
+        }
+    }
     if (s.sai2_boot_started &&
         recomp::os::sai2_host_menu_pointer(gx, gy_frame, action_kind, buttons)) {
         return JNI_TRUE;

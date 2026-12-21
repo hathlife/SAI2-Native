@@ -65,6 +65,9 @@ public:
     void on_key_event(uint64_t focus_hwnd, uint32_t vk, uint8_t xt_scancode, bool is_down,
                       bool extended_key = false, uint16_t repeat_count = 1);
     int16_t get_key_state(uint32_t vk) const noexcept;
+    // Mouse buttons share the GetKeyState high-bit state. Host pointer input
+    // must update it so SFL menu/tracker code sees a held button during drags.
+    void set_pointer_button_state(uint32_t vk, bool down) noexcept;
     void get_keyboard_state(uint8_t out_256[256]) const noexcept;
 
     // ---- Legacy standalone mouse/touch fixtures (WP2.4).

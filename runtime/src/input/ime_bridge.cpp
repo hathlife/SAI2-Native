@@ -216,6 +216,13 @@ int16_t ImeBridge::get_key_state(uint32_t vk) const noexcept {
     return res;
 }
 
+void ImeBridge::set_pointer_button_state(uint32_t vk, bool down) noexcept {
+    if (vk >= 256u) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (down) key_state_[vk] |= 0x80u;
+    else key_state_[vk] &= static_cast<uint8_t>(~0x80u);
+}
+
 void ImeBridge::get_keyboard_state(uint8_t out_256[256]) const noexcept {
     if (!out_256) return;
     std::lock_guard<std::mutex> lk(mu_);
