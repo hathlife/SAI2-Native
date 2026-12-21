@@ -89,6 +89,18 @@ struct InteractiveRuntimeState {
     float prev_x = 0.0f;
     float prev_y = 0.0f;
 
+    // Host-rendered scrollbar for SAI's custom overflow pages. SAI offsets the
+    // content child with SetWindowPos; the bar geometry is derived from that
+    // live rectangle so it stays synchronized with wheel scrolling.
+    bool scroll_drag_active = false;
+    int32_t scroll_drag_pointer = -1;
+    int32_t scroll_drag_start_y = 0;
+    int32_t scroll_drag_start_offset = 0;
+    int32_t scroll_drag_sent_steps = 0;
+    int32_t scroll_drag_travel = 1;
+    int32_t scroll_drag_max_offset = 0;
+    uint64_t scroll_drag_content = 0;
+
     // Live telemetry
     uint64_t present_count = 0;
     uint64_t pointer_events = 0;
@@ -118,6 +130,96 @@ struct InteractiveRuntimeState {
 InteractiveRuntimeState& rt() {
     static InteractiveRuntimeState s;
     return s;
+}
+
+constexpr int32_t kGuestScrollbarWidth = 17;
+constexpr int32_t kGuestScrollbarThumbWidth = 11;
+constexpr int32_t kGuestScrollStep = 15;
+
+struct GuestScrollbarMetrics {
+    int32_t track_x = 0;
+    int32_t track_y = 0;
+    int32_t track_h = 0;
+    int32_t thumb_y = 0;
+    int32_t thumb_h = 0;
+    int32_t travel = 1;
+};
+
+GuestScrollbarMetrics guest_scrollbar_metrics(const recomp::gui::WindowManager::ScrollBarSnap& bar) {
+    GuestScrollbarMetrics m{};
+    m.track_x = bar.viewport_x + bar.viewport_w - kGuestScrollbarWidth;
+    m.track_y = bar.viewport_y;
+    m.track_h = bar.viewport_h;
+    const int64_t proportional = static_cast<int64_t>(bar.viewport_h) * bar.viewport_h /
+                                 std::max<int32_t>(1, bar.content_h);
+    m.thumb_h = std::min<int32_t>(bar.viewport_h, std::max<int32_t>(28, static_cast<int32_t>(proportional)));
+    m.travel = std::max<int32_t>(1, bar.viewport_h - m.thumb_h);
+    m.thumb_y = bar.viewport_y + (bar.max_offset > 0
+        ? static_cast<int32_t>(std::lround(static_cast<double>(bar.offset) * m.travel / bar.max_offset))
+        : 0);
+    return m;
+}
+
+bool guest_scrollbar_hit(const recomp::gui::WindowManager::ScrollBarSnap& bar,
+                         const GuestScrollbarMetrics& m, int32_t gx, int32_t gy) {
+    return gx >= m.track_x && gx < m.track_x + kGuestScrollbarWidth &&
+           gy >= m.track_y && gy < m.track_y + m.track_h;
+}
+
+void draw_guest_scrollbars(InteractiveRuntimeState& s, uint8_t* dst, int32_t fb_w, int32_t fb_h,
+                           size_t dst_stride, int32_t scale, int32_t guest_top) {
+    auto fill = [&](int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint8_t r, uint8_t g, uint8_t b) {
+        x0 = std::max<int32_t>(0, x0);
+        y0 = std::max<int32_t>(0, y0);
+        x1 = std::min<int32_t>(fb_w, x1);
+        y1 = std::min<int32_t>(fb_h, y1);
+        for (int32_t y = y0; y < y1; ++y) {
+            uint8_t* row = dst + static_cast<size_t>(y) * dst_stride;
+            for (int32_t x = x0; x < x1; ++x) {
+                row[x * 4 + 0] = r;
+                row[x * 4 + 1] = g;
+                row[x * 4 + 2] = b;
+                row[x * 4 + 3] = 0xFFu;
+            }
+        }
+    };
+    for (const auto& bar : recomp::gui::WindowManager::instance().get_scrollbars()) {
+        const auto m = guest_scrollbar_metrics(bar);
+        const int32_t x0 = m.track_x * scale;
+        const int32_t x1 = (m.track_x + kGuestScrollbarWidth) * scale;
+        const int32_t y0 = m.track_y * scale + guest_top;
+        const int32_t y1 = (m.track_y + m.track_h) * scale + guest_top;
+        fill(x0, y0, x1, y1, 228, 228, 228);
+        const int32_t thumb_x0 = (m.track_x + (kGuestScrollbarWidth - kGuestScrollbarThumbWidth) / 2) * scale;
+        const int32_t thumb_x1 = thumb_x0 + kGuestScrollbarThumbWidth * scale;
+        const int32_t thumb_y0 = m.thumb_y * scale + guest_top;
+        const int32_t thumb_y1 = (m.thumb_y + m.thumb_h) * scale + guest_top;
+        fill(thumb_x0, thumb_y0, thumb_x1, thumb_y1, 112, 112, 112);
+    }
+}
+
+void update_guest_scrollbar_drag(InteractiveRuntimeState& s, int32_t gx, int32_t gy) {
+    if (!s.scroll_drag_active || s.scroll_drag_travel <= 0) return;
+    const double range = static_cast<double>(s.scroll_drag_max_offset);
+    const int32_t desired = std::clamp<int32_t>(
+        s.scroll_drag_start_offset + static_cast<int32_t>(std::lround(
+            static_cast<double>(gy - s.scroll_drag_start_y) * range / s.scroll_drag_travel)),
+        0, s.scroll_drag_max_offset);
+    // SAI maps a negative wheel notch to a negative child Y (positive scroll
+    // offset), so the sent-step bookkeeping is signed opposite to the offset.
+    const int32_t target_steps = -static_cast<int32_t>(
+        std::lround(desired / static_cast<double>(kGuestScrollStep)));
+    const int32_t delta_steps = target_steps - s.scroll_drag_sent_steps;
+    if (delta_steps == 0 || s.scroll_drag_content == 0) return;
+    const int16_t delta = static_cast<int16_t>(std::clamp(delta_steps, -200, 200) * 120);
+    const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
+    auto& wm = recomp::gui::WindowManager::instance();
+    wm.set_cursor_pos(gx, gy);
+    const int64_t lparam = static_cast<int64_t>(
+        (static_cast<uint32_t>(gy & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
+    if (wm.post_message_hwnd(s.scroll_drag_content, recomp::gui::kWmMouseWheel, wparam, lparam)) {
+        s.scroll_drag_sent_steps += std::clamp(delta_steps, -200, 200);
+    }
 }
 
 // One blocking comdlg32 request at a time. The Guest UI thread waits here while
@@ -406,6 +508,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     if (width <= 0 || height <= 0) return JNI_FALSE;
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
+    s.scroll_drag_active = false;
+    s.scroll_drag_pointer = -1;
 
     if (s.width == width && s.height == height && s.dib_va != 0) {
         return JNI_TRUE;
@@ -564,6 +668,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     if (s.sai2_boot_started) {
         recomp::os::sai2_host_menu_render(
             dst, out_buf.width, out_buf.height, static_cast<int32_t>(dst_stride), s.guest_scale);
+        draw_guest_scrollbars(s, dst, out_buf.width, out_buf.height, dst_stride, s.guest_scale,
+                              recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale);
     }
 
     ANativeWindow_unlockAndPost(win);
@@ -636,6 +742,49 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+    const int32_t guest_gy = std::max<int32_t>(
+        0, gy_frame - recomp::os::kSai2HostMenuBarLogicalHeight);
+
+    if (s.sai2_boot_started) {
+        auto& wm = recomp::gui::WindowManager::instance();
+        if (s.scroll_drag_active && pointer_id == s.scroll_drag_pointer) {
+            if (act == InputAction::Move || act == InputAction::Up || act == InputAction::Cancel) {
+                update_guest_scrollbar_drag(s, gx, guest_gy);
+            }
+            if (act == InputAction::Up || act == InputAction::Cancel) {
+                s.scroll_drag_active = false;
+                s.scroll_drag_pointer = -1;
+            }
+            return JNI_TRUE;
+        }
+        if (!s.scroll_drag_active && act == InputAction::Down) {
+            for (const auto& bar : wm.get_scrollbars()) {
+                const auto m = guest_scrollbar_metrics(bar);
+                if (!guest_scrollbar_hit(bar, m, gx, guest_gy)) continue;
+                wm.set_cursor_pos(gx, guest_gy);
+                wm.set_focus(bar.content_hwnd);
+                s.scroll_drag_active = true;
+                s.scroll_drag_pointer = pointer_id;
+                s.scroll_drag_content = bar.content_hwnd;
+                s.scroll_drag_start_y = guest_gy;
+                s.scroll_drag_sent_steps = -static_cast<int32_t>(std::lround(
+                    bar.offset / static_cast<double>(kGuestScrollStep)));
+                s.scroll_drag_max_offset = bar.max_offset;
+                s.scroll_drag_travel = m.travel;
+                int32_t target = bar.offset;
+                if (guest_gy < m.thumb_y || guest_gy >= m.thumb_y + m.thumb_h) {
+                    // Click on the track centers the thumb under the pointer.
+                    const double ratio = static_cast<double>(guest_gy - m.track_y - m.thumb_h / 2) / m.travel;
+                    target = std::clamp<int32_t>(static_cast<int32_t>(std::lround(ratio * bar.max_offset)),
+                                                 0, bar.max_offset);
+                    s.scroll_drag_start_offset = target;
+                    update_guest_scrollbar_drag(s, gx, guest_gy);
+                }
+                s.scroll_drag_start_offset = target;
+                return JNI_TRUE;
+            }
+        }
+    }
 
     auto& router = StylusInputRouter::instance();
     auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();

@@ -349,6 +349,44 @@ bool test_enable_window_semantics() {
     return ok;
 }
 
+bool test_custom_scrollbar_geometry() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    const uint64_t parent = wm.create_window_ex_w(
+        0, u"ScrollbarViewport", u"Viewport", 0x10000000u, 10, 10, 300, 200, 0, 0, 0);
+    const uint64_t content = wm.create_window_ex_w(
+        0, u"ScrollbarContent", u"Content", 0x50000000u, 20, 20, 260, 500, parent, 0, 0);
+    bool ok = parent != 0 && content != 0;
+    auto find_bar = [&]() -> const WindowManager::ScrollBarSnap* {
+        static WindowManager::ScrollBarSnap bar{};
+        for (const auto& candidate : wm.get_scrollbars()) {
+            if (candidate.content_hwnd == content) {
+                bar = candidate;
+                return &bar;
+            }
+        }
+        return nullptr;
+    };
+    const auto* initial = find_bar();
+    ok &= initial && initial->viewport_hwnd == parent &&
+          initial->viewport_x == 10 && initial->viewport_y == 10 &&
+          initial->viewport_w == 300 && initial->viewport_h == 200 &&
+          initial->content_h == 500 && initial->offset == 0 && initial->max_offset == 300;
+    // SAI's custom scroll handler moves the overflowing page with SetWindowPos.
+    ok &= wm.set_window_pos(content, 20, -40, 0, 0, 0x0001u | 0x0004u);
+    const auto* moved = find_bar();
+    ok &= moved && moved->offset == 40 && moved->max_offset == 300;
+    ok &= wm.set_window_pos(content, 20, -400, 0, 0, 0x0001u | 0x0004u);
+    const auto* clamped = find_bar();
+    ok &= clamped && clamped->offset == 300;
+    ok &= wm.set_window_pos(content, 20, 10, 0, 0, 0x0001u | 0x0004u);
+    const auto* reset = find_bar();
+    ok &= reset && reset->offset == 0;
+    std::printf("[SCROLLBAR-GEOMETRY] live_offset_and_clamp=%s\n", ok ? "true" : "false");
+    ok &= wm.destroy_window(parent);
+    return ok;
+}
+
 // ============================================================================
 // WP2.2: GDI CPU Raster, Zero-TBI Top-Down / Bottom-Up DIB, SaveDC, XOR BitBlt
 // ============================================================================
@@ -618,6 +656,7 @@ int main() {
     if (!test_guest_heap_recycling()) fail_mask |= (1u << 4);
     if (!wp21::run()) fail_mask |= (1u << 0);
     if (!test_enable_window_semantics()) fail_mask |= (1u << 5);
+    if (!test_custom_scrollbar_geometry()) fail_mask |= (1u << 6);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);
     if (!test_wp23_fonts()) fail_mask |= (1u << 2);
     if (!wp24::run()) fail_mask |= (1u << 3);
