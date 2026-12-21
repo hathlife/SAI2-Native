@@ -40,4 +40,7 @@ bool init_guest_thread_tls_from_pe(uint64_t exe_image_va, uint64_t teb_va, uint6
 // Optional Win32 message-box notification callback (used by Android shell / logcat).
 void set_sai2_win32_trace_logging(bool enabled) noexcept;
 
+// Optional file path for full lossless SAI2Boot trace output (avoids Android logd throttling).
+void set_sai2_boot_trace_file(const std::string& path);
+
 } // namespace recomp::os

@@ -77,7 +77,38 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
         return va;
     };
 
+    auto set_commit_range = [](VmaRegion& r, uint64_t lo, uint64_t hi, bool committed) noexcept {
+        if (hi <= lo || r.committed_bits.empty()) return;
+        const size_t total_pages = r.size >> 12;
+        const size_t p0 = static_cast<size_t>((lo - r.base) >> 12);
+        const size_t p1 = std::min<size_t>(total_pages, static_cast<size_t>((hi - r.base + 4095ULL) >> 12));
+        for (size_t p = p0; p < p1; ++p) {
+            if (committed) r.committed_bits[p >> 3] |= static_cast<uint8_t>(1u << (p & 7u));
+            else r.committed_bits[p >> 3] &= static_cast<uint8_t>(~(1u << (p & 7u)));
+        }
+    };
+
     uint64_t va = 0;
+    if (desired_addr != 0 && (alloc_type & kMemCommit) != 0 && (alloc_type & kMemReserve) == 0) {
+        // Demand-commit subrange inside an already-reserved VMA (used by SAI 2's SEH page allocator).
+        for (auto& r : regions_) {
+            if (desired_addr >= r.base && desired_addr < r.base + r.size) {
+                const long pg = sysconf(_SC_PAGESIZE);
+                const uint64_t page_sz = (pg > 0) ? static_cast<uint64_t>(pg) : 4096ULL;
+                const uint64_t p_lo = desired_addr & ~(page_sz - 1ULL);
+                const uint64_t p_hi = std::min<uint64_t>(r.base + r.size, align_up(desired_addr + size, page_sz));
+                if (p_hi > p_lo &&
+                    mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(p_lo)),
+                             static_cast<size_t>(p_hi - p_lo), win_protect_to_posix(protect)) == 0) {
+                    r.state |= kMemCommit;
+                    r.protect = protect;
+                    set_commit_range(r, p_lo, p_hi, true);
+                    return desired_addr & ~0xFFFULL;
+                }
+                return 0;
+            }
+        }
+    }
     if (desired_addr != 0) {
         va = try_map_at(desired_addr & ~0xFFFFULL);
     }
@@ -85,8 +116,8 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
         // Step deterministically across low-39-bit VA space [0x200000000, 0x7000000000)
         // avoiding any already-tracked VMA regions (PE images, Guest heap, previous VirtualAllocs).
         static uint64_t s_next_hint = 0x200000000ULL;
-        const uint64_t step = std::max<uint64_t>(aligned, 0x04000000ULL);
-        for (int attempt = 0; attempt < 256; ++attempt) {
+        const uint64_t step = aligned;
+        for (int attempt = 0; attempt < 1024; ++attempt) {
             uint64_t cand = align_up(s_next_hint, kWinAllocGranularity);
             if (cand + aligned >= 0x7000000000ULL) {
                 cand = 0x200000000ULL;
@@ -98,7 +129,10 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
         }
     }
     if (va == 0) return 0;
-    regions_.push_back(VmaRegion{va, aligned, protect, protect, alloc_type});
+    const size_t num_pages = aligned >> 12;
+    VmaRegion reg{va, aligned, protect, protect, alloc_type,
+                  std::vector<uint8_t>((num_pages + 7u) >> 3, (alloc_type & kMemCommit) ? 0xFFu : 0x00u)};
+    regions_.push_back(std::move(reg));
     return va;
 #else
     (void)desired_addr;
@@ -108,8 +142,42 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
 #endif
 }
 
-bool GuestVmaManager::virtual_free(uint64_t addr, size_t /*size*/, uint32_t free_type) {
-    if ((free_type & kMemRelease) == 0) return true;
+bool GuestVmaManager::virtual_free(uint64_t addr, size_t size, uint32_t free_type) {
+    if ((free_type & kMemRelease) == 0) {
+#if defined(__linux__) || defined(__ANDROID__)
+        if ((free_type & kMemDecommit) != 0 && size > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& r : regions_) {
+                if (addr >= r.base && addr < r.base + r.size) {
+                    const long pg = sysconf(_SC_PAGESIZE);
+                    const uint64_t page_sz = (pg > 0) ? static_cast<uint64_t>(pg) : 4096ULL;
+                    // Only decommit whole host pages strictly contained in [addr, addr + size)
+                    // so 4 KiB Guest decommits on 16 KiB host kernels never revoke adjacent live pages.
+                    const uint64_t p_lo = align_up(addr, page_sz);
+                    const uint64_t p_hi = std::min<uint64_t>(r.base + r.size, (addr + size) & ~(page_sz - 1ULL));
+                    if (p_hi > p_lo) {
+                        void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(p_lo));
+                        const size_t len = static_cast<size_t>(p_hi - p_lo);
+                        mprotect(ptr, len, PROT_NONE);
+                        madvise(ptr, len, MADV_DONTNEED);
+                        if (!r.committed_bits.empty()) {
+                            const size_t total_pages = r.size >> 12;
+                            const size_t pg0 = static_cast<size_t>((p_lo - r.base) >> 12);
+                            const size_t pg1 = std::min<size_t>(total_pages, static_cast<size_t>((p_hi - r.base) >> 12));
+                            for (size_t p = pg0; p < pg1; ++p) {
+                                r.committed_bits[p >> 3] &= static_cast<uint8_t>(~(1u << (p & 7u)));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+#else
+        (void)size;
+#endif
+        return true;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     for (auto it = regions_.begin(); it != regions_.end(); ++it) {
         if (it->base == addr) {
@@ -153,13 +221,30 @@ size_t GuestVmaManager::virtual_query(uint64_t addr, MemoryBasicInformation64* o
     for (const auto& r : regions_) {
         if (addr >= r.base && addr < r.base + r.size) {
             std::memset(out_info, 0, sizeof(*out_info));
-            out_info->BaseAddress = addr & ~0xFFFULL;
+            const uint64_t base_4k = addr & ~0xFFFULL;
+            out_info->BaseAddress = base_4k;
             out_info->AllocationBase = r.base;
             out_info->AllocationProtect = r.alloc_protect;
-            out_info->RegionSize = (r.base + r.size) - out_info->BaseAddress;
-            out_info->State = r.state;
-            out_info->Protect = r.protect;
             out_info->Type = 0x20000u; // MEM_PRIVATE
+            if (!r.committed_bits.empty()) {
+                const size_t total_pages = r.size >> 12;
+                const size_t start_pg = static_cast<size_t>((base_4k - r.base) >> 12);
+                const bool is_comm = (start_pg < total_pages) &&
+                                     ((r.committed_bits[start_pg >> 3] & (1u << (start_pg & 7u))) != 0);
+                size_t end_pg = start_pg + 1;
+                while (end_pg < total_pages) {
+                    const bool c = ((r.committed_bits[end_pg >> 3] & (1u << (end_pg & 7u))) != 0);
+                    if (c != is_comm) break;
+                    ++end_pg;
+                }
+                out_info->RegionSize = static_cast<uint64_t>(end_pg - start_pg) * 4096ULL;
+                out_info->State = is_comm ? kMemCommit : kMemReserve;
+                out_info->Protect = is_comm ? r.protect : 0u;
+            } else {
+                out_info->RegionSize = (r.base + r.size) - base_4k;
+                out_info->State = r.state;
+                out_info->Protect = r.protect;
+            }
             return sizeof(*out_info);
         }
     }

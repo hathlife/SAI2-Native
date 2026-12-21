@@ -16,6 +16,8 @@ extern thread_local recomp::CPUContext* t_current_ctx;
 
 namespace recomp::ldr {
 
+GuestExitException::~GuestExitException() noexcept = default;
+
 namespace {
 
 void thunk_ExitProcess(CPUContext* ctx) {

@@ -18,7 +18,18 @@ extern uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0 = 0, uin
 
 namespace recomp::eh {
 
+GuestUnwindTransfer::~GuestUnwindTransfer() noexcept = default;
+
 thread_local FaultProbeFrame* t_active_fault_probe = nullptr;
+thread_local Context64* t_active_dispatch_fault_ctx = nullptr;
+
+struct ActiveFaultCtxGuard {
+    Context64* prev;
+    explicit ActiveFaultCtxGuard(Context64* cur) noexcept : prev(t_active_dispatch_fault_ctx) {
+        t_active_dispatch_fault_ctx = cur;
+    }
+    ~ActiveFaultCtxGuard() noexcept { t_active_dispatch_fault_ctx = prev; }
+};
 
 namespace {
 
@@ -251,7 +262,9 @@ static bool unwind_to_target_frame(uint64_t target_frame, uint64_t target_ip, Ex
     auto* disp_ptr = reinterpret_cast<DispatcherContext64*>(static_cast<uintptr_t>(disp_va));
     auto* work_ctx = reinterpret_cast<Context64*>(static_cast<uintptr_t>(ctx_va));
 
-    if (orig_ctx && orig_ctx->Rip != 0 && orig_ctx->Gpr[4] != 0) {
+    if (t_active_dispatch_fault_ctx != nullptr) {
+        *work_ctx = *t_active_dispatch_fault_ctx;
+    } else if (orig_ctx && orig_ctx->Rip != 0 && orig_ctx->Gpr[4] != 0) {
         *work_ctx = *orig_ctx;
     } else {
         cpu_to_context64(live_cpu, work_ctx);
@@ -322,6 +335,7 @@ void hle_RtlUnwindEx(uint64_t target_frame, uint64_t target_ip, ExceptionRecord6
 // Phase 1: RtlDispatchException
 // ============================================================================
 bool rtl_dispatch_exception(ExceptionRecord64* exc_rec, Context64* fault_ctx) {
+    ActiveFaultCtxGuard fault_guard(fault_ctx);
     CPUContext* live_cpu = t_current_ctx;
     const uint64_t disp_va = guest_stack_scratch_alloc(live_cpu, sizeof(DispatcherContext64));
     const uint64_t ctx_va = guest_stack_scratch_alloc(live_cpu, sizeof(Context64));

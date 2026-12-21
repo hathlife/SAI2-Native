@@ -23,6 +23,7 @@ Key invariants enforced:
 """
 
 import argparse
+import bisect
 from collections import OrderedDict
 import json
 import os
@@ -197,10 +198,9 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
         frame_reg = 0
         frame_off = 0
         is_chained = False
+        chain_root_begin = begin_rva
         handler_rva = 0
-        scope_records: List[Dict[str, int]] = []
-        landing_pads: Set[int] = set()
-        try_ranges: List[Tuple[int, int]] = []
+        scope_hdata_off: Optional[int] = None
 
         walk_unwind = cur_unwind
         chain_hops = 0
@@ -220,7 +220,8 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
                 is_chained = True
                 if trail_off + 12 > len(data):
                     break
-                _, _, next_unwind = struct.unpack_from("<III", data, trail_off)
+                parent_begin, _parent_end, next_unwind = struct.unpack_from("<III", data, trail_off)
+                chain_root_begin = parent_begin
                 walk_unwind = next_unwind
                 chain_hops += 1
                 continue
@@ -228,34 +229,7 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             flags = u_flags
             if (u_flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) and trail_off + 4 <= len(data):
                 handler_rva = struct.unpack_from("<I", data, trail_off)[0]
-                hdata_off = trail_off + 4
-                if hdata_off + 4 <= len(data):
-                    sc_count = struct.unpack_from("<I", data, hdata_off)[0]
-                    if 0 < sc_count <= 256 and hdata_off + 4 + sc_count * 16 <= len(data):
-                        parsed_scopes: List[Dict[str, int]] = []
-                        valid_scope_tbl = True
-                        for s_idx in range(sc_count):
-                            s_beg, s_end, s_hdl, s_jmp = struct.unpack_from(
-                                "<IIII", data, hdata_off + 4 + s_idx * 16
-                            )
-                            if not (begin_rva <= s_beg < s_end <= end_rva):
-                                valid_scope_tbl = False
-                                break
-                            if s_jmp != 0 and not (begin_rva <= s_jmp < end_rva):
-                                valid_scope_tbl = False
-                                break
-                            parsed_scopes.append({
-                                "begin_rva": s_beg,
-                                "end_rva": s_end,
-                                "handler_rva": s_hdl,
-                                "jump_target": s_jmp,
-                            })
-                        if valid_scope_tbl:
-                            scope_records = parsed_scopes
-                            for rec in scope_records:
-                                try_ranges.append((rec["begin_rva"], rec["end_rva"]))
-                                if rec["jump_target"] != 0:
-                                    landing_pads.add(rec["jump_target"])
+                scope_hdata_off = trail_off + 4
             break
 
         funcs.append({
@@ -264,6 +238,7 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             "unwind_rva": unwind_rva,
             "is_indirect": is_indirect,
             "is_chained": is_chained,
+            "chain_root_begin": chain_root_begin,
             "flags": flags,
             "has_ehandler": bool(flags & UNW_FLAG_EHANDLER),
             "has_uhandler": bool(flags & UNW_FLAG_UHANDLER),
@@ -272,12 +247,75 @@ def _parse_pdata_and_xdata(data: bytes, sections: List[Dict[str, Any]], data_dir
             "frame_reg": frame_reg,
             "frame_off": frame_off,
             "handler_rva": handler_rva,
-            "scope_records": scope_records,
-            "try_ranges": try_ranges,
-            "landing_pads": sorted(landing_pads),
+            "_scope_hdata_off": scope_hdata_off,
+            "scope_records": [],
+            "try_ranges": [],
+            "landing_pads": [],
             "from_pdata": True,
         })
-    return funcs
+
+    # Merge contiguous UNW_FLAG_CHAININFO shrink-wrapped chunks into their root function.
+    by_begin_raw = {f["begin_rva"]: f for f in funcs}
+    grouped: Dict[int, List[Dict[str, Any]]] = {}
+    for f in funcs:
+        root_b = f["chain_root_begin"] if (f["is_chained"] and f["chain_root_begin"] in by_begin_raw) else f["begin_rva"]
+        grouped.setdefault(root_b, []).append(f)
+
+    merged_funcs: List[Dict[str, Any]] = []
+    for root_b in sorted(grouped.keys()):
+        chunk_list = sorted(grouped[root_b], key=lambda x: x["begin_rva"])
+        root = by_begin_raw[root_b]
+        cur_end = root["end_rva"]
+        merged_children = 0
+        detached: List[Dict[str, Any]] = []
+        for ch in chunk_list:
+            if ch is root:
+                continue
+            if ch["begin_rva"] == cur_end:
+                cur_end = max(cur_end, ch["end_rva"])
+                merged_children += 1
+            else:
+                detached.append(ch)
+        root["end_rva"] = cur_end
+        root["merged_chained_count"] = merged_children
+        merged_funcs.append(root)
+        for ch in detached:
+            ch["merged_chained_count"] = 0
+            merged_funcs.append(ch)
+
+    # Validate C_specific_handler SCOPE_TABLE records against the full merged [begin_rva, end_rva] span.
+    for f in merged_funcs:
+        hdata_off = f.pop("_scope_hdata_off", None)
+        if hdata_off is None or hdata_off + 4 > len(data):
+            continue
+        b_rva, e_rva = f["begin_rva"], f["end_rva"]
+        sc_count = struct.unpack_from("<I", data, hdata_off)[0]
+        if 0 < sc_count <= 256 and hdata_off + 4 + sc_count * 16 <= len(data):
+            parsed_scopes: List[Dict[str, int]] = []
+            valid_scope_tbl = True
+            for s_idx in range(sc_count):
+                s_beg, s_end, s_hdl, s_jmp = struct.unpack_from(
+                    "<IIII", data, hdata_off + 4 + s_idx * 16
+                )
+                if not (b_rva <= s_beg < s_end <= e_rva):
+                    valid_scope_tbl = False
+                    break
+                if s_jmp != 0 and not (b_rva <= s_jmp < e_rva):
+                    valid_scope_tbl = False
+                    break
+                parsed_scopes.append({
+                    "begin_rva": s_beg,
+                    "end_rva": s_end,
+                    "handler_rva": s_hdl,
+                    "jump_target": s_jmp,
+                })
+            if valid_scope_tbl:
+                f["scope_records"] = parsed_scopes
+                f["try_ranges"] = [(rec["begin_rva"], rec["end_rva"]) for rec in parsed_scopes]
+                f["landing_pads"] = sorted({rec["jump_target"] for rec in parsed_scopes if rec["jump_target"] != 0})
+
+    merged_funcs.sort(key=lambda x: x["begin_rva"])
+    return merged_funcs
 
 
 def inspect_pe32plus(path: str) -> Dict[str, Any]:
@@ -330,7 +368,7 @@ def inspect_pe32plus(path: str) -> Dict[str, Any]:
     pdata_funcs = _parse_pdata_and_xdata(data, sections, data_dirs)
     ehandler_funcs = [f for f in pdata_funcs if f["has_ehandler"]]
     uhandler_funcs = [f for f in pdata_funcs if f["has_uhandler"]]
-    chained_funcs = [f for f in pdata_funcs if f["is_chained"]]
+    chained_count = sum(f.get("merged_chained_count", 0) + (1 if f["is_chained"] else 0) for f in pdata_funcs)
     total_scope_records = sum(len(f["scope_records"]) for f in pdata_funcs)
     total_landing_pads = sum(len(f["landing_pads"]) for f in pdata_funcs)
 
@@ -369,7 +407,7 @@ def inspect_pe32plus(path: str) -> Dict[str, Any]:
             "total_functions": len(pdata_funcs),
             "ehandler_functions": len(ehandler_funcs),
             "uhandler_functions": len(uhandler_funcs),
-            "chained_functions": len(chained_funcs),
+            "chained_functions": chained_count,
             "scope_table_records": total_scope_records,
             "scope_landing_pads": total_landing_pads,
             "ehandler_ratio_pct": round((100.0 * len(ehandler_funcs) / len(pdata_funcs)), 2) if pdata_funcs else 0.0,
@@ -490,9 +528,48 @@ def _discover_all_functions(
     if md is None:
         return [by_begin[k] for k in sorted(by_begin.keys())]
 
-    from capstone.x86_const import X86_OP_IMM
+    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM
 
-    # Recursively scan code for direct call targets inside executable sections.
+    # Build sorted .pdata interior spans so pointer/LEA discovery never splits a .pdata function.
+    pdata_spans = sorted((f["begin_rva"], f["end_rva"]) for f in pdata_funcs if f["end_rva"] > f["begin_rva"])
+    pdata_begins = [s[0] for s in pdata_spans]
+
+    def in_pdata_interior(rva: int) -> bool:
+        idx = bisect.bisect_right(pdata_begins, rva) - 1
+        return idx >= 0 and pdata_spans[idx][0] < rva < pdata_spans[idx][1]
+
+    def enclosing_pdata_end(rva: int, fallback_end: int) -> int:
+        idx = bisect.bisect_right(pdata_begins, rva) - 1
+        if idx >= 0 and pdata_spans[idx][0] < rva < pdata_spans[idx][1]:
+            return min(fallback_end, pdata_spans[idx][1])
+        return fallback_end
+
+    def next_pdata_begin(rva: int, fallback_end: int) -> int:
+        idx = bisect.bisect_right(pdata_begins, rva)
+        return min(fallback_end, pdata_begins[idx]) if idx < len(pdata_begins) else fallback_end
+
+    # Seed 8-byte-aligned code pointers from non-executable data sections (.rdata/.data:
+    # catches MSVC .CRT$XCA static constructors, vtable leaf thunks, and callback tables).
+    exec_ranges = []
+    for s in sections:
+        if int(s["characteristics"], 16) & 0x20000000:
+            s_end = s["vaddr"] + min(s["vsize"] if s["vsize"] > 0 else s["raw_size"], s["raw_size"])
+            exec_ranges.append((image_base + s["vaddr"], image_base + s_end))
+    if exec_ranges:
+        for s in sections:
+            if int(s["characteristics"], 16) & 0x20000000:
+                continue
+            off0, rsz = s["raw_ptr"], min(s["raw_size"], max(0, len(data) - s["raw_ptr"]))
+            for p in range(0, rsz - 7, 8):
+                val = struct.unpack_from("<Q", data, off0 + p)[0]
+                for elo, ehi in exec_ranges:
+                    if elo <= val < ehi:
+                        cand = val - image_base
+                        if cand not in by_begin and not in_pdata_interior(cand):
+                            by_begin[cand] = make_leaf(cand)
+                        break
+
+    # Recursively scan code for direct call targets, tail-jmp thunks, and RIP-relative LEA callbacks.
     scanned: Set[int] = set()
     queue: List[int] = sorted(by_begin.keys())
     while queue:
@@ -505,7 +582,7 @@ def _discover_all_functions(
         if sec is None:
             continue
         sec_end = sec["vaddr"] + min(sec["vsize"] if sec["vsize"] > 0 else sec["raw_size"], sec["raw_size"])
-        limit_rva = fn["end_rva"] if fn["end_rva"] > fn_rva else sec_end
+        limit_rva = fn["end_rva"] if fn["end_rva"] > fn_rva else next_pdata_begin(fn_rva, sec_end)
         off = _rva_to_off(sections, fn_rva)
         if off is None:
             continue
@@ -514,20 +591,40 @@ def _discover_all_functions(
         for insn in md.disasm(code_slice, image_base + fn_rva):
             rva = insn.address - image_base
             nxt = rva + insn.size
-            mnem = insn.mnemonic
+            mnem = "ret" if insn.mnemonic == "repz ret" else insn.mnemonic
             if mnem == "call" and insn.operands and insn.operands[0].type == X86_OP_IMM:
                 tgt = insn.operands[0].imm - image_base
+                # Allow direct call targets even inside .pdata spans (hand-written MASM internal
+                # helper subroutines like SAI 2's affine/MMX brush kernels at 0x224a28..0x233e39).
                 if tgt not in by_begin and _exec_section_for_rva(sections, tgt):
                     by_begin[tgt] = make_leaf(tgt)
                     queue.append(tgt)
+            elif mnem == "jmp" and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt = insn.operands[0].imm - image_base
+                if fn_rva <= tgt < limit_rva:
+                    if tgt > max_branch_tgt:
+                        max_branch_tgt = tgt
+                elif tgt not in by_begin and _exec_section_for_rva(sections, tgt) and not in_pdata_interior(tgt):
+                    by_begin[tgt] = make_leaf(tgt)
+                    queue.append(tgt)
+                if not fn["from_pdata"] and nxt > max_branch_tgt:
+                    break
             elif mnem.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
                 tgt = insn.operands[0].imm - image_base
                 if fn_rva <= tgt < limit_rva and tgt > max_branch_tgt:
                     max_branch_tgt = tgt
+            elif mnem == "lea" and len(insn.operands) == 2 and insn.operands[1].type == X86_OP_MEM:
+                mem = insn.operands[1].mem
+                if mem.base and insn.reg_name(mem.base) == "rip" and not mem.index:
+                    cand = (nxt + mem.disp) & 0xFFFFFFFFFFFFFFFF
+                    if cand not in by_begin and _exec_section_for_rva(sections, cand) and not in_pdata_interior(cand):
+                        coff = _rva_to_off(sections, cand)
+                        prev_b = data[coff - 1] if (coff is not None and coff > 0) else 0xCC
+                        if (cand & 0xF) == 0 or prev_b in (0xCC, 0x90, 0xC3):
+                            by_begin[cand] = make_leaf(cand)
+                            queue.append(cand)
             if not fn["from_pdata"] and mnem in ("ret", "int3", "ud2") and nxt > max_branch_tgt:
-                # For non-.pdata leaf functions, stop scanning once past last reachable branch target.
-                if mnem == "int3":
-                    break
+                break
 
     # Assign exact end_rva for every synthetic (non-.pdata) leaf function.
     sorted_rvas = sorted(by_begin.keys())
@@ -541,7 +638,7 @@ def _discover_all_functions(
             continue
         sec_end = sec["vaddr"] + min(sec["vsize"] if sec["vsize"] > 0 else sec["raw_size"], sec["raw_size"])
         next_start = sorted_rvas[idx + 1] if (idx + 1) < len(sorted_rvas) else sec_end
-        cap = min(sec_end, next_start)
+        cap = min(sec_end, next_start, enclosing_pdata_end(rva, sec_end))
         off = _rva_to_off(sections, rva)
         if off is None:
             fn["end_rva"] = cap
@@ -552,7 +649,7 @@ def _discover_all_functions(
         for insn in md.disasm(code_slice, image_base + rva):
             irva = insn.address - image_base
             nxt = irva + insn.size
-            mnem = insn.mnemonic
+            mnem = "ret" if insn.mnemonic == "repz ret" else insn.mnemonic
             if mnem == "int3" and irva >= max_tgt:
                 break
             if mnem.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
@@ -560,9 +657,10 @@ def _discover_all_functions(
                 if rva <= tgt < cap and tgt > max_tgt:
                     max_tgt = tgt
             end_rva = nxt
-            if mnem == "ret" and nxt > max_tgt:
-                # Trim trailing alignment NOPs / INT3 after final ret.
-                break
+            if mnem in ("ret", "jmp") and nxt > max_tgt:
+                # Trim trailing alignment NOPs / INT3 after final ret or tail jump.
+                if mnem == "ret" or (insn.operands and insn.operands[0].type == X86_OP_IMM and not (rva <= (insn.operands[0].imm - image_base) < cap)):
+                    break
         fn["end_rva"] = max(rva, end_rva)
 
     return [by_begin[k] for k in sorted_rvas]
@@ -669,30 +767,111 @@ def _insn_flag_rw(insn: Any) -> Tuple[int, int]:
 class FunctionCFG:
     """Basic-block CFG + backward RFLAGS liveness + forward known-zero XMM analysis."""
 
-    def __init__(self, func: Dict[str, Any], insns: List[Any], image_base: int):
+    def __init__(
+        self,
+        func: Dict[str, Any],
+        insns: List[Any],
+        image_base: int,
+        data: Optional[bytes] = None,
+        sections: Optional[List[Dict[str, Any]]] = None,
+    ):
         self.func = func
         self.image_base = image_base
         self.begin_rva = func["begin_rva"]
         self.end_rva = func["end_rva"]
         self.blocks: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self.branch_targets: Set[int] = set(func["landing_pads"])
+        self.switch_targets: Dict[int, List[int]] = {}
         self.insn_live_out: Dict[int, int] = {}
         self.known_zero_in: Dict[int, int] = {}
         self.try_mem_ops = 0
-        self._build_blocks(insns)
+        self._build_blocks(insns, data=data, sections=sections)
         self._solve_flag_liveness()
         self._solve_known_zero_xmm()
 
-    def _build_blocks(self, insns: List[Any]) -> None:
-        from capstone.x86_const import X86_OP_IMM, X86_OP_MEM
+    def _build_blocks(
+        self,
+        insns: List[Any],
+        data: Optional[bytes] = None,
+        sections: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
         if not insns:
             return
         valid_rvas = {insn.address - self.image_base for insn in insns}
+
+        # Recover MSVC x64 image-base-relative RVA switch jump tables (jmp reg)
+        # and trim trailing inline jump-table data bytes from the instruction stream.
+        inline_tbl_rvas: List[int] = []
+        if data is not None and sections is not None:
+            for i, insn in enumerate(insns):
+                if insn.mnemonic == "jmp" and len(insn.operands) == 1 and insn.operands[0].type == X86_OP_REG:
+                    jmp_rva = insn.address - self.image_base
+                    tbl_rva: Optional[int] = None
+                    aux_rvas: List[int] = []
+                    for k in range(i - 1, max(-1, i - 10), -1):
+                        prev = insns[k]
+                        if (
+                            prev.mnemonic in ("mov", "movsxd", "add", "movzx")
+                            and len(prev.operands) == 2
+                            and prev.operands[1].type == X86_OP_MEM
+                        ):
+                            m = prev.operands[1].mem
+                            if tbl_rva is None and m.scale == 4 and m.disp > 0 and _rva_to_off(sections, m.disp) is not None:
+                                tbl_rva = m.disp
+                            elif m.disp > 0 and self.begin_rva < m.disp < self.end_rva:
+                                aux_rvas.append(m.disp)
+                    if tbl_rva is not None:
+                        off0 = _rva_to_off(sections, tbl_rva)
+                        tgts: List[int] = []
+                        if off0 is not None:
+                            p = off0
+                            while p + 4 <= len(data) and len(tgts) < 1024:
+                                v = struct.unpack_from("<I", data, p)[0]
+                                if self.begin_rva <= v < self.end_rva and v in valid_rvas:
+                                    tgts.append(v)
+                                    p += 4
+                                else:
+                                    break
+                        if tgts:
+                            self.switch_targets[jmp_rva] = sorted(set(tgts))
+                            if self.begin_rva < tbl_rva < self.end_rva:
+                                inline_tbl_rvas.append(tbl_rva)
+                            inline_tbl_rvas.extend(aux_rvas)
+
+        if inline_tbl_rvas:
+            # Find highest reachable code RVA referenced by branches, switches, or landing pads.
+            max_ref_rva = max(self.switch_targets.keys())
+            for tgts in self.switch_targets.values():
+                max_ref_rva = max(max_ref_rva, max(tgts))
+            for lp in self.func["landing_pads"]:
+                if lp in valid_rvas:
+                    max_ref_rva = max(max_ref_rva, lp)
+            for insn in insns:
+                mn = "ret" if insn.mnemonic == "repz ret" else insn.mnemonic
+                if mn.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                    tgt = insn.operands[0].imm - self.image_base
+                    if tgt in valid_rvas and tgt < min(inline_tbl_rvas):
+                        max_ref_rva = max(max_ref_rva, tgt)
+            trim_rva = min(inline_tbl_rvas)
+            if trim_rva > max_ref_rva:
+                insns = [x for x in insns if (x.address - self.image_base) < trim_rva]
+                valid_rvas = {x.address - self.image_base for x in insns}
+                for jrva in list(self.switch_targets.keys()):
+                    self.switch_targets[jrva] = [t for t in self.switch_targets[jrva] if t in valid_rvas]
+                    if not self.switch_targets[jrva]:
+                        del self.switch_targets[jrva]
+
         bb_starts: Set[int] = {insns[0].address - self.image_base}
         for lp in self.func["landing_pads"]:
             if lp in valid_rvas:
                 bb_starts.add(lp)
+        for tgts in self.switch_targets.values():
+            for t in tgts:
+                if t in valid_rvas:
+                    bb_starts.add(t)
+                    self.branch_targets.add(t)
 
         try_ranges = self.func["try_ranges"]
         for insn in insns:
@@ -739,7 +918,11 @@ class FunctionCFG:
             if mnem in ("ret", "int3", "ud2"):
                 pass
             elif mnem == "jmp":
-                if last.operands and last.operands[0].type == X86_OP_IMM:
+                if last_rva in self.switch_targets:
+                    for tgt in self.switch_targets[last_rva]:
+                        if tgt in self.blocks and tgt not in succs:
+                            succs.append(tgt)
+                elif last.operands and last.operands[0].type == X86_OP_IMM:
                     tgt = last.operands[0].imm - self.image_base
                     if tgt in self.blocks:
                         succs.append(tgt)
@@ -1058,7 +1241,7 @@ def _emit_insn_cpp(
         return known_zero_mask & ~(1 << dst_idx)
 
     # ---- NOP / Hints / Trap ----
-    if mnem in ("nop", "pause", "emms", "wait", "fnclex",
+    if mnem in ("nop", "pause", "emms", "wait",
                 "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw"):
         return out, known_zero_mask
     if mnem in ("int3", "int1", "ud2", "int"):
@@ -1241,8 +1424,23 @@ def _emit_insn_cpp(
             else:
                 out.append(f"{indent}recomp::dispatch_indirect(ctx, g_this_mod_base + 0x{tgt_rva & 0xFFFFFFFFFFFFFFFF:08x}ULL); return;")
             return out, known_zero_mask
-        # Indirect tail jump (e.g., jmp qword ptr [rip + disp])
+        # Indirect jump: intra-function MSVC switch jump table OR external indirect tail jump
         tgt_expr = read_int_op(ops[0], 8)
+        sw_targets = cfg.switch_targets.get(rva)
+        if sw_targets:
+            out.append(f"{indent}{{ const uint64_t _tgt = {tgt_expr};")
+            out.append(f"{indent}    switch (_tgt - g_this_mod_base) {{")
+            for st in sw_targets:
+                if st in cfg.blocks:
+                    out.append(f"{indent}    case 0x{st:08x}ULL: goto L_{st:08x};")
+            out.append(f"{indent}    default:")
+            if ana is not None:
+                fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
+                out.extend(emit_flush_mask(fmask, ana.touches_flags, indent=indent + "        "))
+            out.append(f"{indent}        recomp::dispatch_indirect(ctx, _tgt); return;")
+            out.append(f"{indent}    }}")
+            out.append(f"{indent}}}")
+            return out, known_zero_mask
         out.append(f"{indent}{{ const uint64_t _tgt = {tgt_expr};")
         if ana is not None:
             fmask = ana.sync_flush_map.get(rva, ana.touched_mask)
@@ -2061,6 +2259,66 @@ def _emit_insn_cpp(
         known_zero_mask = update_xmm_meta_write(didx, is_zero=False)
         return out, known_zero_mask
 
+    # ---- Legacy x87 FPU instructions (MSVC x64 CRT fmod/sincos/setjmp) ----
+    if mnem in ("fld", "fst", "fstp", "fsincos", "fxam", "fprem", "fnstsw", "fstsw", "fldcw", "fnstcw", "fstcw", "fnclex", "fclex"):
+        def _x87_st_idx(op) -> int:
+            rname = insn.reg_name(op.reg).lower()
+            if rname.startswith("st(") and rname.endswith(")"):
+                return int(rname[3:-1])
+            return 0
+
+        if mnem == "fld":
+            if ops[0].type == X86_OP_MEM:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                if ops[0].size == 4:
+                    out.append(f"{indent}recomp::x87::push(static_cast<double>(recomp::mem_r<float>({ea})));")
+                else:
+                    out.append(f"{indent}recomp::x87::push(recomp::mem_r<double>({ea}));")
+            else:
+                out.append(f"{indent}recomp::x87::fld_st({_x87_st_idx(ops[0])}u);")
+            return out, known_zero_mask
+        if mnem in ("fst", "fstp"):
+            pop_it = (mnem == "fstp")
+            if ops[0].type == X86_OP_MEM:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                val_expr = "recomp::x87::pop()" if pop_it else "recomp::x87::peek(0u)"
+                if ops[0].size == 4:
+                    out.append(f"{indent}recomp::mem_w<float>({ea}, static_cast<float>({val_expr}));")
+                else:
+                    out.append(f"{indent}recomp::mem_w<double>({ea}, {val_expr});")
+            else:
+                idx = _x87_st_idx(ops[0])
+                fn = "fstp_st" if pop_it else "fst_st"
+                out.append(f"{indent}recomp::x87::{fn}({idx}u);")
+            return out, known_zero_mask
+        if mnem == "fsincos":
+            out.append(f"{indent}recomp::x87::fsincos();")
+            return out, known_zero_mask
+        if mnem == "fxam":
+            out.append(f"{indent}recomp::x87::fxam();")
+            return out, known_zero_mask
+        if mnem == "fprem":
+            out.append(f"{indent}recomp::x87::fprem();")
+            return out, known_zero_mask
+        if mnem in ("fnclex", "fclex"):
+            out.append(f"{indent}recomp::x87::fnclex();")
+            return out, known_zero_mask
+        if mnem in ("fnstsw", "fstsw"):
+            if ops[0].type == X86_OP_MEM:
+                ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+                out.append(f"{indent}recomp::mem_w<uint16_t>({ea}, recomp::x87::fnstsw());")
+            else:
+                out.append(f"{indent}{write_gpr_op(ops[0], 'recomp::x87::fnstsw()')}")
+            return out, known_zero_mask
+        if mnem == "fldcw":
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::x87::fldcw(recomp::mem_r<uint16_t>({ea}));")
+            return out, known_zero_mask
+        if mnem in ("fnstcw", "fstcw"):
+            ea, _ = _emit_mem_ea(insn, ops[0], rva, re)
+            out.append(f"{indent}recomp::mem_w<uint16_t>({ea}, recomp::x87::fnstcw());")
+            return out, known_zero_mask
+
     # Unsupported opcode (recorded in stats; never silently skipped!)
     stats["unsupported_insns"] += 1
     stats["unsupported_mnems"].add(mnem)
@@ -2168,6 +2426,7 @@ def _emit_function_cpp(
                 if line_tag is not None:
                     out.append(f'#line {line_tag[1]} "{line_tag[0]}"')
                 out.append(f"{body_indent}(void)recomp::trace::fnv1a_hash_context(*ctx);")
+            is_probe = False
             if opt_promote and ana is not None:
                 _, _, _, _, _, is_probe, _ = ana.insn_rw[irva]
                 if is_probe:
@@ -2185,9 +2444,35 @@ def _emit_function_cpp(
                 known_zero_mask=kz,
                 xmm_rdata_rva=xmm_rdata,
                 stats=stats,
-                indent=body_indent,
+                indent=body_indent + ("    " if is_probe else ""),
             )
-            if line_tag is not None and ilines:
+            if is_probe and ilines:
+                is_mem_write = "true" if any("mem_w" in il for il in ilines) else "false"
+                out.append(f"{body_indent}{{ recomp::eh::FaultProbeFrame _pf{{}};")
+                out.append(f"{body_indent}    _pf.prev = recomp::eh::t_active_fault_probe;")
+                out.append(f"{body_indent}    _pf.guest_rip = g_this_mod_base + 0x{irva:08x}ULL;")
+                out.append(f"{body_indent}    _pf.is_write = {is_mem_write};")
+                out.append(f"{body_indent}    recomp::eh::t_active_fault_probe = &_pf;")
+                out.append("#if defined(__linux__) || defined(__ANDROID__)")
+                out.append(f"{body_indent}    if (sigsetjmp(_pf.jmp_buf, 1) != 0) [[unlikely]] {{")
+                out.append("#else")
+                out.append(f"{body_indent}    if (setjmp(_pf.jmp_buf) != 0) [[unlikely]] {{")
+                out.append("#endif")
+                out.append(f"{body_indent}        recomp::eh::t_active_fault_probe = _pf.prev;")
+                out.append(f"{body_indent}        recomp::eh::raise_access_violation_from_probe(g_this_mod_base + 0x{irva:08x}ULL, _pf.fault_addr, {is_mem_write});")
+                if opt_promote and ana is not None:
+                    out.extend(emit_reload_mask(ana.touched_mask, ana.touches_flags, indent=body_indent + "        "))
+                out.append(f"{body_indent}    }}")
+                if line_tag is not None:
+                    for il in ilines:
+                        out.append(f'#line {line_tag[1]} "{line_tag[0]}"')
+                        out.append(il)
+                    last_line_tag = line_tag
+                else:
+                    out.extend(ilines)
+                out.append(f"{body_indent}    recomp::eh::t_active_fault_probe = _pf.prev;")
+                out.append(f"{body_indent}}}")
+            elif line_tag is not None and ilines:
                 # Re-anchor #line before every emitted C++ line of this x64 instruction so multi-line
                 # lowerings (call/push/ret) never drift by +N lines in DWARF .debug_line.
                 for il in ilines:
@@ -2337,7 +2622,7 @@ def emit_recompiled_module(
                 code_slice = data[code_off:min(len(data), code_off + (f["end_rva"] - f["begin_rva"]))]
                 insns = list(md.disasm(code_slice, image_base + f["begin_rva"]))
 
-            cfg = FunctionCFG(f, insns, image_base)
+            cfg = FunctionCFG(f, insns, image_base, data=data, sections=sections)
             total_try_mem_ops += cfg.try_mem_ops
             ana = (
                 RegPromoteAnalysis(
@@ -2385,8 +2670,16 @@ def emit_recompiled_module(
         lines.append("} // namespace recomp::gen")
         lines.append("")
 
+        chunk_text = "\n".join(lines)
+        if "recomp::x87::" in chunk_text:
+            chunk_text = chunk_text.replace(
+                '#include "recomp_trace.hpp"\n',
+                '#include "recomp_trace.hpp"\n#include "recomp_x87.hpp"\n',
+                1,
+            )
+
         chunk_path = os.path.join(out_dir, chunk_name)
-        if _write_if_changed(chunk_path, "\n".join(lines)):
+        if _write_if_changed(chunk_path, chunk_text):
             written_chunks += 1
         chunk_files.append(chunk_path)
 

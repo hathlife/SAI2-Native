@@ -368,6 +368,8 @@ class RegPromoteAnalysis:
         if mnem == "ret":
             return False, True, False, False
         if mnem == "jmp":
+            if rva in getattr(self.cfg, "switch_targets", {}):
+                return False, False, False, True
             if not (insn.operands and insn.operands[0].type == X86_OP_IMM):
                 return False, True, False, False
             tgt_rva = insn.operands[0].imm - self.image_base
@@ -379,9 +381,19 @@ class RegPromoteAnalysis:
                 if tgt_rva not in self.cfg.blocks:
                     return False, False, False, True
         # Memory-accessing instructions inside __try flush dirty locals before SEH fault probes.
-        has_mem = any(op.type == X86_OP_MEM for op in insn.operands)
-        if has_mem and self._in_try_scope(rva):
-            return False, False, True, False
+        if self._in_try_scope(rva) and mnem != "lea":
+            is_non_stack_mem = False
+            if _is_string_op(insn, mnem):
+                is_non_stack_mem = True
+            else:
+                for op in insn.operands:
+                    if op.type == X86_OP_MEM:
+                        base_name = insn.reg_name(op.mem.base) if op.mem.base else ""
+                        if not (base_name == "rsp" and not op.mem.index and not op.mem.segment):
+                            is_non_stack_mem = True
+                            break
+            if is_non_stack_mem:
+                return False, False, True, False
         return False, False, False, False
 
     def _scan_instructions(self):

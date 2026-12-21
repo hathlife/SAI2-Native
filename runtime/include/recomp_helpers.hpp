@@ -715,17 +715,17 @@ template <typename U>
 [[gnu::always_inline]] inline void eval_cpuid(uint64_t& rax, uint64_t& rbx, uint64_t& rcx, uint64_t& rdx) noexcept {
     const uint32_t leaf = static_cast<uint32_t>(rax);
     if (leaf == 0u) {
-        rax = 1u;
+        rax = 7u;
         rbx = 0x756E6547u; // "Genu"
         rdx = 0x49656E69u; // "ineI"
         rcx = 0x6C65746Eu; // "ntel"
     } else if (leaf == 1u) {
         rax = 0x000206A7u;
         rbx = 0x00100800u;
-        // Report SSE3 + SSSE3 + SSE4.1 + SSE4.2 (NO AVX, NO FMA, matching our ARM64 NEON backend!)
-        rcx = (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20);
-        // Report FPU + TSC + CX8 + CMOV + MMX + FXSR + SSE + SSE2
-        rdx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
+        // Report SSE3 + SSSE3 + CMPXCHG16B + SSE4.1 + SSE4.2 + POPCNT (NO AVX/FMA/OSXSAVE)
+        rcx = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
+        // Report FPU + TSC + CX8 + CMOV + MMX + FXSR + SSE + SSE2 + HTT
+        rdx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26) | (1u << 28);
     } else if (leaf == 0x80000000u) {
         rax = 0x80000001u; rbx = 0; rcx = 0; rdx = 0;
     } else if (leaf == 0x80000001u) {

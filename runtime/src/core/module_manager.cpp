@@ -463,7 +463,7 @@ uint64_t ModuleManager::load_internal(const std::string& canonical_name, uint32_
     void* so_handle = nullptr;
 #if defined(__linux__) || defined(__ANDROID__)
     if (!data_only && !desc && !src.host_so_path.empty()) {
-        so_handle = dlopen(src.host_so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        so_handle = dlopen(src.host_so_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
         if (so_handle) {
             using GetDescFn = const RecompModuleDesc* (*)() noexcept;
             auto fn = reinterpret_cast<GetDescFn>(dlsym(so_handle, "recomp_get_module_desc"));

@@ -1,3 +1,4 @@
+#include "guest_heap.hpp"
 #include "ime_bridge.hpp"
 #include "user32_queue.hpp"
 
@@ -33,12 +34,17 @@ uint16_t WindowManager::register_class_w(const char16_t* class_name, uint64_t wn
     if (!class_name || !*class_name) return 0;
     const std::u16string key = to_lower_u16(class_name);
     std::lock_guard<std::mutex> lk(mu_);
+    const uint16_t atom = next_atom_++;
     WindowClassEntry e{};
     e.class_name_lower = key;
     e.wndproc_rip = wndproc_rip ? wndproc_rip : kHleDefWindowProcRip;
     e.style = style;
-    classes_[key] = std::move(e);
-    return next_atom_++;
+    classes_[key] = e;
+    std::u16string atom_key = u"#";
+    const std::string dec = std::to_string(atom);
+    for (char ch : dec) atom_key.push_back(static_cast<char16_t>(ch));
+    classes_[atom_key] = std::move(e);
+    return atom;
 }
 
 uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* class_name, const char16_t* title,
@@ -86,14 +92,73 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         }
     }
 
+    // Win64 CREATESTRUCTW (80 bytes) passed as lParam to WM_NCCREATE and WM_CREATE.
+    struct CreateStructW64 {
+        uint64_t lpCreateParams; // +0x00
+        uint64_t hInstance;      // +0x08
+        uint64_t hMenu;          // +0x10
+        uint64_t hwndParent;     // +0x18
+        int32_t cy;              // +0x20
+        int32_t cx;              // +0x24
+        int32_t y;               // +0x28
+        int32_t x;               // +0x2C
+        int32_t style;           // +0x30
+        uint32_t _pad0;          // +0x34
+        uint64_t lpszName;       // +0x38
+        uint64_t lpszClass;      // +0x40
+        uint32_t dwExStyle;      // +0x48
+        uint32_t _pad1;          // +0x4C
+    };
+    static_assert(sizeof(CreateStructW64) == 80);
+
+    auto* cs = static_cast<CreateStructW64*>(recomp::mem::hle_calloc(1, sizeof(CreateStructW64)));
+    char16_t* name_copy = nullptr;
+    char16_t* cls_copy = nullptr;
+    int64_t cs_lparam = create_param;
+    if (cs) {
+        if (title) {
+            size_t len = 0;
+            while (title[len] != 0) ++len;
+            name_copy = static_cast<char16_t*>(recomp::mem::hle_calloc(len + 1u, sizeof(char16_t)));
+            if (name_copy && len > 0) std::memcpy(name_copy, title, len * sizeof(char16_t));
+        }
+        if (class_name) {
+            size_t len = 0;
+            while (class_name[len] != 0) ++len;
+            cls_copy = static_cast<char16_t*>(recomp::mem::hle_calloc(len + 1u, sizeof(char16_t)));
+            if (cls_copy && len > 0) std::memcpy(cls_copy, class_name, len * sizeof(char16_t));
+        }
+        cs->lpCreateParams = static_cast<uint64_t>(create_param);
+        cs->hInstance = 0x140000000ULL;
+        cs->hMenu = 0ULL;
+        cs->hwndParent = parent_hwnd;
+        cs->cy = (h > 0) ? h : 480;
+        cs->cx = (w > 0) ? w : 640;
+        cs->y = y;
+        cs->x = x;
+        cs->style = static_cast<int32_t>(style);
+        cs->lpszName = reinterpret_cast<uintptr_t>(name_copy);
+        cs->lpszClass = reinterpret_cast<uintptr_t>(cls_copy);
+        cs->dwExStyle = ex_style;
+        cs_lparam = static_cast<int64_t>(reinterpret_cast<uintptr_t>(cs));
+    }
+
+    auto free_cs = [&]() {
+        if (name_copy) recomp::mem::hle_free(name_copy);
+        if (cls_copy) recomp::mem::hle_free(cls_copy);
+        if (cs) recomp::mem::hle_free(cs);
+    };
+
     // Lock-separation invariant (B.1.2): synchronously dispatch WM_NCCREATE and WM_CREATE
     // AFTER releasing mu_ so WndProc can arbitrarily re-enter CreateWindowExW / SetWindowLongPtrW!
-    const int64_t nc_res = call_window_proc_w(wndproc_rip, hwnd, kWmNcCreate, 0ULL, create_param);
+    const int64_t nc_res = call_window_proc_w(wndproc_rip, hwnd, kWmNcCreate, 0ULL, cs_lparam);
     if (nc_res == 0) {
+        free_cs();
         destroy_window(hwnd);
         return 0;
     }
-    const int64_t cr_res = call_window_proc_w(wndproc_rip, hwnd, kWmCreate, 0ULL, create_param);
+    const int64_t cr_res = call_window_proc_w(wndproc_rip, hwnd, kWmCreate, 0ULL, cs_lparam);
+    free_cs();
     if (cr_res == -1) {
         destroy_window(hwnd);
         return 0;
@@ -165,8 +230,17 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         if (now_visible) {
             it->second->needs_paint = true;
             it->second->dirty_rect = WinRect{0, 0, it->second->w, it->second->h};
-            z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), hwnd), z_order_.end());
-            z_order_.push_back(hwnd);
+            if (it->second->parent_hwnd == 0) {
+                z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), hwnd), z_order_.end());
+                z_order_.push_back(hwnd);
+            }
+            for (uint64_t ch : it->second->children) {
+                auto cit = windows_.find(ch);
+                if (cit != windows_.end() && cit->second && cit->second->visible) {
+                    cit->second->needs_paint = true;
+                    cit->second->dirty_rect = WinRect{0, 0, cit->second->w, cit->second->h};
+                }
+            }
         }
     }
     if (now_visible) notify_compositor_unlocked();
@@ -232,16 +306,318 @@ bool WindowManager::get_window_rect(uint64_t hwnd, WinRect* out_rect) const {
     return true;
 }
 
+bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint) {
+    uint64_t proc = 0;
+    bool size_changed = false;
+    bool pos_changed = false;
+    int32_t nw = 0, nh = 0, nx = 0, ny = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return false;
+        auto& win = *it->second;
+        pos_changed = (win.x != x || win.y != y);
+        size_changed = (win.w != w || win.h != h);
+        win.x = x;
+        win.y = y;
+        win.w = w > 0 ? w : 1;
+        win.h = h > 0 ? h : 1;
+        nx = win.x;
+        ny = win.y;
+        nw = win.w;
+        nh = win.h;
+        proc = win.wndproc_rip;
+        if (repaint && win.visible) {
+            win.needs_paint = true;
+            win.dirty_rect = WinRect{0, 0, win.w, win.h};
+        }
+    }
+    if (pos_changed && proc != 0) {
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(nx & 0xFFFF));
+        call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
+    }
+    if (size_changed && proc != 0) {
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(nh & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(nw & 0xFFFF));
+        call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
+    }
+    if (repaint) notify_compositor_unlocked();
+    return true;
+}
+
+bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags) {
+    constexpr uint32_t kSwpNoSize = 0x0001u;
+    constexpr uint32_t kSwpNoMove = 0x0002u;
+    constexpr uint32_t kSwpShowWindow = 0x0040u;
+    constexpr uint32_t kSwpHideWindow = 0x0080u;
+    uint64_t proc = 0;
+    bool size_changed = false;
+    bool pos_changed = false;
+    bool now_vis = false;
+    int32_t nw = 0, nh = 0, nx = 0, ny = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return false;
+        auto& win = *it->second;
+        if ((flags & kSwpNoMove) == 0) {
+            pos_changed = (win.x != x || win.y != y);
+            win.x = x;
+            win.y = y;
+        }
+        if ((flags & kSwpNoSize) == 0) {
+            const int32_t cl_w = cx > 0 ? cx : 1;
+            const int32_t cl_h = cy > 0 ? cy : 1;
+            size_changed = (win.w != cl_w || win.h != cl_h);
+            win.w = cl_w;
+            win.h = cl_h;
+        }
+        if (flags & kSwpShowWindow) win.visible = true;
+        if (flags & kSwpHideWindow) win.visible = false;
+        nx = win.x;
+        ny = win.y;
+        nw = win.w;
+        nh = win.h;
+        now_vis = win.visible;
+        proc = win.wndproc_rip;
+        if (win.visible && (size_changed || (flags & kSwpShowWindow))) {
+            win.needs_paint = true;
+            win.dirty_rect = WinRect{0, 0, win.w, win.h};
+        }
+    }
+    if (pos_changed && proc != 0) {
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ny & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(nx & 0xFFFF));
+        call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
+    }
+    if (size_changed && proc != 0) {
+        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(nh & 0xFFFF) << 16) |
+                                                static_cast<uint32_t>(nw & 0xFFFF));
+        call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
+    }
+    if (now_vis) notify_compositor_unlocked();
+    return true;
+}
+
+uint64_t WindowManager::get_parent(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return 0;
+    return it->second->parent_hwnd;
+}
+
+uint64_t WindowManager::get_ancestor(uint64_t hwnd, uint32_t flags) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return 0;
+    if (flags == 1u /*GA_PARENT*/) {
+        return it->second->parent_hwnd;
+    }
+    if (flags == 2u /*GA_ROOT*/) {
+        uint64_t cur = hwnd;
+        for (int depth = 0; depth < 64; ++depth) {
+            auto cit = windows_.find(cur);
+            if (cit == windows_.end() || !cit->second) break;
+            if ((cit->second->style & 0x40000000u /*WS_CHILD*/) == 0 || cit->second->parent_hwnd == 0) {
+                return cur;
+            }
+            cur = cit->second->parent_hwnd;
+        }
+        return cur;
+    }
+    if (flags == 3u /*GA_ROOTOWNER*/) {
+        uint64_t cur = hwnd;
+        for (int depth = 0; depth < 64; ++depth) {
+            auto cit = windows_.find(cur);
+            if (cit == windows_.end() || !cit->second || cit->second->parent_hwnd == 0) break;
+            cur = cit->second->parent_hwnd;
+        }
+        return cur;
+    }
+    return 0;
+}
+
+uint64_t WindowManager::set_parent(uint64_t hwnd, uint64_t new_parent) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return 0;
+    const uint64_t old_parent = it->second->parent_hwnd;
+    if (old_parent == new_parent) return old_parent;
+    if (old_parent != 0) {
+        auto op = windows_.find(old_parent);
+        if (op != windows_.end() && op->second) {
+            auto& ch = op->second->children;
+            ch.erase(std::remove(ch.begin(), ch.end(), hwnd), ch.end());
+        }
+    }
+    it->second->parent_hwnd = new_parent;
+    if (new_parent != 0) {
+        auto np = windows_.find(new_parent);
+        if (np != windows_.end() && np->second) {
+            np->second->children.push_back(hwnd);
+        }
+    }
+    return old_parent;
+}
+
+bool WindowManager::is_child(uint64_t parent, uint64_t child) const {
+    if (!parent || !child || parent == child) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t cur = child;
+    for (int depth = 0; depth < 64; ++depth) {
+        auto it = windows_.find(cur);
+        if (it == windows_.end() || !it->second) return false;
+        if (it->second->parent_hwnd == parent) return true;
+        if (it->second->parent_hwnd == 0) return false;
+        cur = it->second->parent_hwnd;
+    }
+    return false;
+}
+
+bool WindowManager::is_window_visible(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t cur = hwnd;
+    for (int depth = 0; depth < 64; ++depth) {
+        auto it = windows_.find(cur);
+        if (it == windows_.end() || !it->second) return false;
+        if (!it->second->visible) return false;
+        if ((it->second->style & 0x40000000u /*WS_CHILD*/) == 0 || it->second->parent_hwnd == 0) {
+            return true;
+        }
+        cur = it->second->parent_hwnd;
+    }
+    return true;
+}
+
+int64_t WindowManager::get_class_long_ptr_w(uint64_t hwnd, int32_t index) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return 0;
+    auto cit = classes_.find(it->second->class_name);
+    if (cit == classes_.end()) return 0;
+    switch (index) {
+    case -26 /*GCL_STYLE*/: return static_cast<int64_t>(cit->second.style);
+    case -24 /*GCLP_WNDPROC*/: return static_cast<int64_t>(cit->second.wndproc_rip);
+    case -12 /*GCLP_HCURSOR*/: return static_cast<int64_t>(cit->second.hcursor ? cit->second.hcursor : 0x36000001ULL);
+    case -10 /*GCLP_HBRBACKGROUND*/: return static_cast<int64_t>(cit->second.hbr_background);
+    case -14 /*GCLP_HICON*/: return 0x36000001LL;
+    case -34 /*GCLP_HICONSM*/: return 0x36000001LL;
+    default: return 0;
+    }
+}
+
+bool WindowManager::set_window_text_w(uint64_t hwnd, const char16_t* text) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    it->second->title = text ? std::u16string(text) : std::u16string();
+    return true;
+}
+
+std::u16string WindowManager::get_window_text_w(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return u"";
+    return it->second->title;
+}
+
+std::vector<uint64_t> WindowManager::get_child_windows(uint64_t parent) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(parent);
+    if (it == windows_.end() || !it->second) return {};
+    return it->second->children;
+}
+
+std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<uint64_t> out;
+    for (uint64_t h : z_order_) {
+        auto it = windows_.find(h);
+        if (it != windows_.end() && it->second && it->second->owner_tid == tid && it->second->parent_hwnd == 0) {
+            out.push_back(h);
+        }
+    }
+    return out;
+}
+
+std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows_in_z_order() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<VisibleWindowSnap> out;
+    std::function<void(uint64_t, int32_t, int32_t, int)> emit_tree =
+        [&](uint64_t h, int32_t parent_sx, int32_t parent_sy, int depth) {
+            if (depth > 32) return;
+            auto it = windows_.find(h);
+            if (it == windows_.end() || !it->second || !it->second->visible) return;
+            const auto& w = *it->second;
+            const bool is_child_win = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) && (w.parent_hwnd != 0);
+            const int32_t sx = is_child_win ? (parent_sx + w.x) : w.x;
+            const int32_t sy = is_child_win ? (parent_sy + w.y) : w.y;
+            out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h});
+            for (uint64_t ch : w.children) {
+                emit_tree(ch, sx, sy, depth + 1);
+            }
+        };
+    for (uint64_t h : z_order_) {
+        auto it = windows_.find(h);
+        if (it == windows_.end() || !it->second || !it->second->visible) continue;
+        const bool is_child_win = ((it->second->style & 0x40000000u) != 0) && (it->second->parent_hwnd != 0);
+        if (is_child_win) continue; // Children are emitted right after their parent
+        emit_tree(h, 0, 0, 0);
+    }
+    return out;
+}
+
+bool WindowManager::screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    int32_t ox = it->second->x;
+    int32_t oy = it->second->y;
+    uint64_t cur = ((it->second->style & 0x40000000u) != 0) ? it->second->parent_hwnd : 0ULL;
+    for (int depth = 0; cur != 0 && depth < 32; ++depth) {
+        auto pit = windows_.find(cur);
+        if (pit == windows_.end() || !pit->second) break;
+        ox += pit->second->x;
+        oy += pit->second->y;
+        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+    }
+    if (out_x) *out_x = sx - ox;
+    if (out_y) *out_y = sy - oy;
+    return true;
+}
+
 int64_t WindowManager::set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64_t new_val) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second) return 0;
     auto& w = *it->second;
     int64_t prev = 0;
+    if (index >= 0 && index <= 248) {
+        const size_t off = static_cast<size_t>(index);
+        if (w.extra_bytes.size() < off + sizeof(int64_t)) {
+            w.extra_bytes.resize(off + sizeof(int64_t), 0u);
+        }
+        std::memcpy(&prev, w.extra_bytes.data() + off, sizeof(int64_t));
+        std::memcpy(w.extra_bytes.data() + off, &new_val, sizeof(int64_t));
+        return prev;
+    }
     switch (index) {
     case kGwlpWndProc:
         prev = static_cast<int64_t>(w.wndproc_rip);
         w.wndproc_rip = static_cast<uint64_t>(new_val);
+        break;
+    case kGwlpHInstance:
+        prev = static_cast<int64_t>(w.hinstance);
+        w.hinstance = static_cast<uint64_t>(new_val);
+        break;
+    case kGwlpHwndParent:
+        prev = static_cast<int64_t>(w.parent_hwnd);
+        w.parent_hwnd = static_cast<uint64_t>(new_val);
+        break;
+    case kGwlpId:
+        prev = w.menu_or_id;
+        w.menu_or_id = new_val;
         break;
     case kGwlpUserData:
         prev = w.user_data;
@@ -266,8 +642,18 @@ int64_t WindowManager::get_window_long_ptr_w(uint64_t hwnd, int32_t index) const
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second) return 0;
     const auto& w = *it->second;
+    if (index >= 0 && index <= 248) {
+        const size_t off = static_cast<size_t>(index);
+        if (w.extra_bytes.size() < off + sizeof(int64_t)) return 0;
+        int64_t val = 0;
+        std::memcpy(&val, w.extra_bytes.data() + off, sizeof(int64_t));
+        return val;
+    }
     switch (index) {
     case kGwlpWndProc: return static_cast<int64_t>(w.wndproc_rip);
+    case kGwlpHInstance: return static_cast<int64_t>(w.hinstance);
+    case kGwlpHwndParent: return static_cast<int64_t>(w.parent_hwnd);
+    case kGwlpId: return w.menu_or_id;
     case kGwlpUserData: return w.user_data;
     case kGwlStyle: return static_cast<int64_t>(w.style);
     case kGwlExStyle: return static_cast<int64_t>(w.ex_style);
@@ -299,6 +685,22 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
         return 1; // TRUE: allow window creation
     case kWmCreate:
         return 0;
+    case kWmSetText: {
+        const auto* txt = reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(lp));
+        return set_window_text_w(hwnd, txt) ? 1 : 0;
+    }
+    case kWmGetText: {
+        auto* dst = reinterpret_cast<char16_t*>(static_cast<uintptr_t>(lp));
+        const size_t cap = static_cast<size_t>(wp);
+        if (!dst || cap == 0) return 0;
+        const std::u16string wt = get_window_text_w(hwnd);
+        const size_t n = std::min(wt.size(), cap - 1u);
+        if (n > 0) std::memcpy(dst, wt.data(), n * sizeof(char16_t));
+        dst[n] = 0;
+        return static_cast<int64_t>(n);
+    }
+    case kWmGetTextLength:
+        return static_cast<int64_t>(get_window_text_w(hwnd).size());
     case kWmClose:
         destroy_window(hwnd);
         return 0;
@@ -385,13 +787,11 @@ bool WindowManager::release_capture() {
 uint64_t WindowManager::hit_test_window(int32_t logical_x, int32_t logical_y) const {
     const uint64_t cap = capture_hwnd_.load(std::memory_order_acquire);
     if (cap != 0) return cap;
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = z_order_.rbegin(); it != z_order_.rend(); ++it) {
-        auto wit = windows_.find(*it);
-        if (wit == windows_.end() || !wit->second || !wit->second->visible) continue;
-        const auto& w = *wit->second;
-        if (logical_x >= w.x && logical_x < w.x + w.w && logical_y >= w.y && logical_y < w.y + w.h) {
-            return w.hwnd;
+    const auto vis = get_visible_windows_in_z_order();
+    for (auto it = vis.rbegin(); it != vis.rend(); ++it) {
+        if (logical_x >= it->screen_x && logical_x < it->screen_x + it->w &&
+            logical_y >= it->screen_y && logical_y < it->screen_y + it->h) {
+            return it->hwnd;
         }
     }
     return focus_hwnd_.load(std::memory_order_acquire);

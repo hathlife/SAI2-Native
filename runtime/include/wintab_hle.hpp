@@ -332,6 +332,33 @@ public:
         const int32_t w = desktop_w_.load(std::memory_order_relaxed);
         const int32_t h = desktop_h_.load(std::memory_order_relaxed);
 
+        if (category == 1u /*WTI_INTERFACE*/) {
+            switch (index) {
+            case 1u /*IFC_WINTABID*/: {
+                static constexpr char16_t kId[] = u"SAI2-Native WinTab 1.4";
+                return write_bytes(kId, sizeof(kId));
+            }
+            case 2u /*IFC_SPECVERSION*/:
+            case 3u /*IFC_IMPLVERSION*/: {
+                const uint16_t ver = 0x0104u; // WinTab 1.4
+                return write_bytes(&ver, sizeof(ver));
+            }
+            case 4u /*IFC_NDEVICES*/: {
+                const uint32_t v = 1u;
+                return write_bytes(&v, sizeof(v));
+            }
+            case 5u /*IFC_NCURSORS*/: {
+                const uint32_t v = 2u;
+                return write_bytes(&v, sizeof(v));
+            }
+            case 6u /*IFC_NCONTEXTS*/: {
+                const uint32_t v = 16u;
+                return write_bytes(&v, sizeof(v));
+            }
+            default:
+                return 0;
+            }
+        }
         if (category == kWtiDefContext || category == kWtiDefSysCtx) {
             const LogContextW lc = make_default_context(category == kWtiDefSysCtx);
             return write_bytes(&lc, sizeof(lc));
@@ -419,6 +446,25 @@ public:
         contexts_[ctx->hctx] = ctx;
         if (enable) active_ctx_ = ctx;
         return ctx->hctx;
+    }
+
+    bool wt_get_w(uint64_t hctx, LogContextW* out_lc) {
+        if (!out_lc) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        if (it == contexts_.end() || !it->second) return false;
+        *out_lc = it->second->lc;
+        return true;
+    }
+
+    bool wt_set_w(uint64_t hctx, const LogContextW* in_lc) {
+        if (!in_lc) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        if (it == contexts_.end() || !it->second) return false;
+        it->second->lc = *in_lc;
+        it->second->lc.lcPktData &= kSupportedPktData;
+        return true;
     }
 
     bool wt_close(uint64_t hctx) {

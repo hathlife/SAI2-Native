@@ -85,4 +85,7 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeLaunchRealSai2Entry(crashLogPath: String): String
+
+    @JvmStatic
+    external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
 }

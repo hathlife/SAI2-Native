@@ -1129,6 +1129,7 @@ uint64_t hle_CreateFileMappingW(uint64_t file_handle, uint32_t protect, uint32_t
         std::lock_guard<std::mutex> lk(g_map_mu);
         g_mappings[hmap] = std::move(rec);
     }
+    hle_SetLastError(0u);
     return hmap;
 #else
     (void)file_handle;
@@ -1625,12 +1626,22 @@ void thunk_SetLastError(CPUContext* ctx) { hle_SetLastError(static_cast<uint32_t
 
 void thunk_LoadLibraryA(CPUContext* ctx) {
     const auto* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(ctx->gpr[1]));
-    ctx->gpr[0] = recomp::ldr::ModuleManager::instance().load_library_a(name);
+    const uint64_t h = recomp::ldr::ModuleManager::instance().load_library_a(name);
+#if defined(__ANDROID__)
+    __android_log_print(h ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "SAI2Boot", "LoadLibraryA('%s') -> 0x%llx",
+                        name ? name : "<null>", static_cast<unsigned long long>(h));
+#endif
+    ctx->gpr[0] = h;
 }
 
 void thunk_LoadLibraryW(CPUContext* ctx) {
     const auto* name = reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(ctx->gpr[1]));
-    ctx->gpr[0] = recomp::ldr::ModuleManager::instance().load_library_ex_w(name, 0u);
+    const uint64_t h = recomp::ldr::ModuleManager::instance().load_library_ex_w(name, 0u);
+#if defined(__ANDROID__)
+    __android_log_print(h ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "SAI2Boot", "LoadLibraryW('%s') -> 0x%llx",
+                        recomp::io::utf16_to_utf8(name).c_str(), static_cast<unsigned long long>(h));
+#endif
+    ctx->gpr[0] = h;
 }
 
 void thunk_GetModuleHandleA(CPUContext* ctx) {
@@ -1645,7 +1656,22 @@ void thunk_GetModuleHandleW(CPUContext* ctx) {
 
 void thunk_GetProcAddress(CPUContext* ctx) {
     const auto* sym = reinterpret_cast<const char*>(static_cast<uintptr_t>(ctx->gpr[2]));
-    ctx->gpr[0] = recomp::ldr::ModuleManager::instance().get_proc_address(ctx->gpr[1], sym);
+    const uint64_t va = recomp::ldr::ModuleManager::instance().get_proc_address(ctx->gpr[1], sym);
+#if defined(__ANDROID__)
+    const bool is_ord = (reinterpret_cast<uintptr_t>(sym) < 0x10000u);
+    __android_log_print(va ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "SAI2Boot",
+                        "GetProcAddress(h=0x%llx, '%s') -> 0x%llx",
+                        static_cast<unsigned long long>(ctx->gpr[1]),
+                        is_ord ? "#ord" : (sym ? sym : "<null>"),
+                        static_cast<unsigned long long>(va));
+#endif
+    ctx->gpr[0] = va;
+}
+
+void thunk_IsWow64Process(CPUContext* ctx) {
+    auto* out = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(ctx->gpr[2]));
+    if (out) *out = 0;
+    ctx->gpr[0] = 1ULL;
 }
 
 void thunk_FreeLibrary(CPUContext* ctx) {
@@ -1878,6 +1904,7 @@ void register_core_hle_modules_and_exports() {
         mm.register_hle_export("kernel32.dll", "GetModuleHandleW", &thunk_GetModuleHandleW);
         mm.register_hle_export("kernel32.dll", "GetProcAddress", &thunk_GetProcAddress);
         mm.register_hle_export("kernel32.dll", "FreeLibrary", &thunk_FreeLibrary);
+        mm.register_hle_export("kernel32.dll", "IsWow64Process", &thunk_IsWow64Process);
         mm.register_hle_export("kernel32.dll", "VerLanguageNameA", &thunk_VerLanguageNameA);
         mm.register_hle_export("kernel32.dll", "VerLanguageNameW", &thunk_VerLanguageNameW);
         mm.register_hle_export("kernel32.dll", "HeapAlloc", &thunk_HeapAlloc);

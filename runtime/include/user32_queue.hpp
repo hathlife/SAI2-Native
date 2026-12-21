@@ -29,6 +29,9 @@ inline constexpr uint32_t kWmMove = 0x0003u;
 inline constexpr uint32_t kWmSize = 0x0005u;
 inline constexpr uint32_t kWmSetFocus = 0x0007u;
 inline constexpr uint32_t kWmKillFocus = 0x0008u;
+inline constexpr uint32_t kWmSetText = 0x000Cu;
+inline constexpr uint32_t kWmGetText = 0x000Du;
+inline constexpr uint32_t kWmGetTextLength = 0x000Eu;
 inline constexpr uint32_t kWmPaint = 0x000Fu;
 inline constexpr uint32_t kWmClose = 0x0010u;
 inline constexpr uint32_t kWmQuit = 0x0012u;
@@ -59,6 +62,9 @@ inline constexpr uint32_t kWmDpiChanged = 0x02E0u;
 
 // Get/SetWindowLongPtr indices
 inline constexpr int32_t kGwlpWndProc = -4;
+inline constexpr int32_t kGwlpHInstance = -6;
+inline constexpr int32_t kGwlpHwndParent = -8;
+inline constexpr int32_t kGwlpId = -12;
 inline constexpr int32_t kGwlpUserData = -21;
 inline constexpr int32_t kGwlStyle = -16;
 inline constexpr int32_t kGwlExStyle = -20;
@@ -137,6 +143,9 @@ struct WindowObject {
     uint32_t style = 0;
     uint32_t ex_style = 0;
     int64_t user_data = 0;
+    uint64_t hinstance = 0x140000000ULL;
+    int64_t menu_or_id = 0;
+    std::vector<uint8_t> extra_bytes;
     bool visible = false;
     bool destroyed = false;
     bool needs_paint = false;
@@ -208,6 +217,36 @@ public:
     bool validate_rect(uint64_t hwnd, const WinRect* rect);
     bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
     bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
+    bool move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint);
+    bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags);
+    uint64_t get_parent(uint64_t hwnd) const;
+    uint64_t get_ancestor(uint64_t hwnd, uint32_t flags) const;
+    uint64_t set_parent(uint64_t hwnd, uint64_t new_parent);
+    bool is_child(uint64_t parent, uint64_t child) const;
+    bool is_window_visible(uint64_t hwnd) const;
+    int64_t get_class_long_ptr_w(uint64_t hwnd, int32_t index) const;
+    bool set_window_text_w(uint64_t hwnd, const char16_t* text);
+    std::u16string get_window_text_w(uint64_t hwnd) const;
+    std::vector<uint64_t> get_child_windows(uint64_t parent) const;
+    std::vector<uint64_t> get_thread_windows(uint32_t tid) const;
+
+    struct VisibleWindowSnap {
+        uint64_t hwnd = 0;
+        int32_t screen_x = 0;
+        int32_t screen_y = 0;
+        int32_t w = 0;
+        int32_t h = 0;
+    };
+    std::vector<VisibleWindowSnap> get_visible_windows_in_z_order() const;
+    bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
+    void set_cursor_pos(int32_t x, int32_t y) noexcept {
+        cursor_x_.store(x, std::memory_order_relaxed);
+        cursor_y_.store(y, std::memory_order_relaxed);
+    }
+    void get_cursor_pos(int32_t* out_x, int32_t* out_y) const noexcept {
+        if (out_x) *out_x = cursor_x_.load(std::memory_order_relaxed);
+        if (out_y) *out_y = cursor_y_.load(std::memory_order_relaxed);
+    }
 
     int64_t set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64_t new_val);
     int64_t get_window_long_ptr_w(uint64_t hwnd, int32_t index) const;
@@ -386,6 +425,8 @@ private:
     std::atomic<float> dpi_scale_{1.0f};
     std::atomic<uint64_t> focus_hwnd_{0};
     std::atomic<uint64_t> capture_hwnd_{0};
+    std::atomic<int32_t> cursor_x_{400};
+    std::atomic<int32_t> cursor_y_{300};
     std::unordered_map<std::u16string, WindowClassEntry> classes_;
     std::unordered_map<uint64_t, std::shared_ptr<WindowObject>> windows_;
     std::vector<uint64_t> z_order_; // back = topmost

@@ -85,6 +85,7 @@ struct GdiObject {
     std::vector<uint8_t> topdown_mirror; // Used ONLY when !top_down (biHeight > 0)
     bool guest_dirty = false;
     bool compositor_dirty = false;
+    bool has_pixels = false;
 
     uint8_t* topdown_pixels() noexcept {
         return top_down ? guest_bits : (topdown_mirror.empty() ? nullptr : topdown_mirror.data());
@@ -164,6 +165,9 @@ public:
     bool line_to(uint64_t hdc, int32_t x, int32_t y);
     bool bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, int32_t h,
                  uint64_t src_hdc, int32_t sx, int32_t sy, uint32_t rop);
+    int32_t set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_t y_dst, uint32_t w, uint32_t h,
+                                 int32_t x_src, int32_t y_src, uint32_t start_scan, uint32_t scan_lines,
+                                 const void* bits, const BitmapInfoHeader* bmi);
     bool gdi_flush(uint64_t hbitmap = 0);
 
     // Text metrics + SFNT raw table reader (delegates to FontRegistry)

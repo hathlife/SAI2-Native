@@ -6,8 +6,14 @@
 
 namespace recomp::ldr {
 
-struct GuestExitException {
+struct
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("default")))
+#endif
+    GuestExitException {
     uint32_t exit_code = 0;
+    explicit GuestExitException(uint32_t code = 0) noexcept : exit_code(code) {}
+    virtual ~GuestExitException() noexcept;
 };
 
 // Loads a PE32+ executable into low-39-bit Guest memory, patches IAT slots to synthetic HLE stub VAs,

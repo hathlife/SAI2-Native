@@ -181,9 +181,15 @@ struct CxxFuncInfoV3 {
     int32_t ehFlags;
 };
 
-struct GuestUnwindTransfer {
-    uint64_t target_entry_rsp;
-    uint32_t target_rva;
+struct
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("default")))
+#endif
+    GuestUnwindTransfer {
+    uint64_t target_entry_rsp = 0;
+    uint32_t target_rva = 0;
+    GuestUnwindTransfer(uint64_t rsp, uint32_t rva) noexcept : target_entry_rsp(rsp), target_rva(rva) {}
+    virtual ~GuestUnwindTransfer() noexcept;
 };
 
 struct ModulePdata {

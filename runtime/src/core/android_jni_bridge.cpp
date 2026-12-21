@@ -72,6 +72,7 @@ struct InteractiveRuntimeState {
     uint64_t dib_va = 0;
     int32_t width = 0;
     int32_t height = 0;
+    int32_t guest_scale = 1;
     float dpi_scale = 1.0f;
     CanvasPaperRect paper{};
 
@@ -315,9 +316,13 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.dib_va = bits_va;
     s.width = width;
     s.height = height;
+    s.guest_scale = (width >= 2400) ? 2 : 1;
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
 
-    recomp::gui::WindowManager::instance().set_desktop_metrics(width, height, s.dpi_scale);
+    const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
+    const int32_t logical_h = std::max<int32_t>(480, height / s.guest_scale);
+    recomp::gui::WindowManager::instance().set_desktop_metrics(logical_w, logical_h, s.dpi_scale);
+    recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
         static_cast<float>(width), static_cast<float>(height), 1.0f);
     draw_workspace_background_locked(s);
@@ -352,36 +357,71 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         return JNI_FALSE;
     }
 
-    const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(s.dib_va));
-    int32_t src_w = s.width;
-    int32_t src_h = s.height;
-    std::shared_ptr<recomp::gui::GdiObject> guest_surf;
+    auto* dst = static_cast<uint8_t*>(out_buf.bits);
+    const size_t dst_stride = static_cast<size_t>(out_buf.stride) * 4u;
+
+    bool composited_guest = false;
     if (s.sai2_boot_started) {
-        const auto st = recomp::os::get_sai2_win32_telemetry();
-        if (st.primary_hwnd != 0) {
-            guest_surf = recomp::gui::GdiManager::instance().get_window_surface(st.primary_hwnd);
-            if (guest_surf && guest_surf->topdown_pixels() && guest_surf->width > 0 && guest_surf->height > 0 &&
-                guest_surf->compositor_dirty) {
-                src = guest_surf->topdown_pixels();
-                src_w = guest_surf->width;
-                src_h = guest_surf->height;
+        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+        const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
+        for (const auto& ws : wins) {
+            auto surf = recomp::gui::GdiManager::instance().get_window_surface(ws.hwnd);
+            if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0) continue;
+            if (!surf->has_pixels && !surf->compositor_dirty) continue;
+            if (!composited_guest) {
+                // Fill desktop backdrop once before blitting real SAI 2 windows
+                for (int32_t y = 0; y < out_buf.height; ++y) {
+                    uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+                    for (int32_t x = 0; x < out_buf.width; ++x) {
+                        dr[x * 4 + 0] = 0x2Bu;
+                        dr[x * 4 + 1] = 0x2Eu;
+                        dr[x * 4 + 2] = 0x34u;
+                        dr[x * 4 + 3] = 0xFFu;
+                    }
+                }
+                composited_guest = true;
+            }
+            const uint8_t* wsrc = surf->topdown_pixels();
+            const size_t wstride = static_cast<size_t>(surf->width) * 4u;
+            const int32_t dst_x0 = ws.screen_x * sc;
+            const int32_t dst_y0 = ws.screen_y * sc;
+            const int32_t dst_x1 = (ws.screen_x + surf->width) * sc;
+            const int32_t dst_y1 = (ws.screen_y + surf->height) * sc;
+            const int32_t cx0 = std::max<int32_t>(0, dst_x0);
+            const int32_t cy0 = std::max<int32_t>(0, dst_y0);
+            const int32_t cx1 = std::min<int32_t>(out_buf.width, dst_x1);
+            const int32_t cy1 = std::min<int32_t>(out_buf.height, dst_y1);
+            for (int32_t y = cy0; y < cy1; ++y) {
+                const int32_t sy = (y - dst_y0) / sc;
+                const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
+                uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+                for (int32_t x = cx0; x < cx1; ++x) {
+                    const int32_t sx = (x - dst_x0) / sc;
+                    const uint8_t* sp = sr + static_cast<size_t>(sx) * 4u;
+                    uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+                    dp[0] = sp[2]; // R <- BGRA.R
+                    dp[1] = sp[1]; // G <- BGRA.G
+                    dp[2] = sp[0]; // B <- BGRA.B
+                    dp[3] = 255u;
+                }
             }
         }
     }
-    auto* dst = static_cast<uint8_t*>(out_buf.bits);
-    const int32_t cw = std::min(src_w, out_buf.width);
-    const int32_t ch = std::min(src_h, out_buf.height);
-    const size_t src_stride = static_cast<size_t>(src_w) * 4u;
-    const size_t dst_stride = static_cast<size_t>(out_buf.stride) * 4u;
 
-    for (int32_t y = 0; y < ch; ++y) {
-        const uint8_t* sr = src + static_cast<size_t>(y) * src_stride;
-        uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-        for (int32_t x = 0; x < cw; ++x) {
-            dr[x * 4 + 0] = sr[x * 4 + 2]; // R <- BGRA.R
-            dr[x * 4 + 1] = sr[x * 4 + 1]; // G <- BGRA.G
-            dr[x * 4 + 2] = sr[x * 4 + 0]; // B <- BGRA.B
-            dr[x * 4 + 3] = 255u;
+    if (!composited_guest) {
+        const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(s.dib_va));
+        const int32_t cw = std::min(s.width, out_buf.width);
+        const int32_t ch = std::min(s.height, out_buf.height);
+        const size_t src_stride = static_cast<size_t>(s.width) * 4u;
+        for (int32_t y = 0; y < ch; ++y) {
+            const uint8_t* sr = src + static_cast<size_t>(y) * src_stride;
+            uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+            for (int32_t x = 0; x < cw; ++x) {
+                dr[x * 4 + 0] = sr[x * 4 + 2]; // R <- BGRA.R
+                dr[x * 4 + 1] = sr[x * 4 + 1]; // G <- BGRA.G
+                dr[x * 4 + 2] = sr[x * 4 + 0]; // B <- BGRA.B
+                dr[x * 4 + 3] = 255u;
+            }
         }
     }
 
@@ -469,6 +509,33 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     }
 
     s.last_pressure = pressure;
+    if (s.sai2_boot_started) {
+        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+        const int32_t gx = static_cast<int32_t>(x) / sc;
+        const int32_t gy = static_cast<int32_t>(y) / sc;
+        auto& wm = recomp::gui::WindowManager::instance();
+        wm.set_cursor_pos(gx, gy);
+        const uint64_t target = wm.hit_test_window(gx, gy);
+        if (target != 0) {
+            int32_t lx = gx, ly = gy;
+            wm.screen_to_client_coords(target, gx, gy, &lx, &ly);
+            const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(ly & 0xFFFF) << 16) |
+                                                    static_cast<uint32_t>(lx & 0xFFFF));
+            if (act == InputAction::Down) {
+                LOGI("SAI2 PointerDown phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx local=(%d,%d)",
+                     x, y, gx, gy, static_cast<unsigned long long>(target), lx, ly);
+                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 0ULL, lp);
+                wm.post_message_hwnd(target, recomp::gui::kWmLButtonDown, 1ULL /*MK_LBUTTON*/, lp);
+            } else if (act == InputAction::Move) {
+                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 1ULL /*MK_LBUTTON*/, lp);
+            } else if (act == InputAction::Up || act == InputAction::Cancel) {
+                wm.post_message_hwnd(target, recomp::gui::kWmLButtonUp, 0ULL, lp);
+            } else if (act == InputAction::HoverMove) {
+                wm.post_message_hwnd(target, recomp::gui::kWmMouseMove, 0ULL, lp);
+            }
+        }
+        return JNI_TRUE;
+    }
     if (act == InputAction::Down) {
         s.stroke_active = true;
         s.prev_x = x;
@@ -495,6 +562,26 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     }
 
     return dirty ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnKeyEvent(
+    JNIEnv* /*env*/, jclass /*cls*/, jint vk, jboolean down) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.sai2_boot_started) return JNI_FALSE;
+    auto& wm = recomp::gui::WindowManager::instance();
+    uint64_t target = wm.get_focus();
+    if (target == 0) {
+        const auto vis = wm.get_visible_windows_in_z_order();
+        if (!vis.empty()) target = vis.back().hwnd;
+    }
+    if (target == 0) return JNI_FALSE;
+    const uint32_t msg = (down == JNI_TRUE) ? recomp::gui::kWmKeyDown : recomp::gui::kWmKeyUp;
+    wm.post_message_hwnd(target, msg, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
+    if (down == JNI_TRUE && (vk == 0x0D || vk == 0x1B || vk == 0x20 || (vk >= 0x30 && vk <= 0x5A))) {
+        wm.post_message_hwnd(target, recomp::gui::kWmChar, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
+    }
+    return JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetBrush(
@@ -720,6 +807,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
     uint64_t base = 0;
     uint64_t entry_va = 0;
     std::string crash_log = jstr_to_utf8(env, j_crash_log_path);
+    uint64_t demo_hwnd_to_destroy = 0;
+    uint64_t demo_wt_to_close = 0;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.sai2_loaded || !s.sai2_entry_resolved) {
@@ -731,13 +820,30 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         s.sai2_boot_started = true;
         s.sai2_boot_status = "RUNNING";
         s.sai2_crash_log_path = crash_log;
+        demo_hwnd_to_destroy = s.hwnd;
+        s.hwnd = 0;
+        demo_wt_to_close = s.wt_hctx;
+        s.wt_hctx = 0;
         base = s.sai2_base;
         entry_va = s.sai2_entry_va;
+    }
+    // Remove placeholder UI-thread demo HWND & WinTab ctx so real sai2.exe owns focus & stylus!
+    if (demo_wt_to_close != 0) {
+        recomp::wintab::WinTabManager::instance().wt_close(demo_wt_to_close);
+    }
+    if (demo_hwnd_to_destroy != 0) {
+        recomp::gui::WindowManager::instance().destroy_window(demo_hwnd_to_destroy);
     }
 
     recomp::os::reset_sai2_win32_telemetry();
     if (!crash_log.empty()) {
+        std::remove(crash_log.c_str());
         recomp::diag::set_crash_log_path(crash_log.c_str());
+        const auto slash = crash_log.find_last_of('/');
+        const std::string trace_log = (slash != std::string::npos)
+            ? (crash_log.substr(0, slash + 1) + "sai2_boot_trace.log")
+            : "sai2_boot_trace.log";
+        recomp::os::set_sai2_boot_trace_file(trace_log);
     }
 
     std::thread([base, entry_va]() {
@@ -801,6 +907,11 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         } catch (const recomp::ldr::GuestExitException& ex) {
             char b[64];
             std::snprintf(b, sizeof(b), "EXITED(%u)", ex.exit_code);
+            final_status = b;
+        } catch (const recomp::eh::GuestUnwindTransfer& u) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "UNCAUGHT_SEH(rsp=0x%llx,rva=0x%x)",
+                          static_cast<unsigned long long>(u.target_entry_rsp), u.target_rva);
             final_status = b;
         } catch (const std::exception& ex) {
             final_status = std::string("STD_EX:") + ex.what();

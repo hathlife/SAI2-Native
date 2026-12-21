@@ -45,6 +45,7 @@ struct VmaRegion {
     uint32_t alloc_protect = kPageReadWrite;
     uint32_t protect = kPageReadWrite;
     uint32_t state = kMemReserve;
+    std::vector<uint8_t> committed_bits; // 1 bit per 4 KiB Guest page
 };
 
 // 64 KiB granularity VirtualAlloc/VirtualFree/VirtualQuery manager compatible with 16 KiB host pages.

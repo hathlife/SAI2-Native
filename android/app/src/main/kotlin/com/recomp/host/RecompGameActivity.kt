@@ -24,7 +24,6 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -100,12 +99,13 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale)
             Log.i(TAG, "Init: $initSummary")
             val sai2Pe = File(sai2InstallDir, "sai2.exe")
-            val sai2So = File(applicationInfo.nativeLibraryDir, "librecomp_sai2.so")
-            if (sai2Pe.isFile && sai2So.isFile) {
-                sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, sai2So.absolutePath)
+            if (sai2Pe.isFile) {
+                // Use bare soname so Android linker64 resolves librecomp_sai2.so directly from APK
+                // even when extractNativeLibs=false (default on AGP/API 29+).
+                sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, "librecomp_sai2.so")
                 Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
             } else {
-                Log.i(TAG, "Real SAI2 bundle not present (pe=${sai2Pe.isFile}, so=${sai2So.isFile}); interactive canvas ready")
+                Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
             }
         }
 
@@ -126,7 +126,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
-        val root = FrameLayout(this).apply {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#202227"))
         }
 
@@ -190,17 +191,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             applyEdgeGestureExclusion(v)
         }
         hostSurfaceView = sv
+        root.addView(buildTopToolbar())
         root.addView(
             sv,
-            FrameLayout.LayoutParams(
+            LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
             ),
         )
-
-        root.addView(buildTopToolbar())
         root.addView(buildBottomStatusStrip())
         setContentView(root)
+        sv.requestFocus()
         refreshStatusStrip()
 
         if (intent?.getBooleanExtra("auto_boot_sai2", false) == true) {
@@ -256,6 +258,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val crashLog = File(filesDir, "sai2_boot_crash.log").absolutePath
         val res = RecompNativeBridge.nativeLaunchRealSai2Entry(crashLog)
         Log.i(TAG, "Real SAI2 Boot: $res")
+        if (res.startsWith("sai2=EXITED") || res.startsWith("sai2=RETURNED") ||
+            res.startsWith("sai2=UNCAUGHT") || res.startsWith("sai2=STD_EX") || res.startsWith("sai2=UNKNOWN")
+        ) {
+            // PE .data/.bss globals are single-shot per process; restart into a clean process and auto-boot!
+            Toast.makeText(this, "Restarting SAI2 ($res)...", Toast.LENGTH_SHORT).show()
+            val relaunch = Intent(this, RecompGameActivity::class.java).apply {
+                putExtra("auto_boot_sai2", true)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            }
+            startActivity(relaunch)
+            finish()
+            Runtime.getRuntime().exit(0)
+            return
+        }
         sai2Booted = true
         Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
         refreshStatusStrip()
@@ -436,29 +452,27 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setBackgroundColor(Color.parseColor("#CC1B1E24"))
+            setBackgroundColor(Color.parseColor("#FF1B1E24"))
             addView(row)
         }
         return scroll.apply {
-            layoutParams = FrameLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP,
             )
         }
     }
 
     private fun buildBottomStatusStrip(): View {
         val tv = TextView(this).apply {
-            setBackgroundColor(Color.parseColor("#CC1B1E24"))
+            setBackgroundColor(Color.parseColor("#FF1B1E24"))
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 11f
             setPadding(dp(12), dp(5), dp(12), dp(5))
             maxLines = 1
-            layoutParams = FrameLayout.LayoutParams(
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM,
             )
         }
         statusTextView = tv
@@ -651,6 +665,23 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             (event.source and (InputDevice.SOURCE_MOUSE or InputDevice.SOURCE_STYLUS)) != 0
         ) {
             return true
+        }
+        if (sai2Booted && RecompNativeBridge.loaded &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val vk = when (event.keyCode) {
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
+                KeyEvent.KEYCODE_ESCAPE -> 0x1B
+                KeyEvent.KEYCODE_SPACE -> 0x20
+                KeyEvent.KEYCODE_DEL -> 0x08
+                KeyEvent.KEYCODE_TAB -> 0x09
+                else -> 0
+            }
+            if (vk != 0) {
+                RecompNativeBridge.nativeOnKeyEvent(vk, event.action == KeyEvent.ACTION_DOWN)
+                requestPresentFrame()
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }

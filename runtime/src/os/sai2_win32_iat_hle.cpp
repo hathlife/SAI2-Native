@@ -29,6 +29,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,12 +53,50 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
-#define SAI2_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SAI2Boot", __VA_ARGS__)
-#define SAI2_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "SAI2Boot", __VA_ARGS__)
-#else
-#define SAI2_LOGI(...) std::fprintf(stderr, "[SAI2Boot] " __VA_ARGS__)
-#define SAI2_LOGW(...) std::fprintf(stderr, "[SAI2Boot][WARN] " __VA_ARGS__)
 #endif
+
+namespace {
+struct Sai2TraceSink {
+    std::mutex mu;
+    std::FILE* fp = nullptr;
+    uint32_t file_lines = 0;
+    uint32_t logcat_lines = 0;
+};
+Sai2TraceSink& trace_sink() {
+    static Sai2TraceSink s;
+    return s;
+}
+void sai2_trace_write(bool warn, const char* fmt, ...) {
+    char buf[768];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+
+    auto& s = trace_sink();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.fp && s.file_lines < 6000u) {
+        std::fputs(buf, s.fp);
+        if (buf[std::min<int>(n, static_cast<int>(sizeof(buf) - 1)) - 1] != '\n') {
+            std::fputc('\n', s.fp);
+        }
+        ++s.file_lines;
+        if (warn || (s.file_lines & 7u) == 0u) std::fflush(s.fp);
+    }
+#if defined(__ANDROID__)
+    if (warn || s.logcat_lines < 60u) {
+        ++s.logcat_lines;
+        __android_log_print(warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "SAI2Boot", "%s", buf);
+    }
+#else
+    if (warn) std::fprintf(stderr, "[SAI2Boot][WARN] %s", buf);
+#endif
+}
+} // namespace
+
+#define SAI2_LOGI(...) sai2_trace_write(false, __VA_ARGS__)
+#define SAI2_LOGW(...) sai2_trace_write(true, __VA_ARGS__)
 
 extern thread_local recomp::CPUContext* t_current_ctx;
 extern uint64_t call_guest_from_host(uint64_t guest_fn_rip, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
@@ -132,8 +171,20 @@ void note_api(int bucket, const char* name) {
             if (t.recent.size() > 16) t.recent.pop_front();
         }
     }
-    if (t.trace_log.load(std::memory_order_relaxed) && (n <= 120 || (n % 5000) == 0)) {
-        SAI2_LOGI("#%llu %s\n", static_cast<unsigned long long>(n), name);
+    if (t.trace_log.load(std::memory_order_relaxed)) {
+        const bool noisy = (std::strcmp(name, "kernel32!FlsGetValue") == 0 ||
+                            std::strcmp(name, "kernel32!EnterCriticalSection") == 0 ||
+                            std::strcmp(name, "kernel32!LeaveCriticalSection") == 0 ||
+                            std::strcmp(name, "kernel32!GetLastError") == 0 ||
+                            std::strcmp(name, "kernel32!SetLastError") == 0 ||
+                            std::strcmp(name, "kernel32!HeapAlloc") == 0 ||
+                            std::strcmp(name, "kernel32!HeapFree") == 0);
+        if (!noisy && (n <= 20000 || (n % 2000) == 0)) {
+            static std::atomic<uint32_t> s_logged{0};
+            if (s_logged.fetch_add(1, std::memory_order_relaxed) < 5000u) {
+                SAI2_LOGI("#%llu %s\n", static_cast<unsigned long long>(n), name);
+            }
+        }
     }
 }
 
@@ -722,7 +773,14 @@ void k32_Sleep(CPUContext* c) {
 }
 void k32_ExitProcess(CPUContext* c) {
     note_api(0, "kernel32!ExitProcess");
-    throw recomp::ldr::GuestExitException{static_cast<uint32_t>(a1(c))};
+    const uint32_t code = static_cast<uint32_t>(a1(c));
+    SAI2_LOGW("ExitProcess(code=%u)\n", code);
+    {
+        auto& s = trace_sink();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.fp) std::fflush(s.fp);
+    }
+    throw recomp::ldr::GuestExitException{code};
 }
 void k32_TerminateProcess(CPUContext* c) {
     note_api(0, "kernel32!TerminateProcess");
@@ -989,6 +1047,7 @@ void k32_CreateEventW(CPUContext* c) {
     o->manual_reset = (a2(c) != 0);
     o->signaled = (a3(c) != 0);
     if (a4(c)) o->name = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a4(c)));
+    hle_SetLastError(0u);
     c->gpr[0] = sync_mgr().add(std::move(o));
 }
 void k32_SetEvent(CPUContext* c) {
@@ -1019,6 +1078,7 @@ void k32_CreateMutexW(CPUContext* c) {
         o->recursion = 1;
     }
     if (a3(c)) o->name = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a3(c)));
+    hle_SetLastError(0u);
     c->gpr[0] = sync_mgr().add(std::move(o));
 }
 void k32_ReleaseMutex(CPUContext* c) {
@@ -1039,6 +1099,7 @@ void k32_CreateSemaphoreW(CPUContext* c) {
     o->count = static_cast<int32_t>(a2(c));
     o->max_count = static_cast<int32_t>(a3(c));
     if (a4(c)) o->name = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a4(c)));
+    hle_SetLastError(0u);
     c->gpr[0] = sync_mgr().add(std::move(o));
 }
 void k32_ReleaseSemaphore(CPUContext* c) {
@@ -1199,9 +1260,14 @@ void k32_GetVersion(CPUContext* c) {
 // File I/O, Directories, Mapping, Wildcard Search, INI
 void k32_CreateFileW(CPUContext* c) {
     note_api(0, "kernel32!CreateFileW");
-    c->gpr[0] = hle_CreateFileW(ptr_of<const char16_t>(a1(c)), static_cast<uint32_t>(a2(c)),
-                                static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a5(c)),
-                                static_cast<uint32_t>(a6(c)));
+    const char16_t* path = ptr_of<const char16_t>(a1(c));
+    const uint64_t h = hle_CreateFileW(path, static_cast<uint32_t>(a2(c)),
+                                       static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a5(c)),
+                                       static_cast<uint32_t>(a6(c)));
+    SAI2_LOGI("CreateFileW path='%s' access=0x%x disp=%u -> h=0x%llx\n",
+              recomp::io::utf16_to_utf8(path).c_str(), static_cast<uint32_t>(a2(c)),
+              static_cast<uint32_t>(a5(c)), static_cast<unsigned long long>(h));
+    c->gpr[0] = h;
 }
 void k32_CreateFileA(CPUContext* c) {
     note_api(0, "kernel32!CreateFileA");
@@ -1385,22 +1451,28 @@ void k32_FindFirstFileExW(CPUContext* c) {
     st.host_dir = host_dir;
 #if defined(__linux__) || defined(__ANDROID__)
     DIR* d = opendir(host_dir.c_str());
-    if (d) {
-        while (struct dirent* ent = readdir(d)) {
-            if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
-            if (wildcard_match_ci(pat.c_str(), ent->d_name)) st.names.emplace_back(ent->d_name);
-        }
-        closedir(d);
+    if (!d) {
+        SAI2_LOGI("FindFirstFileExW('%s') -> PATH_NOT_FOUND (dir='%s')\n", wpat.c_str(), host_dir.c_str());
+        hle_SetLastError(3u /*ERROR_PATH_NOT_FOUND*/);
+        c->gpr[0] = recomp::io::kInvalidHandleValue;
+        return;
     }
+    while (struct dirent* ent = readdir(d)) {
+        if (wildcard_match_ci(pat.c_str(), ent->d_name)) st.names.emplace_back(ent->d_name);
+    }
+    closedir(d);
 #endif
     if (st.names.empty()) {
+        SAI2_LOGI("FindFirstFileExW('%s') -> FILE_NOT_FOUND (0 matches in '%s')\n", wpat.c_str(), host_dir.c_str());
         hle_SetLastError(kErrorFileNotFound);
         c->gpr[0] = recomp::io::kInvalidHandleValue;
         return;
     }
     std::sort(st.names.begin(), st.names.end());
+    SAI2_LOGI("FindFirstFileExW('%s') -> %zu matches (first='%s')\n", wpat.c_str(), st.names.size(), st.names[0].c_str());
     find_mgr().fill_find_data(st.host_dir, st.names[0], out);
     st.cursor = 1;
+    hle_SetLastError(0u);
     std::lock_guard<std::mutex> lk(find_mgr().mu);
     const uint64_t h = find_mgr().next_handle;
     find_mgr().next_handle += 4ULL;
@@ -1445,15 +1517,29 @@ void k32_GetDiskFreeSpaceExW(CPUContext* c) {
 }
 void k32_GetPrivateProfileStringW(CPUContext* c) {
     note_api(0, "kernel32!GetPrivateProfileStringW");
-    c->gpr[0] = PrivateProfileStore::instance().get_string_w(
-        ptr_of<const char16_t>(a1(c)), ptr_of<const char16_t>(a2(c)), ptr_of<const char16_t>(a3(c)),
-        ptr_of<char16_t>(a4(c)), static_cast<uint32_t>(a5(c)), ptr_of<const char16_t>(a6(c)));
+    const auto* sec = ptr_of<const char16_t>(a1(c));
+    const auto* key = ptr_of<const char16_t>(a2(c));
+    const auto* def = ptr_of<const char16_t>(a3(c));
+    auto* out = ptr_of<char16_t>(a4(c));
+    const uint32_t sz = static_cast<uint32_t>(a5(c));
+    const auto* file = ptr_of<const char16_t>(a6(c));
+    const uint32_t n = PrivateProfileStore::instance().get_string_w(sec, key, def, out, sz, file);
+    SAI2_LOGI("GetPrivateProfileStringW(file='%s', [%s].%s) -> '%s'\n",
+              recomp::io::utf16_to_utf8(file).c_str(), recomp::io::utf16_to_utf8(sec).c_str(),
+              recomp::io::utf16_to_utf8(key).c_str(), out ? recomp::io::utf16_to_utf8(out).c_str() : "");
+    c->gpr[0] = n;
 }
 void k32_GetPrivateProfileIntW(CPUContext* c) {
     note_api(0, "kernel32!GetPrivateProfileIntW");
-    c->gpr[0] = PrivateProfileStore::instance().get_int_w(
-        ptr_of<const char16_t>(a1(c)), ptr_of<const char16_t>(a2(c)),
-        static_cast<int32_t>(a3(c)), ptr_of<const char16_t>(a4(c)));
+    const auto* sec = ptr_of<const char16_t>(a1(c));
+    const auto* key = ptr_of<const char16_t>(a2(c));
+    const int32_t def = static_cast<int32_t>(a3(c));
+    const auto* file = ptr_of<const char16_t>(a4(c));
+    const uint32_t val = PrivateProfileStore::instance().get_int_w(sec, key, def, file);
+    SAI2_LOGI("GetPrivateProfileIntW(file='%s', [%s].%s, def=%d) -> %u\n",
+              recomp::io::utf16_to_utf8(file).c_str(), recomp::io::utf16_to_utf8(sec).c_str(),
+              recomp::io::utf16_to_utf8(key).c_str(), def, val);
+    c->gpr[0] = val;
 }
 void k32_WritePrivateProfileStringW(CPUContext* c) {
     note_api(0, "kernel32!WritePrivateProfileStringW");
@@ -1654,25 +1740,44 @@ void u32_CreateWindowExW(CPUContext* c) {
 
     const uint64_t hwnd = recomp::gui::WindowManager::instance().create_window_ex_w(
         ex_style, cname.c_str(), title_w ? title_w : u"", style, x, y, w, h, parent, create_param);
+    const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
     if (hwnd) {
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
         }
-        const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
         if (!t8.empty()) {
             std::lock_guard<std::mutex> lk(tel().mu);
             tel().last_window_title = t8;
         }
-        SAI2_LOGI("CreateWindowExW(class='%s', title='%s', %dx%d, parent=0x%llx) -> hwnd=0x%llx\n",
-                  recomp::io::utf16_to_utf8(cname.c_str()).c_str(), t8.c_str(), w, h,
+        SAI2_LOGW("CreateWindowExW(class='%s', title='%s', %dx%d, style=0x%x, parent=0x%llx) -> hwnd=0x%llx\n",
+                  recomp::io::utf16_to_utf8(cname.c_str()).c_str(), t8.c_str(), w, h, style,
                   static_cast<unsigned long long>(parent), static_cast<unsigned long long>(hwnd));
+    } else {
+        SAI2_LOGW("CreateWindowExW FAILED (class='%s', title='%s', %dx%d, style=0x%x, parent=0x%llx)\n",
+                  recomp::io::utf16_to_utf8(cname.c_str()).c_str(), t8.c_str(), w, h, style,
+                  static_cast<unsigned long long>(parent));
     }
     c->gpr[0] = hwnd;
 }
-void u32_DestroyWindow(CPUContext* c) { note_api(1, "user32!DestroyWindow"); c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(a1(c)) ? 1ULL : 0ULL; }
-void u32_ShowWindow(CPUContext* c) { note_api(1, "user32!ShowWindow"); c->gpr[0] = recomp::gui::WindowManager::instance().show_window(a1(c), static_cast<int32_t>(a2(c))) ? 1ULL : 0ULL; }
-void u32_UpdateWindow(CPUContext* c) { note_api(1, "user32!UpdateWindow"); c->gpr[0] = 1ULL; }
+void u32_DestroyWindow(CPUContext* c) {
+    note_api(1, "user32!DestroyWindow");
+    SAI2_LOGW("DestroyWindow(hwnd=0x%llx)\n", static_cast<unsigned long long>(a1(c)));
+    c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(a1(c)) ? 1ULL : 0ULL;
+}
+void u32_ShowWindow(CPUContext* c) {
+    note_api(1, "user32!ShowWindow");
+    SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), static_cast<int32_t>(a2(c)));
+    c->gpr[0] = recomp::gui::WindowManager::instance().show_window(a1(c), static_cast<int32_t>(a2(c))) ? 1ULL : 0ULL;
+}
+void u32_UpdateWindow(CPUContext* c) {
+    note_api(1, "user32!UpdateWindow");
+    const uint64_t hwnd = a1(c);
+    if (hwnd != 0) {
+        recomp::gui::WindowManager::instance().send_message(hwnd, recomp::gui::kWmPaint, 0ULL, 0LL);
+    }
+    c->gpr[0] = 1ULL;
+}
 void u32_RedrawWindow(CPUContext* c) {
     note_api(1, "user32!RedrawWindow");
     recomp::gui::WindowManager::instance().invalidate_rect(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)));
@@ -1683,11 +1788,76 @@ void u32_InvalidateRgn(CPUContext* c) {
     recomp::gui::WindowManager::instance().invalidate_rect(a1(c), nullptr);
     c->gpr[0] = 1ULL;
 }
-void u32_MoveWindow(CPUContext* c) { note_api(1, "user32!MoveWindow"); c->gpr[0] = 1ULL; }
-void u32_SetWindowPos(CPUContext* c) { note_api(1, "user32!SetWindowPos"); c->gpr[0] = 1ULL; }
+void u32_MoveWindow(CPUContext* c) {
+    note_api(1, "user32!MoveWindow");
+    c->gpr[0] = recomp::gui::WindowManager::instance().move_window(
+        a1(c), static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
+        static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)), a6(c) != 0) ? 1ULL : 0ULL;
+}
+void u32_SetWindowPos(CPUContext* c) {
+    note_api(1, "user32!SetWindowPos");
+    c->gpr[0] = recomp::gui::WindowManager::instance().set_window_pos(
+        a1(c), static_cast<int32_t>(a3(c)), static_cast<int32_t>(a4(c)),
+        static_cast<int32_t>(a5(c)), static_cast<int32_t>(a6(c)), static_cast<uint32_t>(a7(c))) ? 1ULL : 0ULL;
+}
 void u32_BeginDeferWindowPos(CPUContext* c) { note_api(1, "user32!BeginDeferWindowPos"); c->gpr[0] = 0x33000100ULL; }
-void u32_DeferWindowPos(CPUContext* c) { note_api(1, "user32!DeferWindowPos"); c->gpr[0] = a1(c); }
+void u32_DeferWindowPos(CPUContext* c) {
+    note_api(1, "user32!DeferWindowPos");
+    recomp::gui::WindowManager::instance().set_window_pos(
+        a2(c), static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)),
+        static_cast<int32_t>(a6(c)), static_cast<int32_t>(a7(c)), static_cast<uint32_t>(a8(c)));
+    c->gpr[0] = a1(c);
+}
 void u32_EndDeferWindowPos(CPUContext* c) { note_api(1, "user32!EndDeferWindowPos"); c->gpr[0] = 1ULL; }
+void u32_IsWindowVisible(CPUContext* c) {
+    note_api(1, "user32!IsWindowVisible");
+    c->gpr[0] = recomp::gui::WindowManager::instance().is_window_visible(a1(c)) ? 1ULL : 0ULL;
+}
+void u32_GetParent(CPUContext* c) {
+    note_api(1, "user32!GetParent");
+    c->gpr[0] = recomp::gui::WindowManager::instance().get_parent(a1(c));
+}
+void u32_SetParent(CPUContext* c) {
+    note_api(1, "user32!SetParent");
+    c->gpr[0] = recomp::gui::WindowManager::instance().set_parent(a1(c), a2(c));
+}
+void u32_IsChild(CPUContext* c) {
+    note_api(1, "user32!IsChild");
+    c->gpr[0] = recomp::gui::WindowManager::instance().is_child(a1(c), a2(c)) ? 1ULL : 0ULL;
+}
+void u32_GetAncestor(CPUContext* c) {
+    note_api(1, "user32!GetAncestor");
+    c->gpr[0] = recomp::gui::WindowManager::instance().get_ancestor(a1(c), static_cast<uint32_t>(a2(c)));
+}
+void u32_GetClassLongPtrW(CPUContext* c) {
+    note_api(1, "user32!GetClassLongPtrW");
+    c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().get_class_long_ptr_w(
+        a1(c), static_cast<int32_t>(a2(c))));
+}
+void u32_EnumChildWindows(CPUContext* c) {
+    note_api(1, "user32!EnumChildWindows");
+    const uint64_t cb = a2(c);
+    const uint64_t lp = a3(c);
+    if (cb) {
+        const auto kids = recomp::gui::WindowManager::instance().get_child_windows(a1(c));
+        for (uint64_t ch : kids) {
+            if (call_guest_from_host(cb, ch, lp, 0, 0) == 0) break;
+        }
+    }
+    c->gpr[0] = 1ULL;
+}
+void u32_EnumThreadWindows(CPUContext* c) {
+    note_api(1, "user32!EnumThreadWindows");
+    const uint64_t cb = a2(c);
+    const uint64_t lp = a3(c);
+    if (cb) {
+        const auto wins = recomp::gui::WindowManager::instance().get_thread_windows(static_cast<uint32_t>(a1(c)));
+        for (uint64_t w : wins) {
+            if (call_guest_from_host(cb, w, lp, 0, 0) == 0) break;
+        }
+    }
+    c->gpr[0] = 1ULL;
+}
 void u32_GetClientRect(CPUContext* c) {
     note_api(1, "user32!GetClientRect");
     c->gpr[0] = recomp::gui::WindowManager::instance().get_client_rect(a1(c), ptr_of<recomp::gui::WinRect>(a2(c))) ? 1ULL : 0ULL;
@@ -1717,7 +1887,23 @@ void u32_ScreenToClient(CPUContext* c) {
     }
     c->gpr[0] = 1ULL;
 }
-void u32_MapWindowPoints(CPUContext* c) { note_api(1, "user32!MapWindowPoints"); c->gpr[0] = 0ULL; }
+void u32_MapWindowPoints(CPUContext* c) {
+    note_api(1, "user32!MapWindowPoints");
+    recomp::gui::WinRect rf{0, 0, 0, 0}, rt{0, 0, 0, 0};
+    if (a1(c)) recomp::gui::WindowManager::instance().get_window_rect(a1(c), &rf);
+    if (a2(c)) recomp::gui::WindowManager::instance().get_window_rect(a2(c), &rt);
+    const int32_t dx = rf.left - rt.left;
+    const int32_t dy = rf.top - rt.top;
+    auto* pts = ptr_of<int32_t>(a3(c));
+    const uint32_t cnt = static_cast<uint32_t>(a4(c));
+    if (pts) {
+        for (uint32_t i = 0; i < cnt; ++i) {
+            pts[i * 2] += dx;
+            pts[i * 2 + 1] += dy;
+        }
+    }
+    c->gpr[0] = (static_cast<uint64_t>(static_cast<uint16_t>(dy)) << 16) | static_cast<uint16_t>(dx);
+}
 void u32_GetWindowPlacement(CPUContext* c) {
     note_api(1, "user32!GetWindowPlacement");
     auto* p = ptr_of<uint8_t>(a2(c));
@@ -1746,6 +1932,11 @@ void u32_SetWindowLongPtrW(CPUContext* c) {
 }
 void u32_GetMessageW(CPUContext* c) {
     note_api(1, "user32!GetMessageW");
+    static std::atomic<uint32_t> s_gm_logs{0};
+    if (s_gm_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+        SAI2_LOGW("GetMessageW(filter_hwnd=0x%llx, min=0x%x, max=0x%x)\n",
+                  static_cast<unsigned long long>(a2(c)), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)));
+    }
     auto* msg = ptr_of<recomp::gui::WinMsg64>(a1(c));
     if (!msg) { c->gpr[0] = static_cast<uint64_t>(-1LL); return; }
     recomp::gui::WindowManager::instance().fetch_message(
@@ -1865,9 +2056,7 @@ void u32_GetCursorPos(CPUContext* c) {
     note_api(1, "user32!GetCursorPos");
     if (a1(c)) {
         auto* pt = ptr_of<int32_t>(a1(c));
-        std::lock_guard<std::mutex> lk(u32_aux().mu);
-        pt[0] = u32_aux().cursor_x;
-        pt[1] = u32_aux().cursor_y;
+        recomp::gui::WindowManager::instance().get_cursor_pos(&pt[0], &pt[1]);
     }
     c->gpr[0] = 1ULL;
 }
@@ -2060,16 +2249,26 @@ void u32_MessageBoxW(CPUContext* c) {
 void u32_LoadCursorOrIcon(CPUContext* c) { note_api(1, "user32!LoadCursor/IconW"); c->gpr[0] = 0x36000001ULL; }
 void u32_GetWindowTextW(CPUContext* c) {
     note_api(1, "user32!GetWindowTextW");
-    c->gpr[0] = copy_u16_to_guest(ptr_of<char16_t>(a2(c)), static_cast<uint32_t>(a3(c)), u"PaintTool SAI Ver.2");
+    const uint64_t hwnd = a1(c);
+    auto* dst = ptr_of<char16_t>(a2(c));
+    const uint32_t cap = static_cast<uint32_t>(a3(c));
+    if (!dst || cap == 0) { c->gpr[0] = 0ULL; return; }
+    dst[0] = 0;
+    c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().send_message(
+        hwnd, recomp::gui::kWmGetText, static_cast<uint64_t>(cap), static_cast<int64_t>(a2(c))));
 }
 void u32_SetWindowTextW(CPUContext* c) {
     note_api(1, "user32!SetWindowTextW");
-    const std::string t = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a2(c)));
+    const uint64_t hwnd = a1(c);
+    const auto* txt = ptr_of<const char16_t>(a2(c));
+    const int64_t res = recomp::gui::WindowManager::instance().send_message(
+        hwnd, recomp::gui::kWmSetText, 0ULL, static_cast<int64_t>(a2(c)));
+    const std::string t = recomp::io::utf16_to_utf8(txt);
     if (!t.empty()) {
         std::lock_guard<std::mutex> lk(tel().mu);
         tel().last_window_title = t;
     }
-    c->gpr[0] = 1ULL;
+    c->gpr[0] = (res != 0) ? 1ULL : 0ULL;
 }
 void u32_ret_one(CPUContext* c) { note_api(1, "user32!stub_true"); c->gpr[0] = 1ULL; }
 void u32_ret_zero(CPUContext* c) { note_api(1, "user32!stub_zero"); c->gpr[0] = 0ULL; }
@@ -2109,7 +2308,26 @@ void gdi_CreateDIBitmap(CPUContext* c) {
 }
 void gdi_SetDIBitsToDevice(CPUContext* c) {
     note_api(2, "gdi32!SetDIBitsToDevice");
-    c->gpr[0] = static_cast<uint32_t>(a8(c)); // cScanLines
+    const auto* bits = ptr_of<const uint8_t>(a10(c));
+    const auto* bmi = ptr_of<const recomp::gui::BitmapInfoHeader>(a11(c));
+    static std::atomic<uint32_t> s_dib_logs{0};
+    if (bmi && s_dib_logs.fetch_add(1, std::memory_order_relaxed) < 12u) {
+        uint32_t px0 = 0;
+        if (bits) std::memcpy(&px0, bits, 4);
+        SAI2_LOGI("SetDIBitsToDevice(dst=(%d,%d) %ux%u src=(%d,%d) scan=%u/%u bmi=%dx%d@%ubpp px0=0x%08x)\n",
+                  static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
+                  static_cast<uint32_t>(a4(c)), static_cast<uint32_t>(a5(c)),
+                  static_cast<int32_t>(a6(c)), static_cast<int32_t>(a7(c)),
+                  static_cast<uint32_t>(a8(c)), static_cast<uint32_t>(a9(c)),
+                  bmi->biWidth, bmi->biHeight, static_cast<unsigned>(bmi->biBitCount), px0);
+    }
+    c->gpr[0] = static_cast<uint64_t>(static_cast<uint32_t>(
+        recomp::gui::GdiManager::instance().set_dibits_to_device(
+            a1(c), static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
+            static_cast<uint32_t>(a4(c)), static_cast<uint32_t>(a5(c)),
+            static_cast<int32_t>(a6(c)), static_cast<int32_t>(a7(c)),
+            static_cast<uint32_t>(a8(c)), static_cast<uint32_t>(a9(c)),
+            bits, bmi)));
 }
 void gdi_BitBlt(CPUContext* c) {
     note_api(2, "gdi32!BitBlt");
@@ -2348,7 +2566,96 @@ void shlw_PathIsRelativeW(CPUContext* c) {
     const bool abs = s && ((s[0] == u'\\' || s[0] == u'/') || (s[0] != 0 && s[1] == u':'));
     c->gpr[0] = abs ? 0ULL : 1ULL;
 }
-void shlw_StrRetToBufW(CPUContext* c) { note_api(3, "shlwapi!StrRetToBufW"); c->gpr[0] = 0x80004005ULL; }
+// Minimal low-39-bit COM IShellFolder for SHGetDesktopFolder (ParseDisplayName + GetDisplayNameOf)
+void isf_QueryInterface(CPUContext* c) {
+    if (a3(c)) *ptr_of<uint64_t>(a3(c)) = a1(c);
+    c->gpr[0] = 0ULL; // S_OK
+}
+void isf_AddRefRelease(CPUContext* c) { c->gpr[0] = 1ULL; }
+void isf_ParseDisplayName(CPUContext* c) {
+    note_api(3, "IShellFolder::ParseDisplayName");
+    auto* pidl = static_cast<uint16_t*>(recomp::mem::hle_calloc(4, sizeof(uint16_t)));
+    if (pidl) {
+        pidl[0] = 4u; // SHITEMID.cb
+        pidl[1] = 1u;
+        pidl[2] = 0u; // terminator
+    }
+    if (a5(c)) *ptr_of<uint32_t>(a5(c)) = 0u;
+    if (a6(c)) *ptr_of<uint64_t>(a6(c)) = reinterpret_cast<uintptr_t>(pidl);
+    c->gpr[0] = pidl ? 0ULL : 0x8007000EULL;
+}
+void isf_GetDisplayNameOf(CPUContext* c) {
+    note_api(3, "IShellFolder::GetDisplayNameOf");
+    auto* sr = ptr_of<uint8_t>(a4(c));
+    if (!sr) { c->gpr[0] = 0x80070057ULL; return; }
+    std::memset(sr, 0, 272u);
+    const std::u16string path = u"C:\\Users\\sai2";
+    auto* dup = static_cast<char16_t*>(recomp::mem::hle_calloc(path.size() + 1u, sizeof(char16_t)));
+    if (dup) std::memcpy(dup, path.data(), path.size() * sizeof(char16_t));
+    // Win64 STRRET: uint32_t uType (0=STRRET_WSTR) at +0, LPWSTR pOleStr at +8
+    const uint32_t utype = 0u;
+    const uint64_t pstr = reinterpret_cast<uintptr_t>(dup);
+    std::memcpy(sr + 0, &utype, 4);
+    std::memcpy(sr + 8, &pstr, 8);
+    c->gpr[0] = 0ULL; // S_OK
+}
+void isf_NotImpl(CPUContext* c) { c->gpr[0] = 0x80004001ULL; }
+
+uint64_t get_or_create_desktop_shell_folder() {
+    static std::mutex mu;
+    static uint64_t s_obj_va = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    if (s_obj_va != 0) return s_obj_va;
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    const uint64_t fn_qi = mm.register_hle_export("shell32.dll", "__isf_QI", &isf_QueryInterface);
+    const uint64_t fn_ar = mm.register_hle_export("shell32.dll", "__isf_AddRef", &isf_AddRefRelease);
+    const uint64_t fn_pdn = mm.register_hle_export("shell32.dll", "__isf_ParseDisplayName", &isf_ParseDisplayName);
+    const uint64_t fn_gdn = mm.register_hle_export("shell32.dll", "__isf_GetDisplayNameOf", &isf_GetDisplayNameOf);
+    const uint64_t fn_ni = mm.register_hle_export("shell32.dll", "__isf_NotImpl", &isf_NotImpl);
+    auto* vtbl = static_cast<uint64_t*>(recomp::mem::hle_calloc(16, sizeof(uint64_t)));
+    auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
+    if (!vtbl || !obj) return 0;
+    for (int i = 0; i < 16; ++i) vtbl[i] = fn_ni;
+    vtbl[0] = fn_qi;
+    vtbl[1] = fn_ar;
+    vtbl[2] = fn_ar;
+    vtbl[3] = fn_pdn; // +0x18 ParseDisplayName
+    vtbl[11] = fn_gdn; // +0x58 GetDisplayNameOf
+    obj[0] = reinterpret_cast<uintptr_t>(vtbl);
+    s_obj_va = reinterpret_cast<uintptr_t>(obj);
+    return s_obj_va;
+}
+
+void sh32_SHGetDesktopFolder(CPUContext* c) {
+    note_api(3, "shell32!SHGetDesktopFolder");
+    if (!a1(c)) { c->gpr[0] = 0x80070057ULL; return; }
+    const uint64_t obj = get_or_create_desktop_shell_folder();
+    *ptr_of<uint64_t>(a1(c)) = obj;
+    c->gpr[0] = obj ? 0ULL : 0x8007000EULL;
+}
+
+void shlw_StrRetToBufW(CPUContext* c) {
+    note_api(3, "shlwapi!StrRetToBufW");
+    const auto* sr = ptr_of<const uint8_t>(a1(c));
+    auto* dst = ptr_of<char16_t>(a3(c));
+    const uint32_t cap = static_cast<uint32_t>(a4(c));
+    if (!sr || !dst || cap == 0) { c->gpr[0] = 0x80070057ULL; return; }
+    uint32_t utype = 0;
+    std::memcpy(&utype, sr, 4);
+    std::u16string val;
+    if (utype == 0u /*STRRET_WSTR*/) {
+        uint64_t pva = 0;
+        std::memcpy(&pva, sr + 8, 8);
+        if (pva) {
+            val = ptr_of<const char16_t>(pva);
+            recomp::mem::hle_free(ptr_of<void>(pva));
+        }
+    } else if (utype == 2u /*STRRET_CSTR*/) {
+        val = recomp::io::utf8_to_utf16(reinterpret_cast<const char*>(sr + 8));
+    }
+    copy_u16_to_guest(dst, cap, val);
+    c->gpr[0] = 0ULL; // S_OK
+}
 
 void mscms_GetColorDirectoryW(CPUContext* c) {
     note_api(3, "mscms!GetColorDirectoryW");
@@ -2398,6 +2705,21 @@ void wt_WTOpenW(CPUContext* c) {
         a1(c), current_guest_tid(), ptr_of<const recomp::wintab::LogContextW>(a2(c)), a3(c) != 0);
 }
 void wt_WTClose(CPUContext* c) { note_api(3, "wintab32!WTClose"); c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_close(a1(c)) ? 1ULL : 0ULL; }
+void wt_WTGetW(CPUContext* c) {
+    note_api(3, "wintab32!WTGetW");
+    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_get_w(
+        a1(c), ptr_of<recomp::wintab::LogContextW>(a2(c))) ? 1ULL : 0ULL;
+}
+void wt_WTSetW(CPUContext* c) {
+    note_api(3, "wintab32!WTSetW");
+    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_set_w(
+        a1(c), ptr_of<const recomp::wintab::LogContextW>(a2(c))) ? 1ULL : 0ULL;
+}
+void wt_WTPacket(CPUContext* c) {
+    note_api(3, "wintab32!WTPacket");
+    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_packet(
+        a1(c), static_cast<uint32_t>(a2(c)), ptr_of<void>(a3(c))) ? 1ULL : 0ULL;
+}
 void wt_WTPacketsGet(CPUContext* c) {
     note_api(3, "wintab32!WTPacketsGet");
     c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_packets_get(
@@ -2405,8 +2727,14 @@ void wt_WTPacketsGet(CPUContext* c) {
 }
 void wt_WTEnable(CPUContext* c) { note_api(3, "wintab32!WTEnable"); c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_enable(a1(c), a2(c) != 0) ? 1ULL : 0ULL; }
 void wt_WTOverlap(CPUContext* c) { note_api(3, "wintab32!WTOverlap"); c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_overlap(a1(c), a2(c) != 0) ? 1ULL : 0ULL; }
-void wt_WTQueueSizeSet(CPUContext* c) { note_api(3, "wintab32!WTQueueSizeSet"); c->gpr[0] = 1ULL; }
-void wt_WTQueueSizeGet(CPUContext* c) { note_api(3, "wintab32!WTQueueSizeGet"); c->gpr[0] = 128ULL; }
+void wt_WTQueueSizeSet(CPUContext* c) {
+    note_api(3, "wintab32!WTQueueSizeSet");
+    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_queue_size_set(a1(c), static_cast<int32_t>(a2(c))) ? 1ULL : 0ULL;
+}
+void wt_WTQueueSizeGet(CPUContext* c) {
+    note_api(3, "wintab32!WTQueueSizeGet");
+    c->gpr[0] = static_cast<uint64_t>(std::max<int32_t>(0, recomp::wintab::WinTabManager::instance().wt_queue_size_get(a1(c))));
+}
 
 // dwmapi.dll dynamic HLE exports
 void dwm_IsCompositionEnabled(CPUContext* c) { note_api(3, "dwmapi!DwmIsCompositionEnabled"); c->gpr[0] = static_cast<uint32_t>(recomp::gui::hle_DwmIsCompositionEnabled(ptr_of<int32_t>(a1(c)))); }
@@ -2599,15 +2927,15 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "MapWindowPoints", &u32_MapWindowPoints);
         reg("user32.dll", "GetWindowPlacement", &u32_GetWindowPlacement);
         reg("user32.dll", "SetWindowPlacement", &u32_SetWindowPlacement);
-        reg("user32.dll", "IsWindowVisible", &u32_ret_one);
+        reg("user32.dll", "IsWindowVisible", &u32_IsWindowVisible);
         reg("user32.dll", "IsIconic", &u32_ret_zero);
         reg("user32.dll", "IsZoomed", &u32_ret_zero);
         reg("user32.dll", "EnableWindow", &u32_ret_one);
         reg("user32.dll", "IsWindowEnabled", &u32_ret_one);
-        reg("user32.dll", "GetParent", &u32_ret_zero);
-        reg("user32.dll", "SetParent", &u32_ret_zero);
-        reg("user32.dll", "IsChild", &u32_ret_zero);
-        reg("user32.dll", "GetAncestor", &u32_ret_zero);
+        reg("user32.dll", "GetParent", &u32_GetParent);
+        reg("user32.dll", "SetParent", &u32_SetParent);
+        reg("user32.dll", "IsChild", &u32_IsChild);
+        reg("user32.dll", "GetAncestor", &u32_GetAncestor);
         reg("user32.dll", "GetDlgCtrlID", &u32_ret_zero);
         reg("user32.dll", "GetDlgItem", &u32_ret_zero);
         reg("user32.dll", "GetNextDlgTabItem", &u32_ret_zero);
@@ -2618,11 +2946,11 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "SetWindowLongW", &u32_SetWindowLongPtrW);
         reg("user32.dll", "GetWindowLongPtrW", &u32_GetWindowLongPtrW);
         reg("user32.dll", "SetWindowLongPtrW", &u32_SetWindowLongPtrW);
-        reg("user32.dll", "GetClassLongPtrW", &u32_ret_zero);
+        reg("user32.dll", "GetClassLongPtrW", &u32_GetClassLongPtrW);
         reg("user32.dll", "GetPropW", &u32_GetPropW);
         reg("user32.dll", "SetPropW", &u32_SetPropW);
-        reg("user32.dll", "EnumChildWindows", &u32_ret_one);
-        reg("user32.dll", "EnumThreadWindows", &u32_ret_one);
+        reg("user32.dll", "EnumChildWindows", &u32_EnumChildWindows);
+        reg("user32.dll", "EnumThreadWindows", &u32_EnumThreadWindows);
 
         reg("user32.dll", "GetMessageW", &u32_GetMessageW);
         reg("user32.dll", "PeekMessageW", &u32_PeekMessageW);
@@ -2769,7 +3097,7 @@ void register_sai2_win32_iat_hle() {
         reg("shell32.dll", "SHGetDataFromIDListW", &sh32_ret_e_noimpl);
         reg("shell32.dll", "SHBrowseForFolderW", &sh32_ret_zero);
         reg("shell32.dll", "SHGetPathFromIDListW", &sh32_ret_zero);
-        reg("shell32.dll", "SHGetDesktopFolder", &sh32_ret_e_noimpl);
+        reg("shell32.dll", "SHGetDesktopFolder", &sh32_SHGetDesktopFolder);
         reg("shell32.dll", "SHGetSettings", &sh32_ret_zero);
         reg("shell32.dll", "SHFileOperationW", &sh32_ret_zero);
 
@@ -2816,6 +3144,9 @@ void register_sai2_win32_iat_hle() {
         reg("wintab32.dll", "WTInfoW", &wt_WTInfoW);
         reg("wintab32.dll", "WTOpenW", &wt_WTOpenW);
         reg("wintab32.dll", "WTClose", &wt_WTClose);
+        reg("wintab32.dll", "WTGetW", &wt_WTGetW);
+        reg("wintab32.dll", "WTSetW", &wt_WTSetW);
+        reg("wintab32.dll", "WTPacket", &wt_WTPacket);
         reg("wintab32.dll", "WTPacketsGet", &wt_WTPacketsGet);
         reg("wintab32.dll", "WTEnable", &wt_WTEnable);
         reg("wintab32.dll", "WTOverlap", &wt_WTOverlap);
@@ -2920,6 +3251,20 @@ void reset_sai2_win32_telemetry() {
 
 void set_sai2_win32_trace_logging(bool enabled) noexcept {
     tel().trace_log.store(enabled, std::memory_order_relaxed);
+}
+
+void set_sai2_boot_trace_file(const std::string& path) {
+    auto& s = trace_sink();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.fp) {
+        std::fclose(s.fp);
+        s.fp = nullptr;
+    }
+    s.file_lines = 0;
+    s.logcat_lines = 0;
+    if (!path.empty()) {
+        s.fp = std::fopen(path.c_str(), "wb");
+    }
 }
 
 } // namespace recomp::os

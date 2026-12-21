@@ -34,6 +34,11 @@ function(add_recompiled_pe_module)
     set(GEN_DIR "${CMAKE_BINARY_DIR}/gen_${ARG_MOD_NAME}")
     set(MANIFEST_FILE "${GEN_DIR}/chunk_manifest.cmake")
     set(STAMP_FILE "${GEN_DIR}/.lift_args.stamp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/tools/lifter_x64.py"
+        "${CMAKE_SOURCE_DIR}/tools/reg_promote_pass.py"
+        "${ARG_PE_FILE}"
+    )
     set(_WANT_STAMP "${ARG_PE_FILE}|${ARG_METADATA_FILE}|${ARG_TRACE_MODE}|${ARG_OPT_PROMOTE}|${ARG_CHUNK_MAX_FUNCS}")
     set(_NEED_LIFT ON)
     if(EXISTS "${MANIFEST_FILE}" AND EXISTS "${STAMP_FILE}")

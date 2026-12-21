@@ -62,8 +62,28 @@ inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgr
 
 uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
     std::lock_guard<std::mutex> lk(mu_);
+    auto ensure_stock = [&](uint64_t h, GdiObjKind kind) {
+        if (objs_.find(h) == objs_.end()) {
+            auto o = std::make_shared<GdiObject>();
+            o->handle = h;
+            o->kind = kind;
+            o->colorref = (kind == GdiObjKind::Brush) ? 0x00FFFFFFu : 0x00000000u;
+            o->font_family_utf8 = "Tahoma";
+            o->font_height_px = 14;
+            o->font_weight = 400;
+            objs_[h] = o;
+        }
+    };
+    ensure_stock(0x35000001ULL, GdiObjKind::Font);
+    ensure_stock(0x35000002ULL, GdiObjKind::Brush);
+    ensure_stock(0x35000003ULL, GdiObjKind::Pen);
+    ensure_stock(0x35000004ULL, GdiObjKind::Bitmap);
     auto dc = std::make_shared<GdiDc>();
     dc->hdc = alloc_handle_locked();
+    dc->state.selected_font = 0x35000001ULL;
+    dc->state.selected_brush = 0x35000002ULL;
+    dc->state.selected_pen = 0x35000003ULL;
+    dc->state.selected_bitmap = 0x35000004ULL;
     dcs_[dc->hdc] = dc;
     return dc->hdc;
 }
@@ -105,10 +125,29 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
 uint64_t GdiManager::get_dc(uint64_t hwnd) {
     auto surf = get_window_surface(hwnd);
     std::lock_guard<std::mutex> lk(mu_);
+    auto ensure_stock = [&](uint64_t h, GdiObjKind kind) {
+        if (objs_.find(h) == objs_.end()) {
+            auto o = std::make_shared<GdiObject>();
+            o->handle = h;
+            o->kind = kind;
+            o->colorref = (kind == GdiObjKind::Brush) ? 0x00FFFFFFu : 0x00000000u;
+            o->font_family_utf8 = "Tahoma";
+            o->font_height_px = 14;
+            o->font_weight = 400;
+            objs_[h] = o;
+        }
+    };
+    ensure_stock(0x35000001ULL, GdiObjKind::Font);
+    ensure_stock(0x35000002ULL, GdiObjKind::Brush);
+    ensure_stock(0x35000003ULL, GdiObjKind::Pen);
+    ensure_stock(0x35000004ULL, GdiObjKind::Bitmap);
     auto dc = std::make_shared<GdiDc>();
     dc->hdc = alloc_handle_locked();
     dc->hwnd = hwnd;
-    dc->state.selected_bitmap = surf ? surf->handle : 0;
+    dc->state.selected_bitmap = surf ? surf->handle : 0x35000004ULL;
+    dc->state.selected_font = 0x35000001ULL;
+    dc->state.selected_brush = 0x35000002ULL;
+    dc->state.selected_pen = 0x35000003ULL;
     dcs_[dc->hdc] = dc;
     return dc->hdc;
 }
@@ -259,6 +298,7 @@ uint64_t GdiManager::select_object(uint64_t hdc, uint64_t hobj) {
 }
 
 bool GdiManager::delete_object(uint64_t hobj) {
+    if (hobj >= 0x35000001ULL && hobj <= 0x35000004ULL) return true;
     std::lock_guard<std::mutex> lk(mu_);
     auto it = objs_.find(hobj);
     if (it == objs_.end()) return false;
@@ -321,7 +361,8 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
             put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen);
         }
     }
-    if (!bmp->top_down) bmp->compositor_dirty = true;
+    bmp->has_pixels = true;
+    if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
 
@@ -363,7 +404,8 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
         put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2);
         if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2);
     }
-    if (!bmp->top_down) bmp->compositor_dirty = true;
+    bmp->has_pixels = true;
+    if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
 
@@ -405,7 +447,8 @@ bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
     }
     st.cursor_x = x1;
     st.cursor_y = y1;
-    if (!bmp->top_down) bmp->compositor_dirty = true;
+    bmp->has_pixels = true;
+    if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
 
@@ -417,13 +460,13 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
     if (d_it == dcs_.end() || !d_it->second) return false;
     auto dst_bmp = resolve_dc_bitmap_locked(*d_it->second);
     if (!dst_bmp) return false;
-    if (!dst_bmp->top_down && dst_bmp->guest_dirty) dst_bmp->sync_guest_to_compositor();
+    if (!dst_bmp->top_down && dst_bmp->guest_bits) dst_bmp->sync_guest_to_compositor();
 
     std::shared_ptr<GdiObject> src_bmp;
     if (src_hdc != 0) {
         if (auto s_it = dcs_.find(src_hdc); s_it != dcs_.end() && s_it->second) {
             src_bmp = resolve_dc_bitmap_locked(*s_it->second);
-            if (src_bmp && !src_bmp->top_down && src_bmp->guest_dirty) {
+            if (src_bmp && !src_bmp->top_down && src_bmp->guest_bits) {
                 src_bmp->sync_guest_to_compositor();
             }
         }
@@ -470,8 +513,62 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
             dst_row[tx] = out;
         }
     }
-    if (!dst_bmp->top_down) dst_bmp->compositor_dirty = true;
+    dst_bmp->has_pixels = true;
+    if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
     return true;
+}
+
+int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_t y_dst, uint32_t w, uint32_t h,
+                                         int32_t x_src, int32_t y_src, uint32_t start_scan, uint32_t scan_lines,
+                                         const void* bits, const BitmapInfoHeader* bmi) {
+    if (!bits || !bmi || w == 0 || h == 0) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto d_it = dcs_.find(dst_hdc);
+    if (d_it == dcs_.end() || !d_it->second) return 0;
+    auto dst_bmp = resolve_dc_bitmap_locked(*d_it->second);
+    if (!dst_bmp) return 0;
+    if (!dst_bmp->top_down && dst_bmp->guest_bits) dst_bmp->sync_guest_to_compositor();
+
+    const int32_t sw = bmi->biWidth;
+    const int32_t sh = (bmi->biHeight < 0) ? -bmi->biHeight : bmi->biHeight;
+    const bool src_top_down = (bmi->biHeight < 0);
+    const uint16_t bpp = bmi->biBitCount;
+    if (sw <= 0 || sh <= 0 || (bpp != 32u && bpp != 24u)) return static_cast<int32_t>(scan_lines);
+
+    const int32_t bytes_per_px = (bpp == 32u) ? 4 : 3;
+    const size_t src_stride = (static_cast<size_t>(sw) * static_cast<size_t>(bytes_per_px) + 3u) & ~3u;
+    const auto* sbase = static_cast<const uint8_t*>(bits);
+    uint8_t* dbase = dst_bmp->topdown_pixels();
+    if (!dbase) return 0;
+
+    const int32_t avail_lines = (scan_lines > 0) ? static_cast<int32_t>(scan_lines) : sh;
+    const int32_t ox = d_it->second->state.viewport_org_x;
+    const int32_t oy = d_it->second->state.viewport_org_y;
+    int32_t copied = 0;
+    for (int32_t row = 0; row < static_cast<int32_t>(h); ++row) {
+        const int32_t dy = y_dst + oy + row;
+        if (dy < 0 || dy >= dst_bmp->height) continue;
+        // Win32 SetDIBitsToDevice: ySrc is ALWAYS in lower-left coordinates even for top-down
+        // (biHeight < 0) DIBs! For top-down, top scanline of the requested rect is (sh - ySrc - h).
+        const int32_t mem_row = src_top_down
+            ? ((sh - y_src - static_cast<int32_t>(h)) + row - static_cast<int32_t>(start_scan))
+            : (y_src + static_cast<int32_t>(h) - 1 - row - static_cast<int32_t>(start_scan));
+        if (mem_row < 0 || mem_row >= avail_lines) continue;
+        const uint8_t* srow = sbase + static_cast<size_t>(mem_row) * src_stride;
+        auto* drow = reinterpret_cast<uint32_t*>(dbase + static_cast<size_t>(dy) * static_cast<size_t>(dst_bmp->stride_bytes));
+        for (int32_t col = 0; col < static_cast<int32_t>(w); ++col) {
+            const int32_t dx = x_dst + ox + col;
+            const int32_t sx = x_src + col;
+            if (dx < 0 || dx >= dst_bmp->width || sx < 0 || sx >= sw) continue;
+            const uint8_t* sp = srow + static_cast<size_t>(sx) * static_cast<size_t>(bytes_per_px);
+            drow[dx] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
+                       (static_cast<uint32_t>(sp[1]) << 8) | static_cast<uint32_t>(sp[0]);
+        }
+        ++copied;
+    }
+    dst_bmp->has_pixels = true;
+    if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
+    return copied > 0 ? copied : static_cast<int32_t>(scan_lines);
 }
 
 bool GdiManager::gdi_flush(uint64_t hbitmap) {
@@ -539,25 +636,144 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
     if (!FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, lp_dx, &cx, &cy, &advances)) {
         return false;
     }
-    // Rasterize deterministic glyph bounding ink into the CPU surface (upgraded to FreeType/Skia bitmap
-    // blits when third_party/skia prebuilts are linked under RECOMP_HAS_SKIA).
+    // Built-in crisp 5x7 ASCII bitmap font (0x20..0x7E) for clean-room CPU text rendering
+    // (upgraded to FreeType/Skia glyph bitmaps when third_party/skia prebuilts are linked).
+    static constexpr uint8_t kFont5x7[95][7] = {
+        {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // ' '
+        {0x04,0x04,0x04,0x04,0x04,0x00,0x04}, // '!'
+        {0x0A,0x0A,0x00,0x00,0x00,0x00,0x00}, // '"'
+        {0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00}, // '#'
+        {0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04}, // '$'
+        {0x18,0x19,0x02,0x04,0x08,0x13,0x03}, // '%'
+        {0x08,0x14,0x14,0x08,0x15,0x12,0x0D}, // '&'
+        {0x04,0x04,0x00,0x00,0x00,0x00,0x00}, // '''
+        {0x02,0x04,0x08,0x08,0x08,0x04,0x02}, // '('
+        {0x08,0x04,0x02,0x02,0x02,0x04,0x08}, // ')'
+        {0x00,0x04,0x15,0x0E,0x15,0x04,0x00}, // '*'
+        {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}, // '+'
+        {0x00,0x00,0x00,0x00,0x00,0x04,0x08}, // ','
+        {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}, // '-'
+        {0x00,0x00,0x00,0x00,0x00,0x06,0x06}, // '.'
+        {0x01,0x01,0x02,0x04,0x08,0x10,0x10}, // '/'
+        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // '0'
+        {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // '1'
+        {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, // '2'
+        {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E}, // '3'
+        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // '4'
+        {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // '5'
+        {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // '6'
+        {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // '7'
+        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // '8'
+        {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // '9'
+        {0x00,0x06,0x06,0x00,0x06,0x06,0x00}, // ':'
+        {0x00,0x06,0x06,0x00,0x06,0x04,0x08}, // ';'
+        {0x02,0x04,0x08,0x10,0x08,0x04,0x02}, // '<'
+        {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}, // '='
+        {0x08,0x04,0x02,0x01,0x02,0x04,0x08}, // '>'
+        {0x0E,0x11,0x01,0x06,0x04,0x00,0x04}, // '?'
+        {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E}, // '@'
+        {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // 'A'
+        {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // 'B'
+        {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // 'C'
+        {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, // 'D'
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // 'E'
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // 'F'
+        {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // 'G'
+        {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // 'H'
+        {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // 'I'
+        {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}, // 'J'
+        {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // 'K'
+        {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // 'L'
+        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // 'M'
+        {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // 'N'
+        {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // 'O'
+        {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // 'P'
+        {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // 'Q'
+        {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // 'R'
+        {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // 'S'
+        {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // 'T'
+        {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // 'U'
+        {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // 'V'
+        {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // 'W'
+        {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // 'X'
+        {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // 'Y'
+        {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // 'Z'
+        {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}, // '['
+        {0x10,0x10,0x08,0x04,0x02,0x01,0x01}, // '\'
+        {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}, // ']'
+        {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}, // '^'
+        {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}, // '_'
+        {0x08,0x04,0x00,0x00,0x00,0x00,0x00}, // '`'
+        {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}, // 'a'
+        {0x10,0x10,0x1E,0x11,0x11,0x11,0x1E}, // 'b'
+        {0x00,0x00,0x0E,0x10,0x10,0x11,0x0E}, // 'c'
+        {0x01,0x01,0x0F,0x11,0x11,0x11,0x0F}, // 'd'
+        {0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E}, // 'e'
+        {0x06,0x08,0x1E,0x08,0x08,0x08,0x08}, // 'f'
+        {0x00,0x00,0x0F,0x11,0x0F,0x01,0x0E}, // 'g'
+        {0x10,0x10,0x1E,0x11,0x11,0x11,0x11}, // 'h'
+        {0x04,0x00,0x0C,0x04,0x04,0x04,0x0E}, // 'i'
+        {0x02,0x00,0x06,0x02,0x02,0x12,0x0C}, // 'j'
+        {0x10,0x10,0x12,0x14,0x18,0x14,0x12}, // 'k'
+        {0x0C,0x04,0x04,0x04,0x04,0x04,0x0E}, // 'l'
+        {0x00,0x00,0x1A,0x15,0x15,0x11,0x11}, // 'm'
+        {0x00,0x00,0x1E,0x11,0x11,0x11,0x11}, // 'n'
+        {0x00,0x00,0x0E,0x11,0x11,0x11,0x0E}, // 'o'
+        {0x00,0x00,0x1E,0x11,0x1E,0x10,0x10}, // 'p'
+        {0x00,0x00,0x0F,0x11,0x0F,0x01,0x01}, // 'q'
+        {0x00,0x00,0x16,0x19,0x10,0x10,0x10}, // 'r'
+        {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E}, // 's'
+        {0x08,0x08,0x1E,0x08,0x08,0x09,0x06}, // 't'
+        {0x00,0x00,0x11,0x11,0x11,0x11,0x0F}, // 'u'
+        {0x00,0x00,0x11,0x11,0x11,0x0A,0x04}, // 'v'
+        {0x00,0x00,0x11,0x11,0x15,0x15,0x0A}, // 'w'
+        {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11}, // 'x'
+        {0x00,0x00,0x11,0x11,0x0F,0x01,0x0E}, // 'y'
+        {0x00,0x00,0x1F,0x02,0x04,0x08,0x1F}, // 'z'
+        {0x02,0x04,0x04,0x08,0x04,0x04,0x02}, // '{'
+        {0x04,0x04,0x04,0x04,0x04,0x04,0x04}, // '|'
+        {0x08,0x04,0x04,0x02,0x04,0x04,0x08}, // '}'
+        {0x00,0x00,0x08,0x15,0x02,0x00,0x00}, // '~'
+    };
+
     if (bmp && !advances.empty()) {
         if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
         const uint32_t bgra = colorref_to_bgra(text_color);
         int32_t pen_x = x + ox;
-        const int32_t base_y = y + oy;
+        const int32_t base_y = y + oy + std::max<int32_t>(1, (cy - 10) / 2);
+        const int32_t scale = std::clamp(cy / 10, 1, 3);
         for (const auto& ga : advances) {
-            if (ga.codepoint > 0x20u && ga.advance_px > 1) {
-                const int32_t gw = std::max<int32_t>(1, ga.advance_px - 2);
-                const int32_t gh = std::max<int32_t>(2, (cy * 3) / 4);
-                for (int32_t py = base_y + 1; py < base_y + 1 + gh; ++py) {
+            if (ga.codepoint >= 0x20u && ga.codepoint <= 0x7Eu) {
+                const uint8_t* rows = kFont5x7[ga.codepoint - 0x20u];
+                for (int r = 0; r < 7; ++r) {
+                    const uint8_t bits = rows[r];
+                    if (!bits) continue;
+                    for (int c = 0; c < 5; ++c) {
+                        if (bits & (0x10u >> c)) {
+                            for (int sy = 0; sy < scale; ++sy) {
+                                for (int sx = 0; sx < scale; ++sx) {
+                                    put_pixel_topdown(*bmp, pen_x + c * scale + sx, base_y + r * scale + sy, bgra, kR2CopyPen);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (ga.codepoint > 0x7Eu && ga.advance_px > 2) {
+                const int32_t gw = std::max<int32_t>(4, ga.advance_px - 2);
+                const int32_t gh = std::max<int32_t>(6, 7 * scale);
+                for (int32_t px = pen_x + 1; px <= pen_x + gw; ++px) {
+                    put_pixel_topdown(*bmp, px, base_y, bgra, kR2CopyPen);
+                    put_pixel_topdown(*bmp, px, base_y + gh, bgra, kR2CopyPen);
+                }
+                for (int32_t py = base_y; py <= base_y + gh; ++py) {
                     put_pixel_topdown(*bmp, pen_x + 1, py, bgra, kR2CopyPen);
                     put_pixel_topdown(*bmp, pen_x + gw, py, bgra, kR2CopyPen);
                 }
             }
             pen_x += ga.advance_px;
         }
-        if (!bmp->top_down) bmp->compositor_dirty = true;
+        bmp->has_pixels = true;
+        if (!bmp->top_down) bmp->sync_compositor_to_guest();
     }
     return true;
 }
