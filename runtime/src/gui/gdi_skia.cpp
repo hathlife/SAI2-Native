@@ -60,8 +60,24 @@ inline uint32_t apply_rop2(uint32_t dst_bgra, uint32_t pen_bgra, int32_t rop2) n
     }
 }
 
-inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2) noexcept {
-    if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height) return;
+struct ClipBox {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+inline ClipBox dc_clip_box(const GdiDc& dc) noexcept {
+    return ClipBox{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom};
+}
+
+inline bool contains_pixel(const ClipBox& clip, int32_t x, int32_t y) noexcept {
+    return x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom;
+}
+
+inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2,
+                              const ClipBox& clip) noexcept {
+    if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height || !contains_pixel(clip, x, y)) return;
     uint8_t* base = bmp.topdown_pixels();
     if (!base) return;
     auto* px = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp.stride_bytes)) + x;
@@ -103,8 +119,14 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
     // One window DIB covers the entire outer window. Client DCs translate by
     // the WM_NCCALCSIZE inset; GetWindowDC paints the frame in the same DIB.
     if (!WindowManager::instance().get_window_rect(hwnd, &rc)) return nullptr;
-    const int32_t w = std::max<int32_t>(1, rc.right - rc.left);
-    const int32_t h = std::max<int32_t>(1, rc.bottom - rc.top);
+    const int32_t w = rc.right - rc.left;
+    const int32_t h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        // Empty windows never own a DIB. In particular SFL's 0x0 menu capture
+        // helper must not paint or clear any surface while it owns capture.
+        forget_window(hwnd);
+        return nullptr;
+    }
 
     uint64_t previous_handle = 0;
     std::shared_ptr<GdiObject> previous;
@@ -470,13 +492,14 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
     const uint32_t bgra = colorref_to_bgra(color);
     const int32_t ox = dit->second->state.viewport_org_x;
     const int32_t oy = dit->second->state.viewport_org_y;
-    const int32_t x0 = std::max<int32_t>(0, rect.left + ox);
-    const int32_t y0 = std::max<int32_t>(0, rect.top + oy);
-    const int32_t x1 = std::min<int32_t>(bmp->width, rect.right + ox);
-    const int32_t y1 = std::min<int32_t>(bmp->height, rect.bottom + oy);
+    const ClipBox clip = dc_clip_box(*dit->second);
+    const int32_t x0 = std::max<int32_t>({0, clip.left, rect.left + ox});
+    const int32_t y0 = std::max<int32_t>({0, clip.top, rect.top + oy});
+    const int32_t x1 = std::min<int32_t>({bmp->width, clip.right, rect.right + ox});
+    const int32_t y1 = std::min<int32_t>({bmp->height, clip.bottom, rect.bottom + oy});
     for (int32_t y = y0; y < y1; ++y) {
         for (int32_t x = x0; x < x1; ++x) {
-            put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen);
+            put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen, clip);
         }
     }
     bmp->has_pixels = true;
@@ -494,6 +517,7 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
     if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
 
     const auto& st = dit->second->state;
+    const ClipBox clip = dc_clip_box(*dit->second);
     const int32_t l = left + st.viewport_org_x;
     const int32_t t = top + st.viewport_org_y;
     const int32_t r = right + st.viewport_org_x;   // Exclusive right edge (B.2.3)
@@ -504,7 +528,7 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
         const uint32_t fill_bgra = colorref_to_bgra(bit->second->colorref);
         for (int32_t y = t + 1; y < b - 1; ++y) {
             for (int32_t x = l + 1; x < r - 1; ++x) {
-                put_pixel_topdown(*bmp, x, y, fill_bgra, st.rop2);
+                put_pixel_topdown(*bmp, x, y, fill_bgra, st.rop2, clip);
             }
         }
     }
@@ -515,12 +539,12 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
     }
     const uint32_t pen_bgra = colorref_to_bgra(pen_color);
     for (int32_t x = l; x < r; ++x) {
-        put_pixel_topdown(*bmp, x, t, pen_bgra, st.rop2);
-        if (b - 1 > t) put_pixel_topdown(*bmp, x, b - 1, pen_bgra, st.rop2);
+        put_pixel_topdown(*bmp, x, t, pen_bgra, st.rop2, clip);
+        if (b - 1 > t) put_pixel_topdown(*bmp, x, b - 1, pen_bgra, st.rop2, clip);
     }
     for (int32_t y = t + 1; y < b - 1; ++y) {
-        put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2);
-        if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2);
+        put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2, clip);
+        if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2, clip);
     }
     bmp->has_pixels = true;
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
@@ -545,6 +569,7 @@ bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
     if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
 
     auto& st = it->second->state;
+    const ClipBox clip = dc_clip_box(*it->second);
     int32_t x0 = st.cursor_x + st.viewport_org_x;
     int32_t y0 = st.cursor_y + st.viewport_org_y;
     const int32_t ex = x1 + st.viewport_org_x;
@@ -558,7 +583,7 @@ bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
     const int32_t dy = -std::abs(ey - y0), sy = (y0 < ey) ? 1 : -1;
     int32_t err = dx + dy;
     while (x0 != ex || y0 != ey) {
-        put_pixel_topdown(*bmp, x0, y0, bgra, st.rop2);
+        put_pixel_topdown(*bmp, x0, y0, bgra, st.rop2, clip);
         const int32_t e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
         if (e2 <= dx) { err += dx; y0 += sy; }
@@ -597,12 +622,13 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
 
     const int32_t dst_ox = dx + d_it->second->state.viewport_org_x;
     const int32_t dst_oy = dy + d_it->second->state.viewport_org_y;
+    const ClipBox clip = dc_clip_box(*d_it->second);
     uint8_t* dst_base = dst_bmp->topdown_pixels();
     const uint8_t* src_base = src_bmp ? src_bmp->topdown_pixels() : nullptr;
 
     for (int32_t row = 0; row < h; ++row) {
         const int32_t ty = dst_oy + row;
-        if (ty < 0 || ty >= dst_bmp->height) continue;
+        if (ty < 0 || ty >= dst_bmp->height || ty < clip.top || ty >= clip.bottom) continue;
         auto* dst_row = reinterpret_cast<uint32_t*>(dst_base + static_cast<size_t>(ty) * dst_bmp->stride_bytes);
         const uint32_t* src_row = nullptr;
         if (src_base && (sy + row) >= 0 && (sy + row) < src_bmp->height) {
@@ -611,7 +637,7 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
         }
         for (int32_t col = 0; col < w; ++col) {
             const int32_t tx = dst_ox + col;
-            if (tx < 0 || tx >= dst_bmp->width) continue;
+            if (tx < 0 || tx >= dst_bmp->width || tx < clip.left || tx >= clip.right) continue;
             const uint32_t d = dst_row[tx];
             uint32_t s = 0;
             if (src_row && (sx + col) >= 0 && (sx + col) < src_bmp->width) {
@@ -662,10 +688,11 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
     const int32_t avail_lines = (scan_lines > 0) ? static_cast<int32_t>(scan_lines) : sh;
     const int32_t ox = d_it->second->state.viewport_org_x;
     const int32_t oy = d_it->second->state.viewport_org_y;
+    const ClipBox clip = dc_clip_box(*d_it->second);
     int32_t copied = 0;
     for (int32_t row = 0; row < static_cast<int32_t>(h); ++row) {
         const int32_t dy = y_dst + oy + row;
-        if (dy < 0 || dy >= dst_bmp->height) continue;
+        if (dy < 0 || dy >= dst_bmp->height || dy < clip.top || dy >= clip.bottom) continue;
         // Win32 SetDIBitsToDevice: ySrc is ALWAYS in lower-left coordinates even for top-down
         // (biHeight < 0) DIBs! For top-down, top scanline of the requested rect is (sh - ySrc - h).
         const int32_t mem_row = src_top_down
@@ -677,7 +704,8 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
         for (int32_t col = 0; col < static_cast<int32_t>(w); ++col) {
             const int32_t dx = x_dst + ox + col;
             const int32_t sx = x_src + col;
-            if (dx < 0 || dx >= dst_bmp->width || sx < 0 || sx >= sw) continue;
+            if (dx < 0 || dx >= dst_bmp->width || dx < clip.left || dx >= clip.right ||
+                sx < 0 || sx >= sw) continue;
             const uint8_t* sp = srow + static_cast<size_t>(sx) * static_cast<size_t>(bytes_per_px);
             drow[dx] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
                        (static_cast<uint32_t>(sp[1]) << 8) | static_cast<uint32_t>(sp[0]);
@@ -733,6 +761,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
     uint32_t text_color = 0;
     std::shared_ptr<GdiObject> bmp;
     int32_t ox = 0, oy = 0;
+    ClipBox clip{-0x3fffffff, -0x3fffffff, 0x3fffffff, 0x3fffffff};
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto dit = dcs_.find(hdc);
@@ -741,6 +770,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         text_color = st.text_color;
         ox = st.viewport_org_x;
         oy = st.viewport_org_y;
+        clip = dc_clip_box(*dit->second);
         bmp = resolve_dc_bitmap_locked(*dit->second);
         if (auto fit = objs_.find(st.selected_font); fit != objs_.end() && fit->second) {
             family = fit->second->font_family_utf8;
@@ -870,7 +900,8 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                         if (bits & (0x10u >> c)) {
                             for (int sy = 0; sy < scale; ++sy) {
                                 for (int sx = 0; sx < scale; ++sx) {
-                                    put_pixel_topdown(*bmp, pen_x + c * scale + sx, base_y + r * scale + sy, bgra, kR2CopyPen);
+                                    put_pixel_topdown(*bmp, pen_x + c * scale + sx, base_y + r * scale + sy,
+                                                      bgra, kR2CopyPen, clip);
                                 }
                             }
                         }
@@ -880,12 +911,12 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                 const int32_t gw = std::max<int32_t>(4, ga.advance_px - 2);
                 const int32_t gh = std::max<int32_t>(6, 7 * scale);
                 for (int32_t px = pen_x + 1; px <= pen_x + gw; ++px) {
-                    put_pixel_topdown(*bmp, px, base_y, bgra, kR2CopyPen);
-                    put_pixel_topdown(*bmp, px, base_y + gh, bgra, kR2CopyPen);
+                    put_pixel_topdown(*bmp, px, base_y, bgra, kR2CopyPen, clip);
+                    put_pixel_topdown(*bmp, px, base_y + gh, bgra, kR2CopyPen, clip);
                 }
                 for (int32_t py = base_y; py <= base_y + gh; ++py) {
-                    put_pixel_topdown(*bmp, pen_x + 1, py, bgra, kR2CopyPen);
-                    put_pixel_topdown(*bmp, pen_x + gw, py, bgra, kR2CopyPen);
+                    put_pixel_topdown(*bmp, pen_x + 1, py, bgra, kR2CopyPen, clip);
+                    put_pixel_topdown(*bmp, pen_x + gw, py, bgra, kR2CopyPen, clip);
                 }
             }
             pen_x += ga.advance_px;

@@ -93,12 +93,6 @@ struct InteractiveRuntimeState {
     bool nc_client_mode = false;
     int32_t nc_mouse_hit = 1;
     uint64_t nc_mouse_hwnd = 0;
-    bool native_scroll_drag = false;
-    int32_t native_scroll_last_y = 0;
-    int32_t native_scroll_accum = 0;
-    uint32_t pointer_button_vk = 0;
-    uint32_t pending_release_vk = 0;
-    int64_t pending_release_ms = 0;
     bool caption_drag = false;
     int32_t caption_start_pointer_x = 0;
     int32_t caption_start_pointer_y = 0;
@@ -433,7 +427,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.close_armed = false;
     s.close_pointer_id = -1;
     s.nc_mouse_active = false;
-    s.native_scroll_drag = false;
     s.nc_client_mode = false;
     s.nc_mouse_hwnd = 0;
 
@@ -660,34 +653,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
-    {
-        auto& ime = recomp::input::ImeBridge::instance();
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (s.pending_release_vk != 0 && now_ms >= s.pending_release_ms) {
-            ime.set_pointer_button_state(s.pending_release_vk, false);
-            s.pending_release_vk = 0;
-        }
-        if (act == InputAction::Down) {
-            const uint32_t button = (buttons & 0x2u) != 0 ? 2u : ((buttons & 0x4u) != 0 ? 3u : 1u);
-            const uint32_t vk = button == 2u ? 0x02u /*VK_RBUTTON*/ :
-                                (button == 3u ? 0x04u /*VK_MBUTTON*/ : 0x01u /*VK_LBUTTON*/);
-            if (s.pointer_button_vk != 0 && s.pointer_button_vk != vk)
-                ime.set_pointer_button_state(s.pointer_button_vk, false);
-            if (s.pending_release_vk == vk) s.pending_release_vk = 0;
-            s.pointer_button_vk = vk;
-            ime.set_pointer_button_state(s.pointer_button_vk, true);
-        } else if (act == InputAction::Up || act == InputAction::Cancel) {
-            const uint32_t released_vk = s.pointer_button_vk;
-            s.pointer_button_vk = 0;
-            if (released_vk != 0) {
-                // Release on a later UI input after the Guest has consumed
-                // the queued press. No detached thread can clear a new press.
-                s.pending_release_vk = released_vk;
-                s.pending_release_ms = now_ms + 80;
-            }
-        }
-    }
     if (s.sai2_boot_started) {
         auto& wm = recomp::gui::WindowManager::instance();
         auto screen_lparam = [&]() -> int64_t {
@@ -737,26 +702,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                         }
                         wm.move_window_async(s.nc_mouse_hwnd, nx, ny);
                     }
-                }
-                return JNI_TRUE;
-            }
-            if (s.native_scroll_drag) {
-                if (act == InputAction::Move || act == InputAction::HoverMove) {
-                    const int32_t delta = gy_frame - s.native_scroll_last_y;
-                    s.native_scroll_last_y = gy_frame;
-                    s.native_scroll_accum += delta;
-                    constexpr int32_t kLineTravel = 8;
-                    while (s.native_scroll_accum >= kLineTravel) {
-                        wm.post_message_hwnd(s.nc_mouse_hwnd, 0x0115u, 1ULL /*SB_LINEDOWN*/, 0LL);
-                        s.native_scroll_accum -= kLineTravel;
-                    }
-                    while (s.native_scroll_accum <= -kLineTravel) {
-                        wm.post_message_hwnd(s.nc_mouse_hwnd, 0x0115u, 0ULL /*SB_LINEUP*/, 0LL);
-                        s.native_scroll_accum += kLineTravel;
-                    }
-                } else if (act == InputAction::Up || act == InputAction::Cancel) {
-                    s.native_scroll_drag = false;
-                    s.nc_mouse_active = false;
                 }
                 return JNI_TRUE;
             }
@@ -811,7 +756,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             }
             if (act == InputAction::Down && hit_code == 2 /*HTCAPTION*/) {
                 recomp::gui::WinRect current{};
-                if (wm.get_window_rect(nc_target, &current)) {
+                // move_window_async expects MoveWindow coordinates: screen
+                // space for top-level windows and parent-client space for a
+                // WS_CHILD SFL pane. GetWindowRect itself now returns screen
+                // coordinates for both, so keep the two spaces separate.
+                if (wm.get_window_rect_local(nc_target, &current)) {
                     // Caption activation is also what paints SFL's focused
                     // pane outline; publish it before the drag gesture starts.
                     wm.request_focus_async(nc_target);
@@ -827,37 +776,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     return JNI_TRUE;
                 }
             }
-            if (act == InputAction::Down && hit_code == 7) {
-                wm.set_cursor_pos(gx, gy_frame);
-                s.nc_mouse_active = true;
-                s.native_scroll_drag = true;
-                s.nc_mouse_hwnd = nc_target;
-                s.native_scroll_last_y = gy_frame;
-                s.native_scroll_accum = 0;
-                return JNI_TRUE;
-            }
-            recomp::gui::WinRect captured_rect{};
-            if (act == InputAction::Down && hit_code == 1 && wm.get_capture() == nc_target &&
-                wm.get_window_rect(nc_target, &captured_rect) &&
-                captured_rect.right - captured_rect.left >= 1600 &&
-                captured_rect.bottom - captured_rect.top >= 1000) {
-                int32_t lx = 0, ly = 0;
-                if (wm.screen_to_client_coords(nc_target, gx, gy_frame, &lx, &ly)) {
-                    const int64_t lp = static_cast<int64_t>(
-                        (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
-                    wm.post_message_hwnd(nc_target, recomp::gui::kWmLButtonDown, 1ULL, lp);
-                    s.nc_mouse_active = true;
-                    s.nc_client_mode = true;
-                    s.nc_mouse_hit = hit_code;
-                    s.nc_mouse_hwnd = nc_target;
-                    return JNI_TRUE;
-                }
-            }
-            if (hit_code != 1 || wm.get_capture() != 0) {
-                recomp::gui::WinRect wr{}, cr{};
-                wm.get_window_rect(nc_target, &wr);
-                wm.get_client_bounds(nc_target, &cr);
-                            }
             if (hit_code != 1 /*HTCLIENT*/) {
                 wm.set_cursor_pos(gx, gy_frame);
                 const int64_t lp = screen_lparam();
@@ -911,7 +829,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     if (s.sai2_boot_started) {
         // Router.accept above only filters palm/session and fills WinTab.
         // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
-        // pkt.phys_y was already shifted below the reserved Host menu bar.
+        // pkt.phys_y is already expressed in the Guest viewport space.
         const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
         const auto dispatched = dispatcher.dispatch(pkt);
         if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||

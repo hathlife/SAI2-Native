@@ -155,8 +155,6 @@ TelemetryState& tel() {
     return s;
 }
 
-std::atomic<bool> g_sysid_fill_value{false};
-
 void note_api(int bucket, const char* name) {
     auto& t = tel();
     const uint64_t n = t.total_calls.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1749,8 +1747,6 @@ void k32_FormatMessageW(CPUContext* c) {
 // ============================================================================
 // USER32.dll Thunks (128/128 real sai2.exe imports)
 // ============================================================================
-extern std::atomic<uint64_t> g_host_main_hwnd;
-extern std::atomic<uint64_t> g_host_menu_root;
 void u32_RegisterClassExW(CPUContext* c) {
     note_api(1, "user32!RegisterClassExW");
     const auto* wc = ptr_of<const uint8_t>(a1(c));
@@ -1785,25 +1781,22 @@ void u32_CreateWindowExW(CPUContext* c) {
     const uint64_t parent = a9(c);
     const uint64_t hmenu = a10(c);
     const int64_t create_param = static_cast<int64_t>(a12(c));
-    if (x == static_cast<int32_t>(0x80000000u)) x = 0;
-    if (y == static_cast<int32_t>(0x80000000u)) y = 0;
-    const bool zero_size_menu_capture = parent != 0 && style == 0x40000020u && w == 0 && h == 0;
-    if (!zero_size_menu_capture && (w <= 0 || w == static_cast<int32_t>(0x80000000u)))
-        w = recomp::gui::WindowManager::instance().get_system_metrics(0);
-    if (!zero_size_menu_capture && (h <= 0 || h == static_cast<int32_t>(0x80000000u)))
-        h = recomp::gui::WindowManager::instance().get_system_metrics(1);
+    auto& wm = recomp::gui::WindowManager::instance();
+    if (x == recomp::gui::kCwUsedDefault) x = 0;
+    if (y == recomp::gui::kCwUsedDefault) y = 0;
+    if (w == recomp::gui::kCwUsedDefault) w = wm.get_system_metrics(recomp::gui::kSmCxScreen);
+    else if (w < 0) w = 0;
+    if (h == recomp::gui::kCwUsedDefault) h = wm.get_system_metrics(recomp::gui::kSmCyScreen);
+    else if (h < 0) h = 0;
 
     std::u16string cname;
     if ((cls_va >> 16) == 0) cname = recomp::io::utf8_to_utf16("#" + std::to_string(cls_va));
     else cname = ptr_of<const char16_t>(cls_va);
 
-    const uint64_t hwnd = recomp::gui::WindowManager::instance().create_window_ex_w(
+    const uint64_t hwnd = wm.create_window_ex_w(
         ex_style, cname.c_str(), title_w ? title_w : u"", style, x, y, w, h, parent, create_param, hmenu);
     const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
     if (hwnd) {
-        if (parent == 0 && w >= 640 && t8.find("PaintTool SAI") != std::string::npos) {
-            g_host_main_hwnd.store(hwnd, std::memory_order_release);
-        }
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
@@ -1828,8 +1821,6 @@ void u32_DestroyWindow(CPUContext* c) {
     SAI2_LOGW("DestroyWindow(hwnd=0x%llx)\n", static_cast<unsigned long long>(a1(c)));
     const uint64_t hwnd = a1(c);
     c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
-    uint64_t expected = hwnd;
-    g_host_main_hwnd.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
 }
 void u32_ShowWindow(CPUContext* c) {
     note_api(1, "user32!ShowWindow");
@@ -1961,11 +1952,15 @@ void u32_ScreenToClient(CPUContext* c) {
 }
 void u32_MapWindowPoints(CPUContext* c) {
     note_api(1, "user32!MapWindowPoints");
-    recomp::gui::WinRect rf{0, 0, 0, 0}, rt{0, 0, 0, 0};
-    if (a1(c)) recomp::gui::WindowManager::instance().get_window_rect(a1(c), &rf);
-    if (a2(c)) recomp::gui::WindowManager::instance().get_window_rect(a2(c), &rt);
-    const int32_t dx = rf.left - rt.left;
-    const int32_t dy = rf.top - rt.top;
+    auto& wm = recomp::gui::WindowManager::instance();
+    int32_t from_x = 0, from_y = 0, to_x = 0, to_y = 0;
+    // NULL/HWND_DESKTOP are screen coordinates. Non-null windows are mapped
+    // from their client origin (including nested SFL panes' WM_NCCALCSIZE
+    // inset), not from their outer GetWindowRect corner.
+    if (a1(c)) wm.client_to_screen_coords(a1(c), 0, 0, &from_x, &from_y);
+    if (a2(c)) wm.client_to_screen_coords(a2(c), 0, 0, &to_x, &to_y);
+    const int32_t dx = from_x - to_x;
+    const int32_t dy = from_y - to_y;
     auto* pts = ptr_of<int32_t>(a3(c));
     const uint32_t cnt = static_cast<uint32_t>(a4(c));
     if (pts) {
@@ -2188,13 +2183,10 @@ void u32_WindowFromPoint(CPUContext* c) {
 }
 void u32_ChildWindowFromPointEx(CPUContext* c) {
     note_api(1, "user32!ChildWindowFromPointEx");
-    auto& wm = recomp::gui::WindowManager::instance();
     const int32_t lx = static_cast<int32_t>(static_cast<uint32_t>(a2(c)));
     const int32_t ly = static_cast<int32_t>(static_cast<uint32_t>(a2(c) >> 32));
-    int32_t sx = lx, sy = ly;
-    if (a1(c) != 0) wm.client_to_screen_coords(a1(c), lx, ly, &sx, &sy);
-    const uint64_t hit = wm.window_from_point(sx, sy);
-    c->gpr[0] = (hit != 0 && (a1(c) == 0 || hit == a1(c) || wm.is_child(a1(c), hit))) ? hit : 0ULL;
+    c->gpr[0] = recomp::gui::WindowManager::instance().child_window_from_point_ex(
+        a1(c), lx, ly, static_cast<uint32_t>(a3(c)));
 }
 void u32_SetCapture(CPUContext* c) { note_api(1, "user32!SetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().set_capture(a1(c)); }
 void u32_GetCapture(CPUContext* c) { note_api(1, "user32!GetCapture"); c->gpr[0] = recomp::gui::WindowManager::instance().get_capture(); }
@@ -2372,9 +2364,6 @@ constexpr uint32_t kMimBackground = 0x00000002u;
 constexpr uint32_t kMimHelpId = 0x00000004u;
 constexpr uint32_t kMimMenuData = 0x00000008u;
 constexpr uint32_t kMimStyle = 0x00000010u;
-std::atomic<uint64_t> g_host_main_hwnd{0};
-std::atomic<uint64_t> g_host_menu_root{0};
-
 struct MenuItemRef {
     MenuState* owner = nullptr;
     size_t index = 0;
@@ -2426,8 +2415,6 @@ void u32_CreateMenu(CPUContext* c) {
     const uint64_t h = u32_aux().next_menu;
     u32_aux().next_menu += 4ULL;
     u32_aux().menus[h] = MenuState{};
-    uint64_t expected = 0;
-    g_host_menu_root.compare_exchange_strong(expected, h, std::memory_order_acq_rel);
     c->gpr[0] = h;
 }
 void u32_GetSystemMenu(CPUContext* c) {
@@ -2453,8 +2440,6 @@ void u32_DestroyMenu(CPUContext* c) {
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     const uint64_t h = a1(c);
     u32_aux().menus.erase(h);
-    uint64_t expected = h;
-    g_host_menu_root.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
     c->gpr[0] = 1ULL;
 }
 void u32_GetMenuItemCount(CPUContext* c) {
@@ -2656,354 +2641,6 @@ void u32_GetMenu(CPUContext* c) {
     c->gpr[0] = recomp::gui::WindowManager::instance().get_menu_handle(a1(c));
 }
 
-// POC host non-client menu bar. SAI builds its HMENU tree but never queries or
-// sets it on a window; a native Windows non-client area would paint it.
-struct HostMenuHitRect {
-    int32_t x = 0, y = 0, w = 0, h = 0;
-    int32_t index = -1;
-};
-struct HostMenuUiState {
-    int32_t open_root = -1;
-    int32_t hover_root = -1;
-    int32_t hover_popup = -1;
-    std::vector<HostMenuHitRect> root_rects;
-    std::vector<HostMenuHitRect> popup_rects;
-};
-std::mutex g_host_menu_ui_mu;
-HostMenuUiState g_host_menu_ui;
-constexpr int32_t kHostMenuBarH = kSai2HostMenuBarLogicalHeight;
-constexpr int32_t kHostMenuRowH = 22;
-constexpr int32_t kHostMenuItemPadX = 10;
-
-std::u16string host_menu_label(const std::u16string& raw) {
-    std::u16string out;
-    bool escaped_amp = false;
-    for (char16_t ch : raw) {
-        if (ch == u'\t' || ch == 0) break;
-        if (ch == u'&') {
-            if (escaped_amp) out.push_back(u'&');
-            escaped_amp = !escaped_amp;
-            continue;
-        }
-        escaped_amp = false;
-        out.push_back(ch);
-    }
-    return out;
-}
-
-bool host_menu_render_impl(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
-                           int32_t fb_stride_bytes, int32_t guest_scale) {
-    const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
-    if (!root_handle || !rgba || fb_width <= 0 || fb_height <= 0 || guest_scale <= 0) return false;
-    MenuState root;
-    {
-        std::lock_guard<std::mutex> lk(u32_aux().mu);
-        auto it = u32_aux().menus.find(root_handle);
-        if (it == u32_aux().menus.end() || it->second.items.empty()) return false;
-        root = it->second;
-    }
-    const int32_t logical_w = std::max(1, fb_width / guest_scale);
-    const int32_t logical_h = std::max(1, fb_height / guest_scale);
-    struct Scratch {
-        int32_t w = 0, h = 0;
-        uint64_t hdc = 0, hbmp = 0, font = 0;
-    };
-    static Scratch scratch;
-    auto& gdi = recomp::gui::GdiManager::instance();
-    if (scratch.w != logical_w || scratch.h != logical_h) {
-        if (scratch.hdc) gdi.delete_dc(scratch.hdc);
-        if (scratch.hbmp) gdi.delete_object(scratch.hbmp);
-        if (scratch.font) gdi.delete_object(scratch.font);
-        scratch = {};
-        recomp::gui::BitmapInfoHeader bmi{};
-        bmi.biSize = sizeof(bmi);
-        bmi.biWidth = logical_w;
-        bmi.biHeight = -logical_h;
-        bmi.biPlanes = 1;
-        bmi.biBitCount = 32;
-        uint64_t bits = 0;
-        scratch.hbmp = gdi.create_dib_section(bmi, &bits);
-        scratch.hdc = gdi.create_compatible_dc(0);
-        if (!scratch.hbmp || !scratch.hdc) return false;
-        gdi.select_object(scratch.hdc, scratch.hbmp);
-        scratch.font = gdi.create_font_w(14, 400, false, u"Tahoma");
-        if (scratch.font) gdi.select_object(scratch.hdc, scratch.font);
-        gdi.set_bk_mode(scratch.hdc, recomp::gui::kBkTransparent);
-        scratch.w = logical_w;
-        scratch.h = logical_h;
-    }
-    auto bmp = gdi.get_object(scratch.hbmp);
-    if (!bmp || !bmp->topdown_pixels()) return false;
-    uint8_t* pixels = bmp->topdown_pixels();
-    auto fill = [&](int32_t x, int32_t y, int32_t w, int32_t h, uint32_t bgra) {
-        x = std::max(0, x); y = std::max(0, y);
-        w = std::min(w, logical_w - x); h = std::min(h, logical_h - y);
-        for (int32_t yy = y; yy < y + h; ++yy) {
-            auto* row = reinterpret_cast<uint32_t*>(pixels + static_cast<size_t>(yy) * bmp->stride_bytes);
-            for (int32_t xx = x; xx < x + w; ++xx) row[xx] = bgra;
-        }
-    };
-    auto label_width = [&](const std::u16string& label) -> int32_t {
-        int32_t cx = 0, cy = 0;
-        if (!gdi.get_text_extent_point32_w(scratch.hdc, label.data(), static_cast<int32_t>(label.size()), &cx, &cy)) {
-            cx = static_cast<int32_t>(label.size()) * 7;
-        }
-        return std::max(12, cx);
-    };
-    auto draw_label = [&](int32_t x, int32_t y, const std::u16string& label, bool selected, bool disabled) {
-        gdi.set_text_color(scratch.hdc, selected ? 0x00FFFFFFu : (disabled ? 0x00808080u : 0x00202020u));
-        gdi.ext_text_out_w(scratch.hdc, x, y + 4, label.data(), static_cast<int32_t>(label.size()), nullptr);
-    };
-    fill(0, 0, logical_w, kHostMenuBarH, 0xFFF0F0F0u);
-    fill(0, kHostMenuBarH - 1, logical_w, 1, 0xFFA0A0A0u);
-    HostMenuUiState next_ui;
-    int32_t hover_root = -1, hover_popup = -1;
-    {
-        std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
-        next_ui.open_root = g_host_menu_ui.open_root;
-        hover_root = g_host_menu_ui.hover_root;
-        hover_popup = g_host_menu_ui.hover_popup;
-    }
-    int32_t cursor_x = 4;
-    for (size_t i = 0; i < root.items.size(); ++i) {
-        const auto& item = root.items[i];
-        if ((item.fType & kMftSeparator) != 0) continue;
-        const std::u16string label = host_menu_label(item.text);
-        if (label.empty()) continue;
-        const int32_t item_w = label_width(label) + kHostMenuItemPadX * 2;
-        HostMenuHitRect rc{cursor_x, 0, item_w, kHostMenuBarH, static_cast<int32_t>(i)};
-        next_ui.root_rects.push_back(rc);
-        const bool selected = next_ui.open_root == static_cast<int32_t>(i) ||
-                              (next_ui.open_root < 0 && hover_root == static_cast<int32_t>(i));
-        if (selected) fill(rc.x, 0, rc.w, kHostMenuBarH - 1, 0xFFE5E5E5u);
-    draw_label(cursor_x + kHostMenuItemPadX, 0, label, false, (item.fState & kMfsDisabled) != 0u);
-        cursor_x += item_w;
-        if (cursor_x + 36 >= logical_w) break;
-    }
-    int32_t popup_h = 0, popup_x = 0, popup_w = 0;
-    if (next_ui.open_root >= 0 && next_ui.open_root < static_cast<int32_t>(root.items.size())) {
-        const uint64_t popup_handle = root.items[next_ui.open_root].hSubMenu;
-        if (popup_handle) {
-            MenuState popup;
-            {
-                std::lock_guard<std::mutex> lk(u32_aux().mu);
-                auto it = u32_aux().menus.find(popup_handle);
-                if (it != u32_aux().menus.end()) popup = it->second;
-            }
-            if (!popup.items.empty()) {
-                int32_t max_w = 160;
-                for (const auto& item : popup.items) {
-                    if ((item.fType & kMftSeparator) != 0) continue;
-                    const std::u16string label = host_menu_label(item.text);
-                    const int32_t extra = item.hSubMenu ? 20 : 0;
-                    max_w = std::max(max_w, label_width(label) + kHostMenuItemPadX * 2 + 12 + extra + 8);
-                }
-                popup_w = std::min(max_w, logical_w - 4);
-                popup_h = static_cast<int32_t>(popup.items.size()) * kHostMenuRowH + 4;
-                popup_x = 4;
-                for (const auto& rr : next_ui.root_rects) {
-                    if (rr.index == next_ui.open_root) {
-                        popup_x = std::clamp(rr.x, 2, std::max(2, logical_w - popup_w - 2));
-                        break;
-                    }
-                }
-                if (kHostMenuBarH + popup_h > logical_h) popup_h = std::max(0, logical_h - kHostMenuBarH);
-                if (popup_h > 0) {
-                    fill(popup_x - 1, kHostMenuBarH - 1, popup_w + 2, popup_h + 2, 0xFF9A9A9Au);
-                    fill(popup_x, kHostMenuBarH, popup_w, popup_h, 0xFFF8F8F8u);
-                    int32_t py = kHostMenuBarH + 2;
-                    for (size_t i = 0; i < popup.items.size(); ++i) {
-                        const auto& item = popup.items[i];
-                        HostMenuHitRect row{popup_x, py, popup_w, kHostMenuRowH, static_cast<int32_t>(i)};
-                        if ((item.fType & kMftSeparator) != 0) {
-                            fill(popup_x + 8, py + kHostMenuRowH / 2, popup_w - 16, 1, 0xFFB0B0B0u);
-                        } else {
-                            next_ui.popup_rects.push_back(row);
-                            const bool hov = hover_popup == static_cast<int32_t>(i);
-                            if (hov) fill(row.x + 1, row.y, row.w - 2, row.h, 0xFF2F7FD8u);
-                            std::u16string label = host_menu_label(item.text);
-                            if (item.hSubMenu) label += u" >";
-            draw_label(row.x + kHostMenuItemPadX, row.y, label, hov, (item.fState & kMfsDisabled) != 0u);
-                        }
-                        py += kHostMenuRowH;
-                        if (py >= logical_h) break;
-                    }
-                }
-            }
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
-        g_host_menu_ui.root_rects = next_ui.root_rects;
-        g_host_menu_ui.popup_rects = next_ui.popup_rects;
-    }
-    auto blit = [&](int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
-        const int32_t px0 = std::max(0, rx);
-        const int32_t py0 = std::max(0, ry);
-        const int32_t px1 = std::min(logical_w, rx + rw);
-        const int32_t py1 = std::min(logical_h, ry + rh);
-        for (int32_t sy = py0; sy < py1; ++sy) {
-            for (int32_t sx = px0; sx < px1; ++sx) {
-                const auto* src = reinterpret_cast<const uint8_t*>(pixels + static_cast<size_t>(sy) * bmp->stride_bytes) + sx * 4;
-                for (int32_t dy = 0; dy < guest_scale; ++dy) {
-                    const int32_t oy = sy * guest_scale + dy;
-                    if (oy < 0 || oy >= fb_height) continue;
-                    uint8_t* out = rgba + static_cast<size_t>(oy) * fb_stride_bytes;
-                    for (int32_t dx = 0; dx < guest_scale; ++dx) {
-                        const int32_t ox = sx * guest_scale + dx;
-                        if (ox < 0 || ox >= fb_width) continue;
-                        out[ox * 4 + 0] = src[2];
-                        out[ox * 4 + 1] = src[1];
-                        out[ox * 4 + 2] = src[0];
-                        out[ox * 4 + 3] = 255u;
-                    }
-                }
-            }
-        }
-    };
-    blit(0, 0, logical_w, kHostMenuBarH);
-    if (popup_h > 0) blit(popup_x - 1, kHostMenuBarH - 1, popup_w + 2, popup_h + 2);
-    return true;
-}
-
-bool host_menu_notify_popup_init(int32_t root_index) {
-    if (root_index < 0) return false;
-    const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
-    const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
-    if (!hwnd || !root_handle) return false;
-    uint64_t popup_handle = 0;
-    {
-        std::lock_guard<std::mutex> lk(u32_aux().mu);
-        auto it = u32_aux().menus.find(root_handle);
-        if (it != u32_aux().menus.end() && root_index < static_cast<int32_t>(it->second.items.size())) {
-            popup_handle = it->second.items[root_index].hSubMenu;
-        }
-    }
-    if (!popup_handle) return true;
-    // A real Win32 menu sends these synchronously before painting a popup. SAI
-    // uses them to call EnableMenuItem and grey out File/Open and Save As when
-    // no real certificate is installed. Without them our Host-drawn POC showed
-    // those commands as enabled and posted commands Windows would never send.
-    auto& wm = recomp::gui::WindowManager::instance();
-    // Android UI-thread callers hold rt().mu while Guest may be blocked waiting
-    // for that same UI thread to start SAF. Never wait unbounded here: if Guest
-    // cannot answer promptly, leave the popup closed rather than ANR/deadlock.
-    int64_t ignored = 0;
-    if (!wm.try_send_message(hwnd, 0x0116u /*WM_INITMENU*/, root_handle, 0, &ignored, 100u))
-        return false;
-    if (!wm.try_send_message(hwnd, 0x0117u /*WM_INITMENUPOPUP*/, popup_handle,
-                             static_cast<int64_t>(static_cast<uint32_t>(root_index) & 0xFFFFu),
-                             &ignored, 100u))
-        return false;
-    return true;
-}
-
-bool host_menu_pointer_impl(int32_t gx, int32_t gy, int32_t action_kind, int32_t /*buttons*/) {
-    std::lock_guard<std::mutex> lk(g_host_menu_ui_mu);
-    auto& ui = g_host_menu_ui;
-    if (ui.root_rects.empty()) return false;
-    auto hit = [&](const std::vector<HostMenuHitRect>& rects) -> int32_t {
-        for (const auto& r : rects) {
-            if (gx >= r.x && gy >= r.y && gx < r.x + r.w && gy < r.y + r.h) return r.index;
-        }
-        return -1;
-    };
-    const int32_t hit_root = hit(ui.root_rects);
-    const int32_t hit_popup = hit(ui.popup_rects);
-    const bool in_bar = gy >= 0 && gy < kHostMenuBarH && gx >= 0;
-    const bool move = (action_kind == 1 || action_kind == 5);
-    const bool down = (action_kind == 0);
-    const bool up = (action_kind == 2);
-    const bool cancel = (action_kind == 3);
-    bool changed = false;
-    if (cancel) {
-        changed = ui.open_root >= 0 || ui.hover_root >= 0 || ui.hover_popup >= 0;
-        ui.open_root = ui.hover_root = ui.hover_popup = -1;
-        return changed || in_bar;
-    }
-    if (move) {
-        if (ui.open_root >= 0) {
-            if (hit_root >= 0 && hit_root != ui.open_root) {
-                ui.open_root = ui.hover_root = hit_root;
-                ui.hover_popup = -1;
-                ui.popup_rects.clear();
-                if (!host_menu_notify_popup_init(ui.open_root)) {
-                    ui.open_root = ui.hover_root = ui.hover_popup = -1;
-                    ui.popup_rects.clear();
-                }
-                return true;
-            }
-            if (ui.hover_popup != hit_popup) { ui.hover_popup = hit_popup; changed = true; }
-            if (ui.hover_root != hit_root) { ui.hover_root = hit_root; }
-        } else if (ui.hover_root != hit_root) {
-            ui.hover_root = hit_root;
-            changed = true;
-        }
-        return changed || hit_root >= 0 || hit_popup >= 0 || in_bar;
-    }
-    if (down) {
-        if (hit_root >= 0) {
-            ui.open_root = (ui.open_root == hit_root) ? -1 : hit_root;
-            ui.hover_root = hit_root;
-            ui.hover_popup = -1;
-            ui.popup_rects.clear();
-            if (ui.open_root >= 0 && !host_menu_notify_popup_init(ui.open_root)) {
-                ui.open_root = ui.hover_root = ui.hover_popup = -1;
-                ui.popup_rects.clear();
-            }
-            return true;
-        }
-        if (in_bar) {
-            if (ui.open_root >= 0) {
-                ui.open_root = ui.hover_root = ui.hover_popup = -1;
-                ui.popup_rects.clear();
-            }
-            return true;
-        }
-        if (ui.open_root >= 0) {
-            if (hit_popup < 0) { ui.open_root = ui.hover_root = ui.hover_popup = -1; ui.popup_rects.clear(); }
-            return true;
-        }
-        return false;
-    }
-    if (up && ui.open_root >= 0) {
-        if (hit_popup >= 0) {
-            const uint64_t root_handle = g_host_menu_root.load(std::memory_order_acquire);
-            uint32_t command_id = 0, state = 0;
-            uint64_t submenu = 0;
-            {
-                std::lock_guard<std::mutex> mlk(u32_aux().mu);
-                auto rit = u32_aux().menus.find(root_handle);
-                if (rit != u32_aux().menus.end() && ui.open_root < static_cast<int32_t>(rit->second.items.size())) {
-                    auto mit = u32_aux().menus.find(rit->second.items[ui.open_root].hSubMenu);
-                    if (mit != u32_aux().menus.end() && hit_popup < static_cast<int32_t>(mit->second.items.size())) {
-                        const auto& mi = mit->second.items[hit_popup];
-                        command_id = mi.wID; submenu = mi.hSubMenu; state = mi.fState;
-                    }
-                }
-            }
-            if (submenu == 0 && command_id != 0 && (state & kMfsDisabled) == 0u) {
-                ui.open_root = ui.hover_root = ui.hover_popup = -1;
-                ui.popup_rects.clear();
-                const uint64_t hwnd = g_host_main_hwnd.load(std::memory_order_acquire);
-                if (hwnd) recomp::gui::WindowManager::instance().post_message_hwnd(hwnd, 0x0111u /*WM_COMMAND*/, command_id, 0LL);
-                // Target-image command ID (stable across UI languages); the
-                // SetWindowText bridge independently validates that image.
-                if (command_id == 131557u) {
-                    g_sysid_fill_value.store(true, std::memory_order_release);
-                }
-            }
-        }
-        if (ui.open_root >= 0 && hit_popup < 0 && hit_root < 0) {
-            ui.open_root = ui.hover_root = ui.hover_popup = -1;
-            ui.popup_rects.clear();
-        }
-        return true;
-    }
-    if (up && in_bar) return true;
-    return false;
-}
-
 void u32_RegisterClipboardFormatW(CPUContext* c) {
     note_api(1, "user32!RegisterClipboardFormatW");
     const std::string n = recomp::io::utf16_to_utf8(ptr_of<char16_t>(a1(c)));
@@ -3057,26 +2694,6 @@ void u32_GetWindowTextW(CPUContext* c) {
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().send_message(
         hwnd, recomp::gui::kWmGetText, static_cast<uint64_t>(cap), static_cast<int64_t>(a2(c))));
 }
-// The recompiled Alpha.2026.12.06 image keeps its hardware code in a private
-// global. This bridge is only safe for that exact, non-relocated image; any
-// other build/version is left to its own formatter rather than reading junk.
-bool sai2_read_verified_hardware_code(uint32_t* out) noexcept {
-    if (!out) return false;
-    recomp::ldr::LoadedModule mod{};
-    if (!recomp::ldr::ModuleManager::instance().get_module_snapshot("sai2.exe", mod)) return false;
-    if (mod.base != 0x140000000ULL || mod.size_of_image != 0x534000u) return false;
-    static constexpr uint8_t kWriterSignature[] = {
-        0x44,0x89,0x1d,0x6f,0x40,0x1c,0x00,0x33,0xc0,0x48,0x81,0xc4,
-        0x40,0x02,0x00,0x00,0x5b,0xc3,0x83,0xc8,0xff,0x48,0x81,0xc4};
-    const uint64_t sig_va = mod.base + 0x002E9CB2ULL;
-    for (size_t i = 0; i < sizeof(kWriterSignature); ++i) {
-        if (recomp::mem_r<uint8_t>(sig_va + i) != kWriterSignature[i]) return false;
-    }
-    const uint32_t code = recomp::mem_r<uint32_t>(mod.base + 0x004ADD28ULL);
-    if (code == 0u) return false;
-    *out = code;
-    return true;
-}
 void u32_SetWindowTextW(CPUContext* c) {
     note_api(1, "user32!SetWindowTextW");
     const uint64_t hwnd = a1(c);
@@ -3084,26 +2701,6 @@ void u32_SetWindowTextW(CPUContext* c) {
     int64_t res = recomp::gui::WindowManager::instance().send_message(
         hwnd, recomp::gui::kWmSetText, 0ULL, static_cast<int64_t>(a2(c)));
     std::string t = recomp::io::utf16_to_utf8(txt);
-    if (t.empty() && g_sysid_fill_value.exchange(false)) {
-        // SAI's dialog creates the value control empty and intends to format
-        // its computed SHA-256 hardware code into it. The internal formatter
-        // remains empty in this recompiled build, so populate the real control
-        // from SAI's already-computed 32-bit hardware code via WM_SETTEXT.
-        uint32_t hw_code = 0;
-        if (sai2_read_verified_hardware_code(&hw_code)) {
-            char hex[16];
-            std::snprintf(hex, sizeof(hex), "%08X", hw_code);
-            auto* wide = static_cast<char16_t*>(recomp::mem::hle_calloc(16u, sizeof(char16_t)));
-            if (wide) {
-                for (size_t i = 0; i < 8u; ++i) wide[i] = static_cast<char16_t>(hex[i]);
-                res = recomp::gui::WindowManager::instance().send_message(
-                    hwnd, recomp::gui::kWmSetText, 0ULL,
-                    static_cast<int64_t>(reinterpret_cast<uintptr_t>(wide)));
-                recomp::mem::hle_free(wide);
-                t = hex;
-            }
-        }
-    }
     if (!t.empty()) {
         std::lock_guard<std::mutex> lk(tel().mu);
         tel().last_window_title = t;
@@ -4106,15 +3703,6 @@ std::once_flag g_sai2_iat_once;
 
 } // namespace
 
-bool sai2_host_menu_render(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
-                           int32_t fb_stride_bytes, int32_t guest_scale) {
-    return host_menu_render_impl(rgba, fb_width, fb_height, fb_stride_bytes, guest_scale);
-}
-
-bool sai2_host_menu_pointer(int32_t gx, int32_t gy, int32_t action_kind, int32_t buttons) {
-    return host_menu_pointer_impl(gx, gy, action_kind, buttons);
-}
-
 void register_sai2_win32_iat_hle() {
     register_core_hle_modules_and_exports();
     std::call_once(g_sai2_iat_once, []() {
@@ -4612,8 +4200,6 @@ void reset_sai2_win32_telemetry() {
     t.msgs_dispatched.store(0);
     t.threads_spawned.store(0);
     t.primary_hwnd.store(0);
-    g_host_main_hwnd.store(0, std::memory_order_release);
-    g_sysid_fill_value.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(t.mu);
     t.last_api.clear();
     t.last_window_title.clear();

@@ -6,12 +6,6 @@
 
 namespace recomp::os {
 
-// Logical height reserved above the Guest desktop for SAI's real HMENU bar.
-// WindowManager reports the remaining height as the Guest desktop, the
-// compositor shifts every Guest window down by this amount, and raw pointer
-// coordinates are translated back into the Guest client viewport.
-inline constexpr int32_t kSai2HostMenuBarLogicalHeight = 24;
-
 struct Sai2Win32TelemetrySnapshot {
     uint64_t total_api_calls = 0;
     uint64_t kernel32_calls = 0;
@@ -48,13 +42,5 @@ void set_sai2_win32_trace_logging(bool enabled) noexcept;
 
 // Optional file path for full lossless SAI2Boot trace output (avoids Android logd throttling).
 void set_sai2_boot_trace_file(const std::string& path);
-
-// POC host chrome for SAI's standard menu bar (SAI builds a real HMENU tree but
-// its borderless WS_POPUP window relies on the Windows non-client menu painter).
-// The host draws the root menu/submenus from the HLE-owned model into the final
-// RGBA frame and posts WM_COMMAND to the real Guest main window on activation.
-bool sai2_host_menu_render(uint8_t* rgba, int32_t fb_width, int32_t fb_height,
-                           int32_t fb_stride_bytes, int32_t guest_scale);
-bool sai2_host_menu_pointer(int32_t gx, int32_t gy, int32_t action_kind, int32_t buttons);
 
 } // namespace recomp::os

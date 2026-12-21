@@ -62,9 +62,12 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
 
     const bool pen_tool = pkt.tool == InputToolType::Stylus || pkt.tool == InputToolType::Eraser;
     if (pen_tool && !pen_mouse_messages_allowed()) return result;
-    const uint64_t extra = pen_tool
-        ? (kMiWpSignature | static_cast<uint64_t>(pkt.pointer_id & 0xFF))
-        : 0ULL;
+    // Pen/eraser pressure and tilt travel through the WinTab ring. The mouse
+    // messages synthesized here carry ordinary (zero) extra info: SAI's SFL
+    // modal loops explicitly discard mouse messages tagged MI_WP_SIGNATURE
+    // while expecting WM_POINTER, which this HLE does not synthesize. Menus,
+    // buttons and dialogs must therefore receive normal mouse semantics.
+    constexpr uint64_t extra = 0ULL;
 
     auto post = [&](uint64_t hwnd, uint32_t message, uint64_t wparam) {
         if (hwnd == 0) return false;

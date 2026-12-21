@@ -264,7 +264,7 @@ bool test_history_expansion_and_dual_exports() {
     return true;
 }
 
-bool test_anti_double_fire_and_mi_wp_signature() {
+bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     auto& wm = WindowManager::instance();
     auto& wt = WinTabManager::instance();
     auto& router = StylusInputRouter::instance();
@@ -282,7 +282,9 @@ bool test_anti_double_fire_and_mi_wp_signature() {
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
     // CXO_SYSTEM ON. The router only feeds WinTab; the unified dispatcher is
-    // solely responsible for the final point's pen-tagged Win32 mouse message.
+    // solely responsible for the final point's ordinary Win32 mouse message.
+    // SAI's modal loops drop MI_WP_SIGNATURE-tagged mouse messages, so pen
+    // clicks on menus/buttons must arrive untagged (zero extra info).
     LogContextW lc{};
     wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
     lc.lcOptions = kCxoSystem | kCxoMessages;
@@ -318,7 +320,7 @@ bool test_anti_double_fire_and_mi_wp_signature() {
         return false;
     }
     const auto hover_result = dispatcher.dispatch(mv);
-    const uint64_t expected_extra = 0x00000000FF515700ULL | 0x2AULL;
+    constexpr uint64_t expected_extra = 0ULL;
     mouse_moves = 0;
     uint64_t seen_extra = 0;
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
@@ -387,7 +389,7 @@ bool test_anti_double_fire_and_mi_wp_signature() {
         return false;
     }
 
-    // Physical mouse: router emits nothing, dispatcher emits exactly one move and never MI_WP_SIGNATURE.
+    // Physical mouse: router emits nothing, dispatcher emits exactly one untagged move.
     NormalizedMotionPacket mouse_pkt{};
     mouse_pkt.tool = InputToolType::Mouse;
     mouse_pkt.action = InputAction::Move;
@@ -573,7 +575,7 @@ int main() {
     uint32_t fail_mask = 0;
     if (!test_wintab_info_alignment_and_win10()) fail_mask |= (1u << 0);
     if (!test_history_expansion_and_dual_exports()) fail_mask |= (1u << 1);
-    if (!test_anti_double_fire_and_mi_wp_signature()) fail_mask |= (1u << 2);
+    if (!test_anti_double_fire_and_ordinary_pen_mouse_messages()) fail_mask |= (1u << 2);
     if (!test_palm_rejection_eraser_and_ring_edge_preservation()) fail_mask |= (1u << 3);
     std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s)\n",
                 fail_mask,

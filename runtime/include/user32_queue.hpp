@@ -81,6 +81,17 @@ inline constexpr int32_t kGwlExStyle = -20;
 inline constexpr int32_t kSmCxScreen = 0;
 inline constexpr int32_t kSmCyScreen = 1;
 
+// CreateWindowExW size defaults: only the explicit sentinel is replaced by
+// desktop dimensions. An explicit 0x0 (or smaller) remains a real empty
+// window, as SFL's menu capture helper and tooltip windows depend on it.
+inline constexpr int32_t kCwUsedDefault = static_cast<int32_t>(0x80000000u);
+
+// ChildWindowFromPointEx flags
+inline constexpr uint32_t kCwpAll = 0x0000u;
+inline constexpr uint32_t kCwpSkipInvisible = 0x0001u;
+inline constexpr uint32_t kCwpSkipDisabled = 0x0002u;
+inline constexpr uint32_t kCwpSkipTransparent = 0x0004u;
+
 // Synthetic HLE WndProc sentinel VA (low-39-bit reserved range for built-in HLE procs)
 inline constexpr uint64_t kHleDefWindowProcRip = 0x000000007F000010ULL;
 
@@ -109,7 +120,7 @@ static_assert(sizeof(WinMsg64) == 48);
 
 struct QueuedWinMsg {
     WinMsg64 msg{};
-    uint64_t extra_info = 0; // Carries MI_WP_SIGNATURE for GetMessageExtraInfo()
+    uint64_t extra_info = 0; // GetMessageExtraInfo() value for this retrieval
 };
 
 struct SentMessagePacket {
@@ -235,7 +246,13 @@ public:
     bool validate_rect(uint64_t hwnd, const WinRect* rect);
     bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
     bool get_client_bounds(uint64_t hwnd, WinRect* out_rect) const;
+    // Screen-coordinate rectangle (Win32 GetWindowRect semantics for both
+    // top-level and WS_CHILD windows).
     bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
+    // Outer rectangle in the coordinate space accepted by MoveWindow /
+    // SetWindowPos: screen coordinates for top-level windows, parent-client
+    // coordinates for WS_CHILD windows.
+    bool get_window_rect_local(uint64_t hwnd, WinRect* out_rect) const;
     void refresh_nonclient_metrics(uint64_t hwnd);
     void rebuild_nonclient_hit_cache(uint64_t hwnd);
     void request_nonclient_paint(uint64_t hwnd, bool activate = false);
@@ -305,6 +322,8 @@ public:
     int32_t get_dlg_ctrl_id(uint64_t hwnd) const;
     uint64_t hit_test_window(int32_t logical_x, int32_t logical_y) const;
     uint64_t window_from_point(int32_t logical_x, int32_t logical_y) const;
+    uint64_t child_window_from_point_ex(uint64_t parent_hwnd, int32_t client_x, int32_t client_y,
+                                        uint32_t flags) const;
     uint32_t get_window_owner_tid(uint64_t hwnd) const;
 
     void post_quit_message(int32_t exit_code);
@@ -412,7 +431,7 @@ public:
         }
     }
 
-    // Asynchronous post with WM_MOUSEMOVE tail coalescing and MI_WP_SIGNATURE propagation.
+    // Asynchronous post with WM_MOUSEMOVE tail coalescing and extra-info propagation.
     void post_message(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0) {
         auto q = get_or_create_queue(target_tid);
         {
@@ -455,7 +474,10 @@ public:
                     if (matches_filter(it->msg, filter_hwnd, min_msg, max_msg)) {
                         *out_msg = it->msg;
                         t_last_msg_extra_info = it->extra_info;
-                        if (remove_msg) q->posted_queue.erase(it);
+                        if (remove_msg) {
+                            sync_pointer_button_key_state(it->msg.message);
+                            q->posted_queue.erase(it);
+                        }
                         return true;
                     }
                 }
@@ -484,6 +506,7 @@ public:
 
     int64_t dispatch_message(const WinMsg64& msg) {
         if (msg.hwnd == 0) return 0;
+        sync_pointer_button_key_state(msg.message);
         return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
     }
 
@@ -497,6 +520,9 @@ private:
         if ((lo != 0 || hi != 0) && (m.message < lo || m.message > hi)) return false;
         return true;
     }
+    // Win32 GetKeyState reflects button transitions when the owning Guest
+    // thread consumes the mouse message, never when the host posts it.
+    static void sync_pointer_button_key_state(uint32_t message) noexcept;
 
     bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi, WinMsg64* out);
     void notify_compositor_unlocked();

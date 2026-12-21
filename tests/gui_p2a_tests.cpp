@@ -350,6 +350,467 @@ bool test_enable_window_semantics() {
 }
 
 // ============================================================================
+// Win32 pointer/key-state, zero-size window, hit-testing and DC clip contracts
+// ============================================================================
+bool test_queue_synchronized_pointer_button_state() {
+    auto& wm = WindowManager::instance();
+    auto& ime = ImeBridge::instance();
+    wm.reset_for_tests();
+    ime.reset_for_tests();
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+    wm.register_class_w(u"ButtonStateQueueClass", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"ButtonStateQueueClass", u"ButtonState", 0, 0, 0, 80, 40, 0, 0);
+    bool ok = hwnd != 0;
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    auto down = [&](uint32_t vk) {
+        return (static_cast<uint16_t>(ime.get_key_state(vk)) & 0x8000u) != 0;
+    };
+    struct ButtonCase {
+        uint32_t down_msg;
+        uint32_t up_msg;
+        uint32_t dbl_msg;
+        uint32_t nc_down;
+        uint32_t nc_up;
+        uint32_t nc_dbl;
+        uint32_t vk;
+    };
+    const ButtonCase cases[] = {
+        {kWmLButtonDown, kWmLButtonUp, kWmLButtonDblClk, 0x00A1u, 0x00A2u, 0x00A3u, 0x01u},
+        {kWmRButtonDown, kWmRButtonUp, 0x0206u, 0x00A4u, 0x00A5u, 0x00A6u, 0x02u},
+        {kWmMButtonDown, kWmMButtonUp, 0x0209u, 0x00A7u, 0x00A8u, 0x00A9u, 0x04u},
+    };
+    for (const auto& c : cases) {
+        // Posting alone must not mutate GetKeyState. Peek without PM_REMOVE
+        // also leaves the queue-synchronized state untouched.
+        ok &= wm.post_message_hwnd(hwnd, c.down_msg, 1ULL, 0LL);
+        ok &= !down(c.vk);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, false) && msg.message == c.down_msg && !down(c.vk);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == c.down_msg && down(c.vk);
+        // The release is still invisible until Guest removes WM_*BUTTONUP.
+        ok &= wm.post_message_hwnd(hwnd, c.up_msg, 0ULL, 0LL);
+        ok &= down(c.vk);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == c.up_msg && !down(c.vk);
+        // Double-click and non-client button messages use the same button bits.
+        ok &= wm.post_message_hwnd(hwnd, c.dbl_msg, 1ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(c.vk);
+        ok &= wm.post_message_hwnd(hwnd, c.nc_up, 0ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == c.nc_up && !down(c.vk);
+        ok &= wm.post_message_hwnd(hwnd, c.nc_down, 1ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(c.vk);
+        ok &= wm.post_message_hwnd(hwnd, c.nc_up, 0ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && !down(c.vk);
+        ok &= wm.post_message_hwnd(hwnd, c.nc_dbl, 1ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(c.vk);
+        ok &= wm.post_message_hwnd(hwnd, c.nc_up, 0ULL, 0LL);
+        ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && !down(c.vk);
+    }
+    // DispatchMessage is the second consumption entry point. It must also
+    // synchronize the bit for callers that construct/inspect a WinMsg64 directly.
+    WinMsg64 direct{};
+    direct.hwnd = hwnd;
+    direct.message = 0x0204u; // WM_RBUTTONDOWN
+    wm.dispatch_message(direct);
+    const bool direct_down = down(0x02u);
+    direct.message = 0x00A5u; // WM_NCRBUTTONUP
+    wm.dispatch_message(direct);
+    const bool direct_up = !down(0x02u);
+    ok &= direct_down && direct_up;
+    // A move does not change button state.
+    ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
+    ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);
+    ok &= wm.post_message_hwnd(hwnd, kWmMouseMove, 1ULL, 0LL);
+    ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == kWmMouseMove && down(0x01u);
+    ok &= wm.post_message_hwnd(hwnd, kWmLButtonUp, 0ULL, 0LL);
+    ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && !down(0x01u);
+    ime.reset_for_tests();
+    wm.reset_for_tests();
+    std::printf("[POINTER-KEYSTATE] peek_remove_nc_dispatch_sync=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
+int32_t g_create_cx = -1;
+int32_t g_create_cy = -1;
+
+int64_t create_struct_probe_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmNcCreate && lp != 0) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(lp));
+        std::memcpy(&g_create_cx, raw + 0x24, sizeof(g_create_cx));
+        std::memcpy(&g_create_cy, raw + 0x20, sizeof(g_create_cy));
+    }
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
+bool test_zero_size_window_contracts() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& gdi = GdiManager::instance();
+    wm.reset_for_tests();
+    gdi.reset_for_tests();
+    wm.set_desktop_metrics(1600, 1000, 1.0f);
+    wm.register_class_w(u"ZeroCreateProbe", wm.register_native_wndproc(&create_struct_probe_wndproc));
+    wm.register_class_w(u"ZeroPlainClass", kHleDefWindowProcRip);
+
+    // Explicit zero plus an unrelated top-level style (tooltip-like) must stay 0x0.
+    g_create_cx = g_create_cy = -1;
+    const uint64_t zero = wm.create_window_ex_w(
+        0, u"ZeroCreateProbe", u"TooltipEmpty", 0x80002000u, 11, 22, 0, 0, 0);
+    bool ok = zero != 0 && g_create_cx == 0 && g_create_cy == 0;
+    WinRect wr{}, cr{}, cb{};
+    ok &= wm.get_window_rect(zero, &wr) && wr.left == 11 && wr.top == 22 && wr.right == 11 && wr.bottom == 22;
+    ok &= wm.get_client_rect(zero, &cr) && cr.left == 0 && cr.top == 0 && cr.right == 0 && cr.bottom == 0;
+    ok &= wm.get_client_bounds(zero, &cb) && cb.left == 0 && cb.top == 0 && cb.right == 0 && cb.bottom == 0;
+    ok &= gdi.find_window_surface(zero) == nullptr;
+
+    // DC/BeginPaint on an empty window must not create a 1x1 or desktop DIB.
+    const uint64_t zdc = gdi.get_dc(zero);
+    ok &= zdc != 0 && gdi.find_window_surface(zero) == nullptr;
+    PaintStruct64 ps{};
+    const uint64_t pdc = gdi.begin_paint(zero, &ps);
+    ok &= pdc != 0 && ps.hdc == pdc && ps.rcPaint.left == 0 && ps.rcPaint.top == 0 &&
+          ps.rcPaint.right == 0 && ps.rcPaint.bottom == 0 && gdi.find_window_surface(zero) == nullptr;
+    ok &= gdi.end_paint(zero, &ps);
+    if (zdc) gdi.release_dc(zero, zdc);
+
+    // Growing to a real size allocates a matching surface; shrinking back to
+    // zero releases it and restores empty client geometry.
+    ok &= wm.set_window_pos(zero, 15, 16, 80, 60, 0);
+    ok &= wm.get_client_rect(zero, &cr) && cr.right == 80 && cr.bottom == 60;
+    const uint64_t sized_dc = gdi.get_dc(zero);
+    auto sized_surface = gdi.find_window_surface(zero);
+    ok &= sized_dc != 0 && sized_surface && sized_surface->width == 80 && sized_surface->height == 60;
+    if (sized_dc) gdi.release_dc(zero, sized_dc);
+    ok &= wm.set_window_pos(zero, 15, 16, 0, 0, 0);
+    ok &= gdi.find_window_surface(zero) == nullptr;
+    ok &= wm.get_client_rect(zero, &cr) && cr.right == 0 && cr.bottom == 0;
+    const uint64_t shrunk_dc = gdi.get_dc(zero);
+    ok &= gdi.find_window_surface(zero) == nullptr;
+    if (shrunk_dc) gdi.release_dc(zero, shrunk_dc);
+    bool zero_composited = false;
+    for (const auto& snap : wm.get_visible_windows_in_z_order()) zero_composited |= (snap.hwnd == zero);
+    ok &= !zero_composited;
+
+    // Only CW_USEDEFAULT selects desktop dimensions, including in CREATESTRUCTW.
+    g_create_cx = g_create_cy = -1;
+    const uint64_t dflt = wm.create_window_ex_w(
+        0, u"ZeroCreateProbe", u"DefaultSized", 0, kCwUsedDefault, kCwUsedDefault,
+        kCwUsedDefault, kCwUsedDefault, 0);
+    ok &= dflt != 0 && g_create_cx == 1600 && g_create_cy == 1000;
+    ok &= wm.get_window_rect(dflt, &wr) && wr.left == 0 && wr.top == 0 && wr.right == 1600 && wr.bottom == 1000;
+    ok &= wm.get_client_rect(dflt, &cr) && cr.right == 1600 && cr.bottom == 1000;
+    wm.destroy_window(zero);
+    wm.destroy_window(dflt);
+    gdi.reset_for_tests();
+    wm.reset_for_tests();
+    std::printf("[ZERO-WINDOW] explicit_0x0_keep_client_dc_no_dib_cw_default=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
+struct TestNcCalcSizeParams {
+    WinRect rgrc[3];
+    uint64_t lppos;
+};
+
+int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+        auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+        params->rgrc[0].left += 10;
+        params->rgrc[0].top += 20;
+        params->rgrc[0].right -= 8;
+        params->rgrc[0].bottom -= 6;
+        return 0;
+    }
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
+int64_t gdi_clip_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+        auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+        params->rgrc[0].left += 8;
+        params->rgrc[0].top += 6;
+        params->rgrc[0].right -= 5;
+        params->rgrc[0].bottom -= 4;
+        return 0;
+    }
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
+bool test_hit_testing_and_screen_rect_contracts() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+    wm.register_class_w(u"ContractInsetParent", wm.register_native_wndproc(&inset_client_wndproc));
+    wm.register_class_w(u"ContractPlainChild", kHleDefWindowProcRip);
+    const uint64_t parent = wm.create_window_ex_w(
+        0, u"ContractInsetParent", u"Parent", 0x10000000u, 100, 100, 300, 200, 0);
+    WinRect cb{};
+    bool ok = parent != 0 && wm.get_client_bounds(parent, &cb) &&
+              cb.left == 10 && cb.top == 20 && cb.right == 292 && cb.bottom == 194;
+    // Screen origin: parent(100,100) + client inset(10,20) + child(20,30).
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"Child", 0x50000000u, 20, 30, 80, 60, parent);
+    const uint64_t grandchild = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"Grandchild", 0x50000000u, 5, 5, 20, 20, child);
+    WinRect r{}, local{};
+    ok &= child != 0 && grandchild != 0;
+    ok &= wm.get_window_rect(child, &r) && r.left == 130 && r.top == 150 && r.right == 210 && r.bottom == 210;
+    ok &= wm.get_window_rect_local(child, &local) && local.left == 20 && local.top == 30 &&
+          local.right == 100 && local.bottom == 90;
+    ok &= wm.get_window_rect(grandchild, &r) && r.left == 135 && r.top == 155 && r.right == 155 && r.bottom == 175;
+    int32_t sx = 0, sy = 0, cx = 0, cy = 0;
+    ok &= wm.client_to_screen_coords(grandchild, 1, 1, &sx, &sy) && sx == 136 && sy == 156;
+    ok &= wm.screen_to_client_coords(grandchild, 136, 156, &cx, &cy) && cx == 1 && cy == 1;
+    ok &= wm.client_to_screen_coords(parent, 25, 35, &sx, &sy) && sx == 135 && sy == 155;
+
+    // ChildWindowFromPointEx checks only direct children and honors each flag.
+    ok &= wm.child_window_from_point_ex(parent, 25, 35, kCwpAll) == child; // not grandchild
+    ok &= wm.child_window_from_point_ex(parent, 60, 60, kCwpAll) == child;
+    ok &= wm.child_window_from_point_ex(parent, 1, 1, kCwpAll) == 0;
+    const uint64_t hidden_child = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"HiddenChild", 0x40000000u, 120, 30, 60, 60, parent);
+    ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpAll) == hidden_child;
+    ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpSkipInvisible) == 0;
+    const uint64_t disabled_child = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"DisabledChild", 0x50000000u, 120, 100, 60, 60, parent);
+    // EnableWindow returns the previous enabled state: disabling an enabled
+    // child therefore returns FALSE even though the state change succeeded.
+    ok &= !wm.enable_window(disabled_child, false);
+    ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpAll) == disabled_child;
+    ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpSkipDisabled) == 0;
+    const uint64_t transparent_child = wm.create_window_ex_w(
+        0x00000020u /*WS_EX_TRANSPARENT*/, u"ContractPlainChild", u"TransparentChild",
+        0x50000000u, 200, 120, 60, 40, parent);
+    ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpAll) == transparent_child;
+    ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpSkipTransparent) == 0;
+    // A zero-sized visible sibling is never returned.
+    const uint64_t empty_child = wm.create_window_ex_w(
+        0, u"ContractPlainChild", u"EmptyChild", 0x50000000u, 0, 0, 0, 0, parent);
+    ok &= wm.child_window_from_point_ex(parent, 0, 0, kCwpAll) == 0;
+
+    // WindowFromPoint ignores capture, returns the true deepest topmost child,
+    // and reports visible disabled windows. hit_test_window still honors capture.
+    ok &= wm.window_from_point(140, 160) == grandchild;
+    ok &= wm.set_capture(empty_child) == 0;
+    ok &= wm.window_from_point(140, 160) == grandchild;
+    ok &= wm.hit_test_window(140, 160) == empty_child;
+    wm.release_capture();
+    ok &= wm.window_from_point(240, 230) == disabled_child;
+    ok &= wm.hit_test_window(240, 230) == parent;
+    // Zero-sized windows are absent from snapshots and therefore never composited.
+    bool saw_empty = false;
+    for (const auto& snap : wm.get_visible_windows_in_z_order()) saw_empty |= (snap.hwnd == empty_child);
+    ok &= !saw_empty;
+
+    if (!ok) {
+        WinRect dr{}, dl{};
+        wm.get_client_bounds(parent, &cb);
+        wm.get_window_rect(grandchild, &dr);
+        wm.get_window_rect_local(child, &dl);
+        int32_t dsx = 0, dsy = 0, scx = 0, scy = 0, psx = 0, psy = 0;
+        const bool conv_g = wm.client_to_screen_coords(grandchild, 1, 1, &dsx, &dsy);
+        const bool conv_s = wm.screen_to_client_coords(grandchild, 136, 156, &scx, &scy);
+        const bool conv_p = wm.client_to_screen_coords(parent, 25, 35, &psx, &psy);
+        bool cap_hit = false;
+        if (wm.set_capture(empty_child) == 0) {
+            cap_hit = wm.hit_test_window(140, 160) == empty_child;
+            wm.release_capture();
+        }
+        bool saw_empty_now = false;
+        for (const auto& snap : wm.get_visible_windows_in_z_order()) saw_empty_now |= (snap.hwnd == empty_child);
+        std::printf("[HIT-RECT-DIAG] parent=%llx child=%llx gc=%llx cb=%d,%d,%d,%d gc_rect=%d,%d,%d,%d child_local=%d,%d,%d,%d "
+                    "cwp=%llx/%llx/%llx/%llx/%llx/%llx/%llx/%llx cwp60=%llx wfp=%llx/%llx/%llx/%llx h=%llx/%llx cap=%llx caphit=%d sawempty=%d conv=%d:%d,%d/%d:%d,%d/%d:%d,%d\n",
+                    static_cast<unsigned long long>(parent), static_cast<unsigned long long>(child),
+                    static_cast<unsigned long long>(grandchild), cb.left, cb.top, cb.right, cb.bottom,
+                    dr.left, dr.top, dr.right, dr.bottom, dl.left, dl.top, dl.right, dl.bottom,
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 25, 35, kCwpAll)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 130, 40, kCwpAll)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 130, 40, kCwpSkipInvisible)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 130, 110, kCwpAll)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 130, 110, kCwpSkipDisabled)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 210, 130, kCwpAll)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 210, 130, kCwpSkipTransparent)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 0, 0, kCwpAll)),
+                    static_cast<unsigned long long>(wm.child_window_from_point_ex(parent, 60, 60, kCwpAll)),
+                    static_cast<unsigned long long>(wm.window_from_point(140, 160)),
+                    static_cast<unsigned long long>(wm.window_from_point(240, 230)),
+                    static_cast<unsigned long long>(wm.window_from_point(1, 1)),
+                    static_cast<unsigned long long>(wm.window_from_point(400, 300)),
+                    static_cast<unsigned long long>(wm.hit_test_window(240, 230)),
+                    static_cast<unsigned long long>(wm.hit_test_window(1, 1)),
+                    static_cast<unsigned long long>(wm.get_capture()),
+                    cap_hit ? 1 : 0, saw_empty_now ? 1 : 0,
+                    conv_g ? 1 : 0, dsx, dsy, conv_s ? 1 : 0, scx, scy, conv_p ? 1 : 0, psx, psy);
+    }
+    wm.destroy_window(parent);
+    wm.reset_for_tests();
+    std::printf("[HIT-RECT] child_screen_rect_direct_child_flags_capture_disabled=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
+bool test_gdi_dc_clip_all_primitives() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& gdi = GdiManager::instance();
+    wm.reset_for_tests();
+    gdi.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+    wm.register_class_w(u"GdiClipWindow", wm.register_native_wndproc(&gdi_clip_wndproc));
+    constexpr int32_t kW = 48, kH = 40;
+    constexpr int32_t kClipL = 8, kClipT = 6, kClipR = 43, kClipB = 36;
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"GdiClipWindow", u"Clip", 0x10000000u, 100, 200, kW, kH, 0);
+    WinRect client{};
+    bool ok = hwnd != 0 && wm.get_client_bounds(hwnd, &client) &&
+              client.left == kClipL && client.top == kClipT && client.right == kClipR && client.bottom == kClipB;
+    const uint64_t hdc_win = gdi.get_window_dc(hwnd);
+    const uint64_t hdc_client = gdi.get_dc(hwnd);
+    auto surface = gdi.find_window_surface(hwnd);
+    ok &= hdc_win != 0 && hdc_client != 0 && surface && surface->width == kW && surface->height == kH &&
+          surface->stride_bytes == kW * 4 && surface->topdown_pixels();
+    if (!ok) {
+        std::printf("[GDI-CLIP-DIAG] hwnd=0x%llx client=%d,%d,%d,%d hdc_win=0x%llx hdc_client=0x%llx surface=%p\n",
+                    static_cast<unsigned long long>(hwnd), client.left, client.top, client.right, client.bottom,
+                    static_cast<unsigned long long>(hdc_win), static_cast<unsigned long long>(hdc_client),
+                    static_cast<void*>(surface.get()));
+        return false;
+    }
+    const uint8_t* base = surface->topdown_pixels();
+    auto px = [&](int32_t x, int32_t y) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, base + static_cast<size_t>(y) * surface->stride_bytes + static_cast<size_t>(x) * 4u, 4);
+        return v;
+    };
+    auto inside_clip = [&](int32_t x, int32_t y) {
+        return x >= kClipL && x < kClipR && y >= kClipT && y < kClipB;
+    };
+    constexpr uint32_t kBgRef = 0x00112233u;
+    const uint32_t bg = colorref_to_bgra(kBgRef);
+    const uint64_t bg_brush = gdi.create_solid_brush(kBgRef);
+    const uint32_t red = colorref_to_bgra(0x000000FFu);
+    const uint32_t green = colorref_to_bgra(0x0000FF00u);
+    const uint32_t blue = colorref_to_bgra(0x00FF0000u);
+    const uint32_t magenta = colorref_to_bgra(0x00FF00FFu);
+    const uint64_t red_brush = gdi.create_solid_brush(0x000000FFu);
+    const uint64_t green_brush = gdi.create_solid_brush(0x0000FF00u);
+    const uint64_t magenta_brush = gdi.create_solid_brush(0x00FF00FFu);
+    const uint64_t blue_pen = gdi.create_pen(0, 1, 0x00FF0000u);
+    const uint64_t red_pen = gdi.create_pen(0, 1, 0x000000FFu);
+    auto reset_bg = [&]() { gdi.fill_rect(hdc_win, WinRect{0, 0, kW, kH}, bg_brush); };
+    auto only_clip_changed = [&](uint32_t expected_inside_color) {
+        bool good = true;
+        for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+            const uint32_t v = px(x, y);
+            if (!inside_clip(x, y)) good &= (v == bg);
+            else if (expected_inside_color && v != bg) good &= (v == expected_inside_color);
+        }
+        return good;
+    };
+    int failed_stage = 0;
+    auto stage = [&](int n) { if (!ok && failed_stage == 0) failed_stage = n; };
+
+    // GetDC excludes the non-client inset; FillRect through it cannot spill out.
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, red_brush);
+    ok &= only_clip_changed(red) && px(8, 6) == red && px(42, 35) == red;
+    stage(1);
+
+    // Rectangle: border and interior both obey the same clip.
+    reset_bg();
+    gdi.select_object(hdc_client, green_brush);
+    gdi.select_object(hdc_client, blue_pen);
+    ok &= gdi.rectangle(hdc_client, -4, -4, 30, 26);
+    ok &= px(10, 10) == green && px(37, 10) == blue && px(10, 31) == blue;
+    ok &= px(7, 10) == bg && px(42, 10) == bg && px(10, 4) == bg && px(10, 34) == bg;
+    ok &= only_clip_changed(0);
+    stage(2);
+
+    // LineTo: the Bresenham trace is clipped even when both endpoints lie over
+    // the frame/outside the DC's bounds.
+    reset_bg();
+    gdi.select_object(hdc_client, red_pen);
+    ok &= gdi.move_to_ex(hdc_client, -5, 10) && gdi.line_to(hdc_client, 25, 10);
+    ok &= px(7, 16) == bg && px(8, 16) == red && px(32, 16) == red && px(33, 16) == bg && px(10, 10) == bg;
+    ok &= only_clip_changed(0);
+    stage(3);
+
+    // BitBlt destination clipping via a memory DC source.
+    reset_bg();
+    BitmapInfoHeader src_bmi{};
+    src_bmi.biSize = sizeof(src_bmi);
+    src_bmi.biWidth = 16;
+    src_bmi.biHeight = -16;
+    src_bmi.biPlanes = 1;
+    src_bmi.biBitCount = 32;
+    uint64_t src_bits = 0;
+    const uint64_t src_bmp = gdi.create_dib_section(src_bmi, &src_bits);
+    const uint64_t src_dc = gdi.create_compatible_dc();
+    ok &= src_bmp != 0 && src_dc != 0 && gdi.select_object(src_dc, src_bmp) != 0;
+    gdi.fill_rect(src_dc, WinRect{0, 0, 16, 16}, magenta_brush);
+    ok &= gdi.bit_blt(hdc_client, -4, -2, 16, 16, src_dc, 0, 0, kRopSrcCopy);
+    ok &= px(7, 8) == bg && px(8, 6) == magenta && px(19, 19) == magenta &&
+          px(20, 8) == bg && px(10, 5) == bg;
+    ok &= only_clip_changed(0);
+    stage(4);
+    gdi.delete_dc(src_dc);
+    gdi.delete_object(src_bmp);
+
+    // SetDIBitsToDevice destination clipping with 32bpp top-down source.
+    reset_bg();
+    std::vector<uint32_t> raw_dib(8 * 8, 0xFFFFFF00u); // BGRA yellow
+    BitmapInfoHeader raw_bmi{};
+    raw_bmi.biSize = sizeof(raw_bmi);
+    raw_bmi.biWidth = 8;
+    raw_bmi.biHeight = -8;
+    raw_bmi.biPlanes = 1;
+    raw_bmi.biBitCount = 32;
+    ok &= gdi.set_dibits_to_device(hdc_client, -3, -2, 8, 8, 0, 0, 0, 8,
+                                   raw_dib.data(), &raw_bmi) > 0;
+    ok &= px(7, 8) == bg && px(8, 6) == 0xFFFFFF00u && px(12, 11) == 0xFFFFFF00u &&
+          px(13, 8) == bg && px(11, 5) == bg;
+    ok &= only_clip_changed(0);
+    stage(5);
+
+    // ExtTextOutW: compare an unclipped DrawText-style placement with the same
+    // absolute glyph origin through the clipped client DC.
+    const uint64_t font = gdi.create_font_w(16, 400, false, u"Tahoma");
+    ok &= font != 0;
+    gdi.select_object(hdc_win, font);
+    gdi.select_object(hdc_client, font);
+    gdi.set_text_color(hdc_win, 0x000000FFu);
+    gdi.set_text_color(hdc_client, 0x000000FFu);
+    const char16_t text[] = u"HHHH";
+    reset_bg();
+    ok &= gdi.ext_text_out_w(hdc_win, 4, 0, text, 4, nullptr);
+    std::vector<uint8_t> expected(kW * kH, 0);
+    bool unclipped_spills = false;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        expected[static_cast<size_t>(y) * kW + x] = (px(x, y) != bg) ? 1u : 0u;
+        if (expected[static_cast<size_t>(y) * kW + x] && !inside_clip(x, y)) unclipped_spills = true;
+    }
+    ok &= unclipped_spills;
+    reset_bg();
+    ok &= gdi.ext_text_out_w(hdc_client, -4, -6, text, 4, nullptr);
+    bool text_correct = true, text_saw_draw = false;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        const bool drawn = px(x, y) != bg;
+        if (drawn) text_saw_draw = true;
+        text_correct &= (drawn == (inside_clip(x, y) && expected[static_cast<size_t>(y) * kW + x] != 0));
+    }
+    ok &= text_correct && text_saw_draw;
+    stage(6);
+
+    gdi.release_dc(hwnd, hdc_client);
+    gdi.release_dc(hwnd, hdc_win);
+    wm.destroy_window(hwnd);
+    gdi.reset_for_tests();
+    wm.reset_for_tests();
+    if (failed_stage != 0) std::printf("[GDI-CLIP-FAIL] stage=%d\n", failed_stage);
+    std::printf("[GDI-CLIP] fill_rect_rectangle_line_bitblt_setdibits_text=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
+// ============================================================================
 // WP2.2: GDI CPU Raster, Zero-TBI Top-Down / Bottom-Up DIB, SaveDC, XOR BitBlt
 // ============================================================================
 bool test_wp22_gdi() {
@@ -618,9 +1079,13 @@ int main() {
     if (!test_guest_heap_recycling()) fail_mask |= (1u << 4);
     if (!wp21::run()) fail_mask |= (1u << 0);
     if (!test_enable_window_semantics()) fail_mask |= (1u << 5);
+    if (!test_queue_synchronized_pointer_button_state()) fail_mask |= (1u << 6);
+    if (!test_zero_size_window_contracts()) fail_mask |= (1u << 7);
+    if (!test_hit_testing_and_screen_rect_contracts()) fail_mask |= (1u << 8);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);
     if (!test_wp23_fonts()) fail_mask |= (1u << 2);
+    if (!test_gdi_dc_clip_all_primitives()) fail_mask |= (1u << 9);
     if (!wp24::run()) fail_mask |= (1u << 3);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
-    return static_cast<int>(fail_mask);
+    return fail_mask ? 1 : 0;
 }
