@@ -31,6 +31,7 @@ import android.widget.Toast
 import org.ra3native.R
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * WP2.5 / P4 End-to-End Interactive Route-B desktop host Activity shell (`jp.systemax.painttool.sai2`).
@@ -75,7 +76,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
     private lateinit var sai2InstallDir: File
-    private var pendingHostDialogRequestId: Long = 0L
+    private val pendingHostDialogRequestId = AtomicLong(0L)
 
     private val frameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -91,11 +92,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             if (isSave) {
                 // Never reconnect real Save As to the removed demo snapshot path.
                 RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
+            } else if (!pendingHostDialogRequestId.compareAndSet(0L, requestId)) {
+                // One Open request is already waiting on the UI picker; never
+                // overwrite its id or block this second Guest waiter.
+                RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
             } else {
-                pendingHostDialogRequestId = requestId
                 safDialogBridge.launchOpenDialog { winPath ->
                     // Empty string = user cancelled; non-empty = staged S:\saf path.
-                    if (pendingHostDialogRequestId == requestId) pendingHostDialogRequestId = 0L
+                    pendingHostDialogRequestId.compareAndSet(requestId, 0L)
                     RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, winPath ?: "")
                 }
             }
@@ -761,9 +765,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         // Drop the Activity-bound lambda and release any Guest Open request that
         // was waiting on its picker, so the runtime never holds a dead Activity.
         RecompNativeBridge.hostDialogHandler = null
-        if (pendingHostDialogRequestId != 0L) {
-            RecompNativeBridge.nativeCompleteHostDialogRequest(pendingHostDialogRequestId, "")
-            pendingHostDialogRequestId = 0L
+        val pending = pendingHostDialogRequestId.getAndSet(0L)
+        if (pending != 0L) {
+            RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")
         }
         super.onDestroy()
     }

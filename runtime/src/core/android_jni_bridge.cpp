@@ -449,7 +449,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
         static_cast<float>(width),
-        static_cast<float>(height - recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale),
+        static_cast<float>(std::max<int32_t>(
+            1, height - recomp::os::kSai2HostMenuBarLogicalHeight * s.guest_scale)),
         static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
     draw_workspace_background_locked(s);

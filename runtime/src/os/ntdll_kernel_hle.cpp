@@ -1179,18 +1179,19 @@ bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* i
         put32(desc, 32u, 0u);         // RawPropertiesLength
         const uint32_t need = static_cast<uint32_t>(desc.size());
         put32(desc, 4u, need);        // STORAGE_DEVICE_DESCRIPTOR.Size
-        if (out_buf && out_sz >= 8u) {
-            // Two-stage callers may provide only STORAGE_DESCRIPTOR_HEADER.
-            std::memcpy(out_buf, desc.data(), 8u);
-        }
-        if (out_sz < need) {
+        if (!out_buf || out_sz < 8u) {
             if (out_returned) *out_returned = need;
             hle_SetLastError(122u /*ERROR_INSUFFICIENT_BUFFER*/);
             return false;
         }
-        if (!out_buf) {
-            hle_SetLastError(kErrorNotSupported);
-            return false;
+        // A valid 8-byte STORAGE_DESCRIPTOR_HEADER probe succeeds with exactly
+        // those bytes written. Larger-but-still-short buffers receive the same
+        // header and a successful return with returned length 8.
+        std::memcpy(out_buf, desc.data(), 8u);
+        if (out_sz < need) {
+            if (out_returned) *out_returned = 8u;
+            hle_SetLastError(kErrorSuccess);
+            return true;
         }
         std::memcpy(out_buf, desc.data(), need);
         if (out_returned) *out_returned = need;

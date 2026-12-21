@@ -2341,19 +2341,34 @@ constexpr uint32_t kMimStyle = 0x00000010u;
 std::atomic<uint64_t> g_host_main_hwnd{0};
 std::atomic<uint64_t> g_host_menu_root{0};
 
-MenuItemState* find_menu_item(MenuState& menu, uint32_t item, bool by_position) {
-    if (by_position) return item < menu.items.size() ? &menu.items[item] : nullptr;
-    for (auto& mi : menu.items) {
-        if (mi.wID == item) return &mi;
+struct MenuItemRef {
+    MenuState* owner = nullptr;
+    size_t index = 0;
+};
+
+MenuItemRef find_menu_item_ref(MenuState& menu, uint32_t item, bool by_position, unsigned depth = 0) {
+    if (depth >= 32u) return {}; // defensive limit for malformed/cyclic submenu handles
+    if (by_position) {
+        return item < menu.items.size() ? MenuItemRef{&menu, item} : MenuItemRef{};
+    }
+    for (size_t i = 0; i < menu.items.size(); ++i) {
+        if (menu.items[i].wID == item) return MenuItemRef{&menu, i};
     }
     // MF_BYCOMMAND searches the menu and its descendant popup items.
-    for (auto& mi : menu.items) {
-        if (!mi.hSubMenu) continue;
-        auto sub = u32_aux().menus.find(mi.hSubMenu);
-        if (sub == u32_aux().menus.end()) continue;
-        if (MenuItemState* found = find_menu_item(sub->second, item, false)) return found;
+    for (size_t i = 0; i < menu.items.size(); ++i) {
+        const uint64_t sub = menu.items[i].hSubMenu;
+        if (!sub) continue;
+        auto sit = u32_aux().menus.find(sub);
+        if (sit == u32_aux().menus.end()) continue;
+        MenuItemRef found = find_menu_item_ref(sit->second, item, false, depth + 1u);
+        if (found.owner) return found;
     }
-    return nullptr;
+    return {};
+}
+
+MenuItemState* find_menu_item(MenuState& menu, uint32_t item, bool by_position) {
+    MenuItemRef ref = find_menu_item_ref(menu, item, by_position);
+    return ref.owner ? &ref.owner->items[ref.index] : nullptr;
 }
 
 void copy_menu_text_out(MenuItemInfoW64& out, const std::u16string& text) {
@@ -2402,7 +2417,10 @@ void u32_CreatePopupMenu(CPUContext* c) {
 void u32_DestroyMenu(CPUContext* c) {
     note_api(1, "user32!DestroyMenu");
     std::lock_guard<std::mutex> lk(u32_aux().mu);
-    u32_aux().menus.erase(a1(c));
+    const uint64_t h = a1(c);
+    u32_aux().menus.erase(h);
+    uint64_t expected = h;
+    g_host_menu_root.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
     c->gpr[0] = 1ULL;
 }
 void u32_GetMenuItemCount(CPUContext* c) {
@@ -2486,9 +2504,11 @@ void u32_DeleteMenu(CPUContext* c) {
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto it = u32_aux().menus.find(a1(c));
     if (it == u32_aux().menus.end()) { c->gpr[0] = 0ULL; return; }
-    auto& items = it->second.items;
-    MenuItemState* mi = find_menu_item(it->second, static_cast<uint32_t>(a2(c)), (static_cast<uint32_t>(a3(c)) & kMfByPosition) != 0);
-    if (mi) items.erase(items.begin() + (mi - items.data()));
+    MenuItemRef ref = find_menu_item_ref(it->second, static_cast<uint32_t>(a2(c)),
+                                         (static_cast<uint32_t>(a3(c)) & kMfByPosition) != 0);
+    if (!ref.owner) { c->gpr[0] = 0ULL; return; }
+    auto& owner_items = ref.owner->items;
+    owner_items.erase(owner_items.begin() + static_cast<std::ptrdiff_t>(ref.index));
     c->gpr[0] = 1ULL;
 }
 
@@ -3916,6 +3936,9 @@ void sh32_SHGetDataFromIDListW(CPUContext* c) {
     const std::string parent = slash == std::string::npos ? host : host.substr(0, slash);
     const std::string host_leaf = slash == std::string::npos ? host : host.substr(slash + 1);
     find_mgr().fill_find_data(parent, host_leaf, out);
+    // For a drive-root PIDL the host directory basename is an internal
+    // implementation detail; expose the Guest path/leaf instead.
+    if (leaf.empty()) copy_u16_to_guest(out->cFileName, 260u, target);
     c->gpr[0] = 0ULL;
 }
 
