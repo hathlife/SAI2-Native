@@ -24,7 +24,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
-import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -64,16 +63,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     private var hostSurfaceView: SurfaceView? = null
     private var statusTextView: TextView? = null
-    private var eraserBtn: Button? = null
     private var localeBtn: Button? = null
     private var activeInputConnection: Win32InputConnection? = null
     private val presentScheduled = AtomicBoolean(false)
     private val surfaceReady = AtomicBoolean(false)
 
-    private var activeColorArgb: Int = 0xFF1F242D.toInt()
-    private var eraserEnabled: Boolean = false
     private var latestImeText: String = ""
-    private var latestSafLabel: String = ""
     private var sai2LoadedSummary: String = ""
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
@@ -227,9 +222,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         sv.requestFocus()
         refreshStatusStrip()
 
-        if (intent?.getBooleanExtra("auto_boot_sai2", false) == true) {
-            root.postDelayed({ triggerRealSai2Boot() }, 300L)
-        }
+        updateBootSai2Button()
+        scheduleBootTelemetryPoll()
+        // The recompiled SAI2 desktop is the application's only canvas. Enter
+        // it immediately after the presentation surface has been attached;
+        // no intent extra is required to reach the real application.
+        root.postDelayed({ triggerRealSai2Boot() }, 100L)
     }
 
     private fun ensureWindowsSandboxDirs(cRoot: File) {
@@ -364,26 +362,66 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             res.startsWith("sai2=UNCAUGHT") || res.startsWith("sai2=STD_EX") || res.startsWith("sai2=UNKNOWN")
         ) {
             // PE .data/.bss globals are single-shot per process; restart into a clean process and auto-boot!
-            Toast.makeText(this, "Restarting SAI2 ($res)...", Toast.LENGTH_SHORT).show()
-            val relaunch = Intent(this, RecompGameActivity::class.java).apply {
-                putExtra("auto_boot_sai2", true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-            }
-            startActivity(relaunch)
-            finish()
-            Runtime.getRuntime().exit(0)
+            relaunchSai2InFreshProcess("Restarting SAI2 ($res)...")
             return
         }
         sai2Booted = true
+        updateBootSai2Button()
         Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
         refreshStatusStrip()
-        scheduleBootTelemetryPoll()
+    }
+
+    private fun relaunchSai2InFreshProcess(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        // Compressed guest globals and the native SAI boot state are single-shot
+        // per process. Start a fresh Activity before retiring this process so
+        // the replacement process automatically enters SAI2's main window.
+        val relaunch = Intent(this, RecompGameActivity::class.java).apply {
+            putExtra("auto_boot_sai2", true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        startActivity(relaunch)
+        finish()
+        Runtime.getRuntime().exit(0)
+    }
+
+    private fun onBootSai2Button() {
+        if (!RecompNativeBridge.loaded) return
+        if (RecompNativeBridge.nativeGetSai2LifecycleState() == 0) {
+            triggerRealSai2Boot()
+        } else {
+            relaunchSai2InFreshProcess("Restarting SAI2...")
+        }
+    }
+
+    private fun updateBootSai2Button() {
+        val button = bootSai2Btn ?: return
+        if (!RecompNativeBridge.loaded) {
+            button.text = hudContext.getString(R.string.recomp_hud_boot_sai2)
+            button.isEnabled = false
+            return
+        }
+        val state = RecompNativeBridge.nativeGetSai2LifecycleState()
+        // 0 = loaded/not started, 1 = running, 2 = clean user exit
+        // (native SFL red close button or File -> Exit), 3 = failed/abnormal.
+        // Both running and abnormal sessions use a clean-process restart;
+        // only the native user-exit path returns to the initial Start label.
+        val restart = state == 1 || state == 3
+        button.text = hudContext.getString(
+            if (restart) R.string.recomp_hud_restart_sai2 else R.string.recomp_hud_boot_sai2,
+        )
+        button.isEnabled = true
     }
 
     private fun scheduleBootTelemetryPoll() {
         val sv = hostSurfaceView ?: return
         sv.postDelayed({
-            if (!isFinishing && !isDestroyed && sai2Booted) {
+            if (!isFinishing && !isDestroyed) {
+                if (RecompNativeBridge.loaded) {
+                    val state = RecompNativeBridge.nativeGetSai2LifecycleState()
+                    sai2Booted = state == 1 || state == 3
+                }
+                updateBootSai2Button()
                 requestPresentFrame()
                 refreshStatusStrip()
                 scheduleBootTelemetryPoll()
@@ -418,36 +456,6 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun makeSwatchButton(colorArgb: Int): View {
-        return View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(colorArgb)
-                cornerRadius = dp(14).toFloat()
-                setStroke(dp(2), Color.WHITE)
-            }
-            val lp = LinearLayout.LayoutParams(dp(28), dp(28))
-            lp.setMargins(dp(4), 0, dp(4), 0)
-            lp.gravity = Gravity.CENTER_VERTICAL
-            layoutParams = lp
-            setOnClickListener {
-                activeColorArgb = colorArgb
-                eraserEnabled = false
-                updateEraserStyle()
-                if (RecompNativeBridge.loaded) {
-                    RecompNativeBridge.nativeSetBrush(activeColorArgb, 8f, false)
-                }
-            }
-        }
-    }
-
-    private fun updateEraserStyle() {
-        val btn = eraserBtn ?: return
-        btn.background = GradientDrawable().apply {
-            setColor(if (eraserEnabled) Color.parseColor("#D97706") else Color.parseColor("#3B404C"))
-            cornerRadius = dp(6).toFloat()
-        }
-    }
-
     private fun buildTopToolbar(): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -462,71 +470,6 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             setPadding(dp(4), 0, dp(10), 0)
         }
         row.addView(title)
-
-        // Color swatches (Ink, Crimson, Cobalt, Emerald)
-        row.addView(makeSwatchButton(0xFF1F242D.toInt()))
-        row.addView(makeSwatchButton(0xFFD93848.toInt()))
-        row.addView(makeSwatchButton(0xFF2563EB.toInt()))
-        row.addView(makeSwatchButton(0xFF059669.toInt()))
-
-        val erBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_eraser), "#3B404C") {
-            eraserEnabled = !eraserEnabled
-            updateEraserStyle()
-            if (RecompNativeBridge.loaded) {
-                RecompNativeBridge.nativeSetBrush(activeColorArgb, 8f, eraserEnabled)
-            }
-        }
-        eraserBtn = erBtn
-        row.addView(erBtn)
-
-        row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_clear), "#3B404C") {
-                if (RecompNativeBridge.loaded) {
-                    RecompNativeBridge.nativeClearCanvas()
-                    requestPresentFrame()
-                    refreshStatusStrip()
-                }
-            },
-        )
-
-        row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_ime), "#3B404C") {
-                val sv = hostSurfaceView ?: return@makeHudButton
-                sv.requestFocus()
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(sv, InputMethodManager.SHOW_IMPLICIT)
-            },
-        )
-
-        row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_open), "#2E4A62") {
-                safDialogBridge.launchOpenDialog { winPath ->
-                    if (winPath != null) {
-                        latestSafLabel = winPath
-                        requestPresentFrame()
-                        refreshStatusStrip()
-                        Toast.makeText(
-                            this,
-                            hudContext.getString(R.string.recomp_toast_opened, winPath),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                }
-            },
-        )
-
-        // NTV1 is only a raw BGRA demo snapshot, not a SAI project format.
-        // Never expose the legacy Save entry while real .sai2 files may be open:
-        // Save As from real SAI goes through its own File menu / SAF document
-        // picker. Keep the control visible but inert as an explicit affordance.
-        row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_save), "#2E4A62") {}
-                .apply {
-                    isEnabled = false
-                    alpha = 0.4f
-                    contentDescription = "Demo snapshot save disabled (use SAI's File menu)"
-                },
-        )
 
         val locBtn = makeHudButton(
             hudContext.getString(R.string.recomp_hud_locale, localeController.resolveEffectiveLocale().tag.uppercase()),
@@ -544,7 +487,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         )
 
         val bootBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_boot_sai2), "#B45309") {
-            triggerRealSai2Boot()
+            onBootSai2Button()
         }
         bootSai2Btn = bootBtn
         row.addView(bootBtn)
@@ -635,9 +578,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             } else {
                 "runtime=unloaded"
             }
-            val safPart = if (latestSafLabel.isNotEmpty()) " | SAF=$latestSafLabel" else ""
             val imePart = if (latestImeText.isNotEmpty()) " | IME=$latestImeText" else ""
-            tv.text = "$base$safPart$imePart"
+            tv.text = "$base$imePart"
         }
     }
 

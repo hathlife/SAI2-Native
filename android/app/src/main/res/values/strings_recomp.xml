@@ -9,6 +9,7 @@
     <string name="recomp_hud_locale">Lang: %1$s</string>
     <string name="recomp_hud_diag">Diag</string>
     <string name="recomp_hud_boot_sai2">Boot SAI2</string>
+    <string name="recomp_hud_restart_sai2">Restart SAI2</string>
     <string name="recomp_hud_add_cert">Add Certificate</string>
     <string name="recomp_diag_title">SAI2-Native Runtime Diagnostics</string>
     <string name="recomp_dialog_ok">OK</string>

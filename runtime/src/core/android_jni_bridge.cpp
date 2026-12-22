@@ -382,15 +382,9 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
         recomp::eh::install_hardware_fault_handlers();
         recomp::gui::FontRegistry::instance().scan_system_fonts();
 
-        recomp::gui::WindowManager::instance().register_class_w(u"SAI2HostCanvas", 0);
-        s.hwnd = recomp::gui::WindowManager::instance().create_window_ex_w(
-            0, u"SAI2HostCanvas", u"PaintTool SAI Ver.2", 0, 0, 0, 1280, 800, 0);
-
-        recomp::wintab::LogContextW lc{};
-        lc.lcOptions = recomp::wintab::kCxoSystem | recomp::wintab::kCxoPen | recomp::wintab::kCxoMessages;
-        lc.lcPktData = recomp::wintab::kSupportedPktData;
-        lc.lcPktRate = 240;
-        s.wt_hctx = recomp::wintab::WinTabManager::instance().wt_open_w(s.hwnd, 1u, &lc, true);
+        // There is no synthetic shell canvas. The Activity launches the real
+        // SAI2 entry immediately; until its first frame is composited,
+        // nativePresentToSurface presents only a neutral backdrop.
         s.initialized = true;
     }
     if (!g_host_java_vm) {
@@ -497,8 +491,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
         static_cast<float>(height),
         static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
-    draw_workspace_background_locked(s);
-
     LOGI("nativeResizeCanvas: %dx%d dib_va=0x%llx (low39=%d)",
          width, height, static_cast<unsigned long long>(s.dib_va),
          ((s.dib_va >> recomp::kGuestVaBits) == 0) ? 1 : 0);
@@ -606,18 +598,15 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     }
 
     if (!composited_guest) {
-        const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(s.dib_va));
-        const int32_t cw = std::min(s.width, out_buf.width);
-        const int32_t ch = std::min(s.height, out_buf.height);
-        const size_t src_stride = static_cast<size_t>(s.width) * 4u;
-        for (int32_t y = 0; y < ch; ++y) {
-            const uint8_t* sr = src + static_cast<size_t>(y) * src_stride;
+        // Never present the old host-drawn test canvas. Before SAI2's first
+        // composited frame (and after it exits), show only a neutral backdrop.
+        for (int32_t y = 0; y < out_buf.height; ++y) {
             uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-            for (int32_t x = 0; x < cw; ++x) {
-                dr[x * 4 + 0] = sr[x * 4 + 2]; // R <- BGRA.R
-                dr[x * 4 + 1] = sr[x * 4 + 1]; // G <- BGRA.G
-                dr[x * 4 + 2] = sr[x * 4 + 0]; // B <- BGRA.B
-                dr[x * 4 + 3] = 255u;
+            for (int32_t x = 0; x < out_buf.width; ++x) {
+                dr[x * 4 + 0] = 0x2Bu;
+                dr[x * 4 + 1] = 0x2Eu;
+                dr[x * 4 + 2] = 0x34u;
+                dr[x * 4 + 3] = 0xFFu;
             }
         }
     }
@@ -1062,9 +1051,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         return JNI_FALSE;
     }
 
-    const bool use_eraser = s.eraser_mode || (tt == InputToolType::Eraser);
-    bool dirty = false;
-
     // WinTab packets stay in the context ring until the Guest calls
     // WTPacketsGet/WTPacket from its WT_PACKET handler. Draining here stole
     // every stroke sample before SAI could read it.
@@ -1073,47 +1059,20 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     }
 
     s.last_pressure = pressure;
-    if (s.sai2_boot_started) {
-        // Router.accept above only filters palm/session and fills WinTab.
-        // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
-        // pkt.phys_y is already expressed in the Guest viewport space.
-        const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
-        const auto dispatched = dispatcher.dispatch(pkt);
-        if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
-                                  act == InputAction::Cancel || act == InputAction::HoverEnter ||
-                                  act == InputAction::HoverExit)) {
-            LOGI("SAI2 UnifiedPointer tool=%d act=%d phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx msg=0x%x\n",
-                 tool_type, action_kind, x, y, gx, guest_y,
-                 static_cast<unsigned long long>(dispatched.hwnd), dispatched.message);
-        }
-        return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
+    if (!s.sai2_boot_started) return JNI_FALSE;
+    // Router.accept above only filters palm/session and fills WinTab.
+    // GuestPointerDispatcher is the one and only Win32 mouse dispatcher.
+    // pkt.phys_y is already expressed in the Guest viewport space.
+    const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
+    const auto dispatched = dispatcher.dispatch(pkt);
+    if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
+                              act == InputAction::Cancel || act == InputAction::HoverEnter ||
+                              act == InputAction::HoverExit)) {
+        LOGI("SAI2 UnifiedPointer tool=%d act=%d phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx msg=0x%x\n",
+             tool_type, action_kind, x, y, gx, guest_y,
+             static_cast<unsigned long long>(dispatched.hwnd), dispatched.message);
     }
-    if (act == InputAction::Down) {
-        s.stroke_active = true;
-        s.prev_x = x;
-        s.prev_y = y;
-        s.strokes_drawn++;
-        stamp_dab_locked(s, x, y, pressure, use_eraser);
-        dirty = true;
-    } else if (act == InputAction::Move && s.stroke_active) {
-        for (const auto& hp : hist) {
-            draw_segment_locked(s, s.prev_x, s.prev_y, hp.phys_x, hp.phys_y, hp.pressure, use_eraser);
-            s.prev_x = hp.phys_x;
-            s.prev_y = hp.phys_y;
-        }
-        draw_segment_locked(s, s.prev_x, s.prev_y, x, y, pressure, use_eraser);
-        s.prev_x = x;
-        s.prev_y = y;
-        dirty = true;
-    } else if (act == InputAction::Up || act == InputAction::Cancel) {
-        if (s.stroke_active) {
-            draw_segment_locked(s, s.prev_x, s.prev_y, x, y, pressure, use_eraser);
-            s.stroke_active = false;
-            dirty = true;
-        }
-    }
-
-    return dirty ? JNI_TRUE : JNI_FALSE;
+    return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouseWheel(
@@ -1330,6 +1289,18 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetTelem
                       static_cast<unsigned long long>(s.present_count));
     }
     return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jint JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetSai2LifecycleState(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.sai2_loaded || !s.sai2_boot_started) return 0; // READY / first launch
+    if (s.sai2_boot_status == "RUNNING") return 1;
+    // Only SAI2's own clean termination (SFL titlebar red close or File->Exit)
+    // returns to the initial Start label. Abnormal exits keep Restart.
+    if (s.sai2_boot_status == "EXITED(0)" || s.sai2_boot_status == "RETURNED(0x0)") return 2;
+    return 3;
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfDiagnostics(

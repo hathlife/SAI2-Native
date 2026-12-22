@@ -93,12 +93,6 @@ object RecompNativeBridge {
     ): Boolean
 
     @JvmStatic
-    external fun nativeSetBrush(argbColor: Int, radiusPx: Float, eraser: Boolean)
-
-    @JvmStatic
-    external fun nativeClearCanvas()
-
-    @JvmStatic
     external fun nativeOnImeEvent(
         kind: Int,
         text: String,
@@ -140,6 +134,10 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeLaunchRealSai2Entry(crashLogPath: String): String
+
+    /** 0=loaded/not started, 1=running, 2=clean user exit, 3=abnormal exit. */
+    @JvmStatic
+    external fun nativeGetSai2LifecycleState(): Int
 
     @JvmStatic
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean

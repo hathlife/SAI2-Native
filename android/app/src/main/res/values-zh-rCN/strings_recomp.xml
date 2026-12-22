@@ -9,6 +9,7 @@
     <string name="recomp_hud_locale">语言: %1$s</string>
     <string name="recomp_hud_diag">诊断</string>
     <string name="recomp_hud_boot_sai2">启动 SAI2</string>
+    <string name="recomp_hud_restart_sai2">重启 SAI2</string>
     <string name="recomp_hud_add_cert">添加证书</string>
     <string name="recomp_diag_title">SAI2-Native 运行时诊断</string>
     <string name="recomp_dialog_ok">确定</string>
