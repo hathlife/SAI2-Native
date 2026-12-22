@@ -2242,7 +2242,12 @@ void u32_SetWindowPos(CPUContext* c) {
         }
     }
     c->gpr[0] = wm.set_window_pos(hwnd, x, y, cx, cy, flags) ? 1ULL : 0ULL;
-    if (hwnd != 0 && hwnd == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+    if (hwnd != 0 && hwnd == tel().primary_hwnd.load(std::memory_order_relaxed) &&
+        flags == 0x3fu /*NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED*/) {
+        // SAI emits this exact owner-reframe call during modal enable/disable.
+        // Do not touch caption state for ordinary layout/drag SetWindowPos:
+        // splitter drags resize recursively and need their saved maximize
+        // placement uninterrupted.
         sfl_sync_primary_caption_controls();
     }
     if (centered_floating_root) {
