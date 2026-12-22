@@ -807,8 +807,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             }
             if (pointer_id != s.nc_mouse_pointer_id) return JNI_TRUE;
             const uint64_t capture = wm.get_capture();
-            const bool captured_by_other = capture != 0 && capture != s.nc_mouse_hwnd;
-            const bool normal_mouse = captured_by_other || s.nc_client_mode;
+            // SFL's non-client button tracker calls SetCapture and then pumps
+            // ordinary mouse messages. Once the same window owns capture too,
+            // moves/up are client mouse messages even if the press began as NC.
+            const bool normal_mouse = recomp::input::nc_mouse_uses_client_delivery(capture, s.nc_client_mode);
             const uint64_t capture_target = capture != 0 ? capture : s.nc_mouse_hwnd;
                         if (act == InputAction::Move || act == InputAction::HoverMove) {
                 wm.set_cursor_pos(gx, gy_frame);

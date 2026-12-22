@@ -15,6 +15,7 @@
 
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
+#include "guest_pointer_dispatch.hpp"
 #include "guest_heap.hpp"
 #include "ime_bridge.hpp"
 #include "user32_queue.hpp"
@@ -417,6 +418,12 @@ bool test_queue_synchronized_pointer_button_state() {
     wm.dispatch_message(direct);
     const bool direct_up = !down(0x02u);
     ok &= direct_down && direct_up;
+    // SFL's own NC button tracker captures the same window before consuming
+    // ordinary client mouse moves/up. Any nonzero capture takes that path.
+    ok &= nc_mouse_uses_client_delivery(hwnd, false);
+    ok &= nc_mouse_uses_client_delivery(hwnd + 4u, false);
+    ok &= nc_mouse_uses_client_delivery(0, true);
+    ok &= !nc_mouse_uses_client_delivery(0, false);
     // A move does not change button state.
     ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
     ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);

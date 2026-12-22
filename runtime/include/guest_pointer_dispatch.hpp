@@ -6,6 +6,14 @@
 
 namespace recomp::input {
 
+// After an NC button-down the Guest may call SetCapture (SFL's owner-drawn
+// title/menu button tracker does). Captured moves and releases are delivered
+// as client mouse messages, including when the captured window is the one
+// that received the original WM_NCLBUTTONDOWN.
+inline constexpr bool nc_mouse_uses_client_delivery(uint64_t capture_hwnd, bool nc_client_mode) noexcept {
+    return capture_hwnd != 0 || nc_client_mode;
+}
+
 struct GuestPointerDispatchResult {
     bool consumed = false;
     bool posted = false;
