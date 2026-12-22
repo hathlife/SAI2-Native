@@ -189,6 +189,20 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         destroy_window(hwnd);
         return 0;
     }
+    // Real Windows sends initial WM_SIZE / WM_MOVE during CreateWindowExW after
+    // WM_CREATE so container windows (such as sflMenuWindow popups that are
+    // later positioned with SWP_NOSIZE) lay out and show their children.
+    if (wndproc_rip != 0 && wndproc_rip != kHleDefWindowProcRip &&
+        (actual_w > 0 || actual_h > 0)) {
+        WinRect client{};
+        get_client_bounds(hwnd, &client);
+        const int32_t client_w = std::max<int32_t>(0, client.right - client.left);
+        const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
+        const int64_t size_lp = static_cast<int64_t>(
+            (static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
+            static_cast<uint32_t>(client_w & 0xFFFF));
+        call_window_proc_w(wndproc_rip, hwnd, kWmSize, 0u /*SIZE_RESTORED*/, size_lp);
+    }
     // Real Windows notifies the parent after a child has been created. SFL uses
     // WM_PARENTNOTIFY to register dynamically created document/view windows and
     // to make their canvas visible. WS_EX_NOPARENTNOTIFY suppresses it.
@@ -329,6 +343,8 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         was_visible = it->second->visible;
         now_visible = (cmd_show != 0);
         it->second->visible = now_visible;
+        if (now_visible) it->second->style |= 0x10000000u /*WS_VISIBLE*/;
+        else it->second->style &= ~0x10000000u /*WS_VISIBLE*/;
         // SW_SHOWMAXIMIZED / SW_MAXIMIZE and SW_RESTORE change placement, not
         // just visibility. SAI's caption buttons call ShowWindow(SW_SHOWMAXIMIZED)
         // for a document child; maximize it inside its parent's client area.
@@ -906,8 +922,14 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             win.w = cl_w;
             win.h = cl_h;
         }
-        if (flags & kSwpShowWindow) win.visible = true;
-        if (flags & kSwpHideWindow) win.visible = false;
+        if (flags & kSwpShowWindow) {
+            win.visible = true;
+            win.style |= 0x10000000u /*WS_VISIBLE*/;
+        }
+        if (flags & kSwpHideWindow) {
+            win.visible = false;
+            win.style &= ~0x10000000u /*WS_VISIBLE*/;
+        }
         vis_changed = (win.visible != was_vis);
         if (!win.maximized && !win.minimized) {
             win.restore_x = win.x;
@@ -1273,14 +1295,21 @@ int64_t WindowManager::set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64
         prev = w.user_data;
         w.user_data = new_val;
         break;
-    case kGwlStyle:
+    case kGwlStyle: {
         prev = static_cast<int64_t>(w.style);
+        const bool was_vis = w.visible;
         w.style = static_cast<uint32_t>(new_val);
-        // Keep the placement state in sync when the Guest clears or sets the
-        // state bits directly (SFL does this while restoring a document).
+        // Keep visibility and placement state in sync when the Guest clears or
+        // sets style bits directly (SFL does this for documents and popups).
+        w.visible = (w.style & 0x10000000u /*WS_VISIBLE*/) != 0;
         w.maximized = (w.style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
         w.minimized = (w.style & 0x20000000u /*WS_MINIMIZE*/) != 0;
+        if (!was_vis && w.visible && w.w > 0 && w.h > 0) {
+            w.needs_paint = true;
+            w.dirty_rect = WinRect{0, 0, w.w, w.h};
+        }
         break;
+    }
     case kGwlExStyle:
         prev = static_cast<int64_t>(w.ex_style);
         w.ex_style = static_cast<uint32_t>(new_val);
@@ -1689,7 +1718,7 @@ void WindowManager::post_quit_message(int32_t exit_code) {
 }
 
 bool WindowManager::try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi,
-                                                  WinMsg64* out) {
+                                                  bool remove_msg, WinMsg64* out) {
     if (!out) return false;
     std::lock_guard<std::mutex> lk(mu_);
     // Priority 4a: synthesized WM_PAINT
@@ -1701,7 +1730,9 @@ bool WindowManager::try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd,
         synth.hwnd = w->hwnd;
         synth.message = kWmPaint;
         if (matches_filter(synth, f_hwnd, lo, hi)) {
-            w->needs_paint = false;
+            // Only consume on PM_REMOVE / GetMessageW; PM_NOREMOVE must not
+            // silently drop a window's pending WM_PAINT before it is dispatched.
+            if (remove_msg) w->needs_paint = false;
             *out = synth;
             return true;
         }
@@ -1716,7 +1747,9 @@ bool WindowManager::try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd,
         synth.wParam = t.timer_id;
         synth.lParam = static_cast<int64_t>(t.timer_proc_rip);
         if (matches_filter(synth, f_hwnd, lo, hi)) {
-            t.next_fire = now + std::chrono::milliseconds(t.interval_ms);
+            if (remove_msg) {
+                t.next_fire = now + std::chrono::milliseconds(t.interval_ms);
+            }
             *out = synth;
             return true;
         }

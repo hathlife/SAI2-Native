@@ -529,7 +529,7 @@ public:
                 }
             }
             // Level 4: synthesized WM_PAINT and monotonic WM_TIMER
-            if (try_synthesize_paint_or_timer(current_guest_tid(), filter_hwnd, min_msg, max_msg, out_msg)) {
+            if (try_synthesize_paint_or_timer(current_guest_tid(), filter_hwnd, min_msg, max_msg, remove_msg, out_msg)) {
                 t_last_msg_extra_info = 0;
                 return true;
             }
@@ -561,7 +561,8 @@ private:
     // thread consumes the mouse message, never when the host posts it.
     static void sync_pointer_button_key_state(uint32_t message) noexcept;
 
-    bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi, WinMsg64* out);
+    bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi,
+                                       bool remove_msg, WinMsg64* out);
     void notify_compositor_unlocked();
 
     mutable std::mutex mu_;
