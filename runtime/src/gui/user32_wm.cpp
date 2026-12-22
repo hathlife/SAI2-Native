@@ -339,7 +339,18 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
             target_y = 0;
             target_w = desktop_w_.load(std::memory_order_relaxed);
             target_h = desktop_h_.load(std::memory_order_relaxed);
-            if ((win.style & 0x40000000u /*WS_CHILD*/) != 0 && win.parent_hwnd != 0) {
+            if ((win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+                // A native maximized resizable window extends its invisible
+                // resize frame beyond the monitor, leaving the visible client
+                // edge-to-edge. SFL paints its frame inside GetWindowRect, so
+                // place that saved horizontal inset outside the screen. Child
+                // documents keep filling exactly their parent's client area.
+                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                if (frame_x > 0) {
+                    target_x = -frame_x;
+                    target_w += frame_x * 2;
+                }
+            } else if ((win.style & 0x40000000u /*WS_CHILD*/) != 0 && win.parent_hwnd != 0) {
                 auto pit = windows_.find(win.parent_hwnd);
                 if (pit != windows_.end() && pit->second) {
                     const auto& pc = pit->second->client_rect;
@@ -1014,6 +1025,18 @@ bool WindowManager::is_window_visible(uint64_t hwnd) const {
         cur = it->second->parent_hwnd;
     }
     return true;
+}
+
+void WindowManager::set_host_primary_window(uint64_t hwnd) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it != windows_.end() && it->second) it->second->host_primary = true;
+}
+
+bool WindowManager::is_host_primary_window(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    return it != windows_.end() && it->second && it->second->host_primary;
 }
 
 int64_t WindowManager::get_class_long_ptr_w(uint64_t hwnd, int32_t index) const {

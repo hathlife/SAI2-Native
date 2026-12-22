@@ -18,6 +18,7 @@
 #include "guest_path.hpp"
 #include "guest_unwind.hpp"
 #include "guest_vma.hpp"
+#include "host_presentation_policy.hpp"
 #include "hybrid_compositor.hpp"
 #include "ime_bridge.hpp"
 #include "module_manager.hpp"
@@ -102,6 +103,8 @@ struct InteractiveRuntimeState {
     int32_t caption_start_window_x = 0;
     int32_t caption_start_window_y = 0;
     int32_t caption_pointer_id = -1;
+    bool primary_chrome_suppressed = false;
+    int32_t primary_chrome_pointer_id = -1;
     bool close_armed = false;
     uint64_t close_target = 0;
     int32_t close_start_x = 0;
@@ -746,6 +749,15 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                 (static_cast<uint32_t>(gy_frame & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
         };
         if (s.nc_mouse_active) {
+            if (s.primary_chrome_suppressed) {
+                if (pointer_id != s.primary_chrome_pointer_id) return JNI_TRUE;
+                if (act == InputAction::Up || act == InputAction::Cancel) {
+                    s.primary_chrome_suppressed = false;
+                    s.primary_chrome_pointer_id = -1;
+                    s.nc_mouse_active = false;
+                }
+                return JNI_TRUE;
+            }
             if (s.close_armed) {
                 if (pointer_id != s.close_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up) {
@@ -879,6 +891,34 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     const int iconic_hit = recomp::input::iconic_main_caption_hit(
                         gx - wr.left, gy_frame - wr.top, wr.right - wr.left, wr.bottom - wr.top);
                     if (iconic_hit != 0) hit_code = iconic_hit;
+                }
+            }
+            if (wm.is_host_primary_window(nc_target)) {
+                const auto presentation = recomp::host::host_presentation_mode();
+                if (hit_code == 2 /*HTCAPTION*/ &&
+                    !recomp::host::allows_primary_caption_drag(presentation)) {
+                    if (act == InputAction::Down) {
+                        wm.request_focus_async(nc_target);
+                        s.primary_chrome_suppressed = true;
+                        s.primary_chrome_pointer_id = pointer_id;
+                        s.nc_mouse_active = true;
+                    }
+                    return JNI_TRUE;
+                }
+                if ((hit_code == 8 /*HTMINBUTTON*/ || hit_code == 9 /*HTMAXBUTTON*/) &&
+                    !recomp::host::allows_primary_caption_actions(presentation)) {
+                    // A strip reached through a pre-policy/minimized state still
+                    // keeps its restore recovery; normal primary caption actions
+                    // are not accepted by the fullscreen HUD profile.
+                    const bool iconic_restore = hit_code == 9 && (target_style & 0x20000000u) != 0;
+                    if (!iconic_restore) {
+                        if (act == InputAction::Down) {
+                            s.primary_chrome_suppressed = true;
+                            s.primary_chrome_pointer_id = pointer_id;
+                            s.nc_mouse_active = true;
+                        }
+                        return JNI_TRUE;
+                    }
                 }
             }
             if (act == InputAction::Down && (hit_code == 20 /*HTCLOSE*/ ||
@@ -1141,6 +1181,23 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnImeEve
     }
     const std::string display = s.ime_composing.empty() ? s.ime_committed : (s.ime_committed + "[" + s.ime_composing + "]");
     return env->NewStringUTF(display.c_str());
+}
+
+JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetHostPresentationMode(
+    JNIEnv*, jclass, jint mode) {
+    using recomp::host::HostPresentationMode;
+    if (mode == static_cast<jint>(HostPresentationMode::AndroidFullscreenHud)) {
+        recomp::host::set_host_presentation_mode(HostPresentationMode::AndroidFullscreenHud);
+    } else if (mode == static_cast<jint>(HostPresentationMode::NativeWindowed)) {
+        recomp::host::set_host_presentation_mode(HostPresentationMode::NativeWindowed);
+    } else {
+        LOGW("Invalid host presentation mode %d ignored", static_cast<int>(mode));
+    }
+}
+
+JNIEXPORT jint JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetHostPresentationMode(
+    JNIEnv*, jclass) {
+    return static_cast<jint>(recomp::host::host_presentation_mode());
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetLocale(

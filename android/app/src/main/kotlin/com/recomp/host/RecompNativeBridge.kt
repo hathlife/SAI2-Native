@@ -6,6 +6,12 @@ import android.view.Surface
  * JNI bridge to `librecomp_runtime_core.so` (`runtime/src/core/android_jni_bridge.cpp`).
  */
 object RecompNativeBridge {
+    // Host chrome capability advertised to native input/placement handling.
+    // The immersive HUD is the default; a separate maintenance/windowed
+    // Activity may select NativeWindowed before launching SAI2.
+    const val HOST_PRESENTATION_ANDROID_FULLSCREEN_HUD = 0
+    const val HOST_PRESENTATION_NATIVE_WINDOWED = 1
+
     @Volatile
     var loaded: Boolean = false
         private set
@@ -92,6 +98,12 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeSetLocale(localeTag: String): String
+
+    @JvmStatic
+    external fun nativeSetHostPresentationMode(mode: Int)
+
+    @JvmStatic
+    external fun nativeGetHostPresentationMode(): Int
 
     @JvmStatic
     external fun nativeFlushSafLeases(): Boolean

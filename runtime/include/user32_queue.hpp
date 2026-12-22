@@ -180,6 +180,7 @@ struct WindowObject {
     std::vector<uint64_t> children;
     std::u16string class_name;
     std::u16string title;
+    bool host_primary = false;
     uint32_t style = 0;
     uint32_t ex_style = 0;
     int64_t user_data = 0;
@@ -298,6 +299,8 @@ public:
     uint64_t get_ancestor(uint64_t hwnd, uint32_t flags) const;
     uint64_t set_parent(uint64_t hwnd, uint64_t new_parent);
     bool is_child(uint64_t parent, uint64_t child) const;
+    void set_host_primary_window(uint64_t hwnd);
+    bool is_host_primary_window(uint64_t hwnd) const;
     bool is_window_visible(uint64_t hwnd) const;
     int64_t get_class_long_ptr_w(uint64_t hwnd, int32_t index) const;
     bool set_window_text_w(uint64_t hwnd, const char16_t* text);

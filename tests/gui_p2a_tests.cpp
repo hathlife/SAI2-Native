@@ -17,6 +17,7 @@
 #include "gdi_cpu.hpp"
 #include "guest_pointer_dispatch.hpp"
 #include "guest_heap.hpp"
+#include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
 #include "user32_queue.hpp"
 
@@ -430,6 +431,17 @@ bool test_queue_synchronized_pointer_button_state() {
     ok &= iconic_main_caption_hit(146, 12, 160, 24) == 20;
     ok &= iconic_main_caption_hit(90, 12, 160, 24) == 0;
     ok &= iconic_main_caption_hit(127, 24, 160, 24) == 0;
+    using recomp::host::HostPresentationMode;
+    ok &= !recomp::host::allows_primary_caption_actions(HostPresentationMode::AndroidFullscreenHud);
+    ok &= !recomp::host::allows_primary_caption_drag(HostPresentationMode::AndroidFullscreenHud);
+    ok &= recomp::host::allows_primary_caption_actions(HostPresentationMode::NativeWindowed);
+    ok &= recomp::host::allows_primary_caption_drag(HostPresentationMode::NativeWindowed);
+    const auto saved_presentation = recomp::host::host_presentation_mode();
+    recomp::host::set_host_presentation_mode(HostPresentationMode::NativeWindowed);
+    ok &= recomp::host::host_presentation_mode() == HostPresentationMode::NativeWindowed;
+    recomp::host::set_host_presentation_mode(HostPresentationMode::AndroidFullscreenHud);
+    ok &= recomp::host::host_presentation_mode() == HostPresentationMode::AndroidFullscreenHud;
+    recomp::host::set_host_presentation_mode(saved_presentation);
     // A move does not change button state.
     ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
     ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);
@@ -483,6 +495,19 @@ int64_t placement_recording_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, in
     return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
 }
 
+int64_t placement_inset_frame_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmNcCalcSize && wp != 0) {
+        struct Params {
+            WinRect rgrc[3];
+            uint64_t lppos;
+        };
+        auto* params = reinterpret_cast<Params*>(static_cast<uintptr_t>(lp));
+        params->rgrc[0].left += 4;
+        params->rgrc[0].right -= 4;
+    }
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
 bool test_window_placement_state() {
     auto& wm = WindowManager::instance();
     wm.reset_for_tests();
@@ -493,6 +518,8 @@ bool test_window_placement_state() {
     const uint64_t child = wm.create_window_ex_w(
         0, u"PlacementChildClass", u"Document", 0x460f9820u, 10, 20, 100, 80, root);
     bool ok = root != 0 && child != 0;
+    wm.set_host_primary_window(root);
+    ok &= wm.is_host_primary_window(root) && !wm.is_host_primary_window(child);
     uint32_t show = 0;
     WinRect normal{}, rect{};
     ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
@@ -573,6 +600,19 @@ bool test_window_placement_state() {
     ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
+
+    // A maximized top-level SFL frame moves its horizontal resize inset outside
+    // the monitor (native Windows behavior), while the child above still fills
+    // its parent exactly. Restore returns to the saved normal rectangle.
+    wm.register_class_w(u"PlacementFrameClass", wm.register_native_wndproc(&placement_inset_frame_wndproc));
+    const uint64_t framed = wm.create_window_ex_w(
+        0, u"PlacementFrameClass", u"Framed", 0, 30, 40, 500, 400, 0);
+    ok &= framed != 0 && !wm.show_window(framed, 3);
+    ok &= wm.get_window_rect_local(framed, &rect) && rect.left == -4 && rect.top == 0 &&
+          rect.right == 804 && rect.bottom == 600;
+    ok &= wm.show_window(framed, 9);
+    ok &= wm.get_window_rect_local(framed, &rect) && rect.left == 30 && rect.top == 40 &&
+          rect.right == 530 && rect.bottom == 440;
 
     wm.destroy_window(root);
     wm.reset_for_tests();

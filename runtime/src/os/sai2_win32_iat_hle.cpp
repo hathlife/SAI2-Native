@@ -16,6 +16,7 @@
 #include "guest_sync.hpp"
 #include "guest_unwind.hpp"
 #include "guest_vma.hpp"
+#include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
@@ -1829,6 +1830,7 @@ void u32_CreateWindowExW(CPUContext* c) {
         if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
             tel().primary_startup_maximize_pending.store(true, std::memory_order_release);
+            wm.set_host_primary_window(hwnd);
         }
         if (!t8.empty()) {
             std::lock_guard<std::mutex> lk(tel().mu);
@@ -1920,8 +1922,17 @@ static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
 static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
     uint32_t current = 0;
     if (!sfl_read_virtual_style(hwnd, &current)) return;
-    const uint32_t next = (current & ~kSflPlacementBits) |
-                          (placement_bits & kSflPlacementBits);
+    uint32_t keep_bits = kSflPlacementBits;
+    const bool primary = hwnd == tel().primary_hwnd.load(std::memory_order_relaxed);
+    if (primary) {
+        // SFL paints and hit-tests its own caption boxes from these style bits.
+        constexpr uint32_t kMinMaxBoxes = 0x00030000u; // WS_MINIMIZEBOX|WS_MAXIMIZEBOX
+        keep_bits |= kMinMaxBoxes;
+        if (!recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode())) {
+            placement_bits &= ~kMinMaxBoxes;
+        }
+    }
+    const uint32_t next = (current & ~keep_bits) | (placement_bits & keep_bits);
     if (next != current) sfl_write_virtual_style(hwnd, next);
 }
 
@@ -1947,10 +1958,11 @@ void u32_ShowWindow(CPUContext* c) {
         const bool startup_show = tel().primary_startup_maximize_pending.exchange(
             false, std::memory_order_acq_rel);
         if (startup_show && (cmd == 1 /*SW_SHOWNORMAL*/ || cmd == 3 /*SW_SHOWMAXIMIZED*/)) {
-            // Only mutating GWL_STYLE here gives the right geometry but leaves
-            // SAI's owner-drawn maximize glyph stale. Refresh it through a
-            // native minimize/restore cycle once startup has settled.
-            notify_primary_maximize = true;
+            cmd = 3; // The guest is fullscreen in every shell presentation mode.
+            // Windowed shells keep SAI's restore glyph current. The default
+            // fullscreen HUD removes those caption boxes instead.
+            notify_primary_maximize = recomp::host::allows_primary_caption_actions(
+                recomp::host::host_presentation_mode());
         }
     }
     SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), cmd);
@@ -2245,11 +2257,19 @@ void u32_DefWindowProcW(CPUContext* c) {
     note_api(1, "user32!DefWindowProcW");
     auto& wm = recomp::gui::WindowManager::instance();
     const uint32_t msg = static_cast<uint32_t>(a2(c));
+    const bool primary = a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed);
+    const uint32_t sc = static_cast<uint32_t>(a3(c)) & 0xFFF0u;
+    if (primary && msg == recomp::gui::kWmSysCommand &&
+        !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode()) &&
+        (sc == 0xF020u /*SC_MINIMIZE*/ || sc == 0xF120u /*SC_RESTORE*/)) {
+        // The fullscreen HUD does not expose desktop caption actions. Keep the
+        // fixed presentation even if a keyboard or Guest shortcut asks for it.
+        c->gpr[0] = 0;
+        return;
+    }
     c->gpr[0] = static_cast<uint64_t>(wm.def_window_proc_w(
         a1(c), msg, a3(c), static_cast<int64_t>(a4(c))));
-    if (msg == recomp::gui::kWmSysCommand &&
-        a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
-        const uint32_t sc = static_cast<uint32_t>(a3(c)) & 0xFFF0u;
+    if (msg == recomp::gui::kWmSysCommand && primary) {
         if (sc == 0xF020u || sc == 0xF030u || sc == 0xF120u) {
             sfl_set_virtual_placement_style(
                 a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
