@@ -1800,6 +1800,8 @@ void u32_RegisterClassExW(CPUContext* c) {
               static_cast<unsigned long long>(wndproc), atom);
     c->gpr[0] = atom;
 }
+static void sfl_sync_primary_caption_controls();
+
 void u32_CreateWindowExW(CPUContext* c) {
     note_api(1, "user32!CreateWindowExW");
     const uint32_t ex_style = static_cast<uint32_t>(a1(c));
@@ -1857,6 +1859,7 @@ void u32_CreateWindowExW(CPUContext* c) {
             for (const auto& visible : wm.get_visible_windows_in_z_order()) {
                 wm.invalidate_rect(visible.hwnd, nullptr);
             }
+            sfl_sync_primary_caption_controls();
         }
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
@@ -1903,6 +1906,7 @@ void u32_DestroyWindow(CPUContext* c) {
         for (const auto& visible : wm.get_visible_windows_in_z_order()) {
             wm.invalidate_rect(visible.hwnd, nullptr);
         }
+        sfl_sync_primary_caption_controls();
     }
     if (hwnd != 0 && hwnd == tel().file_browser_hwnd.load(std::memory_order_relaxed)) {
         tel().file_browser_hwnd.store(0, std::memory_order_release);
@@ -1993,6 +1997,43 @@ static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bi
     if (next != current) sfl_write_virtual_style(hwnd, next);
 }
 
+static void sfl_sync_primary_caption_controls() {
+    const uint64_t primary = tel().primary_hwnd.load(std::memory_order_relaxed);
+    if (primary == 0) return;
+    auto& wm = recomp::gui::WindowManager::instance();
+    const bool restricted =
+        !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
+    uint32_t before_os = static_cast<uint32_t>(wm.get_window_long_ptr_w(primary, -16));
+    uint32_t virtual_policy = before_os;
+    if (restricted) {
+        // While a modal pane is active SAI paints the disabled owner from the
+        // native GWL_STYLE rather than the virtual SFL caption bits. Removing
+        // the two action-box style bits here keeps the fullscreen HUD's
+        // close-only titlebar invariant even during disabled-state redraws.
+        const uint32_t close_only = before_os & ~0x00030000u;
+        if (close_only != before_os) {
+            wm.set_window_long_ptr_w(primary, -16, static_cast<int64_t>(close_only));
+            before_os = close_only;
+            // Let SFL recompute its non-client metrics from the close-only
+            // native style before the inactive/modal titlebar is painted.
+            wm.refresh_nonclient_metrics(primary);
+        }
+        // SAI's inactive/disabled titlebar renderer derives the two action
+        // boxes from the placement state even when the caption style bits are
+        // gone. Suppress both for the HUD's modal-disabled owner frame.
+        virtual_policy &= ~kSflPlacementBits;
+    }
+    // SAI's modal-operation refresh rewrites the owner's virtual frame style.
+    // Reinstate the shell policy (the fullscreen HUD exposes only Close) after
+    // every such owner transition, not only on primary ShowWindow/SysCommand.
+    sfl_set_virtual_placement_style(primary, virtual_policy);
+    wm.invalidate_nonclient_hit_cache(primary);
+    wm.request_nonclient_paint(primary, false);
+    // The synchronous request above runs while SAI is still inside its modal
+    // disable transition; queue one more frame paint after that call unwinds.
+    wm.post_message_hwnd(primary, 0x0085u /*WM_NCPAINT*/, 1ULL, 0LL);
+}
+
 // Initial ShowWindow runs before SAI's event loop is ready to update its
 // owner-drawn maximize glyph. A managed, cancellable timer lets startup settle
 // and then posts the native minimize/restore pair together. Telemetry reset
@@ -2081,6 +2122,9 @@ void u32_ShowWindow(CPUContext* c) {
     SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), cmd);
     auto& wm = recomp::gui::WindowManager::instance();
     const uint32_t old_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16));
+    const bool owned_ui_root =
+        !sfl_primary && a1(c) != 0 && (old_style & 0x40000000u /*WS_CHILD*/) == 0 &&
+        wm.get_parent(a1(c)) == tel().primary_hwnd.load(std::memory_order_relaxed);
     const bool sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
                                      (old_style & 0x00049000u) == 0x00049000u;
     if (sfl_decorated_child || sfl_primary) {
@@ -2104,6 +2148,7 @@ void u32_ShowWindow(CPUContext* c) {
             sfl_glyph_refresh_timer().schedule(a1(c));
         }
     }
+    if (owned_ui_root) sfl_sync_primary_caption_controls();
 }
 void u32_UpdateWindow(CPUContext* c) {
     note_api(1, "user32!UpdateWindow");
@@ -2196,6 +2241,9 @@ void u32_SetWindowPos(CPUContext* c) {
         }
     }
     c->gpr[0] = wm.set_window_pos(hwnd, x, y, cx, cy, flags) ? 1ULL : 0ULL;
+    if (hwnd != 0 && hwnd == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        sfl_sync_primary_caption_controls();
+    }
     if (centered_floating_root) {
         for (const auto& visible : wm.get_visible_windows_in_z_order()) {
             wm.invalidate_rect(visible.hwnd, nullptr);
