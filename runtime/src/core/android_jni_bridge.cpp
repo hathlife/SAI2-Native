@@ -1351,6 +1351,26 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeHo
     return env->NewStringUTF(buf);
 }
 
+// Reverse-engineered selected-tool state for this pinned sai2.exe:
+//   image RVA 0x4a5f30 holds the active tool-data object pointer.
+// Device snapshots across restarts: RectSelect=0x200540e00, Text=0x200541600,
+// Pencil=0x200542800, AirBrush=0x200543e00. Guest VMA allocations are
+// deterministic for this target/runtime; the other tools cycle away from Text.
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsSai2TextToolActive(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    auto& s = rt();
+    uint64_t base = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        base = s.sai2_base;
+    }
+    if (!base) return JNI_FALSE;
+    uint64_t active_tool = 0;
+    std::memcpy(&active_tool, reinterpret_cast<const void*>(static_cast<uintptr_t>(base + 0x4a5f30ULL)),
+                sizeof(active_tool));
+    return active_tool == 0x200541600ULL ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfDiagnostics(
     JNIEnv* env, jclass /*cls*/) {
     auto& s = rt();

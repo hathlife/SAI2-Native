@@ -149,6 +149,10 @@ object RecompNativeBridge {
     @JvmStatic
     external fun nativeGetImeHostDiagnostics(): String
 
+    /** Reverse-engineered SAI selected-tool state: true only for the Text tool. */
+    @JvmStatic
+    external fun nativeIsSai2TextToolActive(): Boolean
+
     @JvmStatic
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
     @JvmStatic

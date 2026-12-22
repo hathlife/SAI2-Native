@@ -78,6 +78,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var lastImeHostDiagnostics: String = ""
     private var lastImeVisible: Boolean = false
     private val caretAnchorPx = FloatArray(3)
+    private var textToolGestureStarted: Boolean = false
+    private var pendingTextCanvasRequest: Boolean = false
     private var sai2LoadedSummary: String = ""
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
@@ -500,6 +502,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
 
         val lifecycle = RecompNativeBridge.nativeGetSai2LifecycleState()
+        val textToolActive = lifecycle == 1 && RecompNativeBridge.nativeIsSai2TextToolActive()
+        if (!textToolActive) {
+            pendingTextCanvasRequest = false
+            textToolGestureStarted = false
+        }
         val gen = RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
         val imeVisible = isSoftwareKeyboardVisible()
         if (gen > lastSoftKeyboardRequestGeneration) {
@@ -521,6 +528,13 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
         } else if (gen < lastSoftKeyboardRequestGeneration) {
             lastSoftKeyboardRequestGeneration = gen
+        }
+        if (pendingTextCanvasRequest) {
+            pendingTextCanvasRequest = false
+            if (textToolActive && !imeVisible) {
+                Log.i(TAG, "AutoShowIme text-canvas-tap")
+                showSoftwareKeyboard()
+            }
         }
         if (lifecycle != 1 && imeVisible) {
             hideSoftwareKeyboard()
@@ -733,6 +747,33 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val idx = ev.actionIndex.coerceIn(0, (ev.pointerCount - 1).coerceAtLeast(0))
         val ptrId = ev.getPointerId(idx)
         val tool = mapToolType(ev.getToolType(idx))
+        // SAI paints its custom text cursor without Win32 caret/IMM32 calls.
+        // Its active tool pointer is therefore the additional signal: only a
+        // tap that starts and ends in the document workspace while the Text
+        // tool is active asks the host to show the virtual keyboard.
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val w = hostSurfaceView?.width ?: 0
+                val h = hostSurfaceView?.height ?: 0
+                val px = ev.getX(idx)
+                val py = ev.getY(idx)
+                val inDocumentWorkspace =
+                    w > 0 && h > 0 && px > w * 0.14f && px < w * 0.84f && py > h * 0.10f
+                textToolGestureStarted = inDocumentWorkspace && ev.pointerCount == 1 &&
+                    RecompNativeBridge.nativeIsSai2TextToolActive()
+            }
+            MotionEvent.ACTION_UP -> {
+                if (textToolGestureStarted) pendingTextCanvasRequest = true
+                textToolGestureStarted = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                textToolGestureStarted = false
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                textToolGestureStarted = false
+                pendingTextCanvasRequest = false
+            }
+        }
         // FLAG_CANCELED marks a gesture that Android aborted even when the
         // action itself is still reported as MOVE/UP. Route it through the
         // same terminal path for both touch frames and stylus events.
