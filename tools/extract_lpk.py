@@ -9,8 +9,9 @@ Generates `sai2_zh_cn.lpk` / `sai2_zh_tw.lpk` containing:
 
 Supports two input modes:
   1. --from-json <dict.json>   (mapping of hex RVA strings -> localized UTF-8 text; reproducible CI/tests)
-  2. --from-userenv-dll <path> (build-time testing extractor scanning a local userenv.dll hijack binary
-                                for RVA->UTF-16LE pointer-table entries matching target_exe .rdata)
+  2. --from-userenv-dll <path> (build-time testing extractor reading the localization DLL's four
+                                { uint64 target_pointer_slot_rva, uint64 translated_utf16_ptr }
+                                tables and selecting the real zh-CN / zh-TW strings)
 """
 
 import argparse
@@ -78,66 +79,123 @@ def load_entries_from_json(json_path: str) -> List[Tuple[int, str]]:
     return entries
 
 
-def extract_entries_from_userenv_dll(userenv_path: str, locale_tag: str) -> List[Tuple[int, str]]:
-    """Build-time extractor for local testing userenv.dll (scans embedded RVA->UTF-16LE pairs)."""
+def extract_entries_from_userenv_dll(userenv_path: str, locale_tag: str,
+                                     target_exe: str = "") -> List[Tuple[int, str]]:
+    """Extract a real locale table from the installed SAI2 Hanzify userenv.dll.
+
+    The localization DLL does not store UTF-16 strings inline in a direct
+    target-RVA triples table. Its .rdata contains four duplicated pointer
+    tables of 16-byte records::
+
+        uint64 target_pointer_slot_rva
+        uint64 translated_utf16_string_va      (image base 0x180000000)
+
+    Each slot RVA identifies a QWORD string pointer inside the target EXE's
+    .rdata. Every table has 1,908 entries: simplified Chinese (blocks 0 and 3),
+    traditional Chinese (blocks 1 and 2). The LPK carries the selected locale's
+    translated string, keyed by the target pointer-slot RVA.
+    """
     with open(userenv_path, "rb") as fp:
         data = fp.read()
-    # Look for optional embedded JSON/table marker or standard PE UTF-16LE localization block.
-    # For real community userenv.dll builds, pairs live in .rdata as (uint32_t target_rva, uint64_t str_va).
     if len(data) < 0x100 or data[:2] != b"MZ":
         raise ValueError(f"Not a valid PE binary: {userenv_path}")
-    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-    machine, num_sec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
-    opt_off = pe_off + 24
-    image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
-    sec_off = opt_off + opt_sz
-    sections = []
-    for i in range(num_sec):
-        off = sec_off + i * 40
-        vsz, va, rsz, rptr = struct.unpack_from("<IIII", data, off + 8)
-        sections.append((va, max(vsz, rsz), rptr, rsz))
 
-    def va_to_off(va: int):
+    def pe_layout(blob: bytes):
+        pe_off = struct.unpack_from("<I", blob, 0x3C)[0]
+        if blob[pe_off:pe_off + 4] != b"PE\0\0":
+            raise ValueError("missing PE signature")
+        machine, num_sec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", blob, pe_off + 4)
+        if machine != 0x8664:
+            raise ValueError(f"expected x64 PE, got machine 0x{machine:x}")
+        opt_off = pe_off + 24
+        magic = struct.unpack_from("<H", blob, opt_off)[0]
+        if magic != 0x20B:
+            raise ValueError(f"expected PE32+, got magic 0x{magic:x}")
+        image_base = struct.unpack_from("<Q", blob, opt_off + 24)[0]
+        size_of_image = struct.unpack_from("<I", blob, opt_off + 56)[0]
+        sec_off = opt_off + opt_sz
+        sections = []
+        for i in range(num_sec):
+            off = sec_off + i * 40
+            name = blob[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
+            vsz, va, rsz, rptr = struct.unpack_from("<IIII", blob, off + 8)
+            sections.append((name, va, vsz, rptr, rsz))
+        return image_base, size_of_image, sections
+
+    def va_to_off(blob: bytes, sections, va: int, image_base: int):
         rva = va - image_base
-        for s_va, s_span, s_rptr, s_rsz in sections:
-            if s_va <= rva < s_va + s_rsz:
+        for _name, s_va, _vsz, s_rptr, s_rsz in sections:
+            if s_va <= rva < s_va + s_rsz and rva - s_va < s_rsz:
                 return s_rptr + (rva - s_va)
         return None
 
-    def read_utf16le_z(off: int) -> str:
+    def read_utf16le_z(blob: bytes, off: int, max_bytes: int = 4096):
+        if off is None or off < 0 or off + 2 > len(blob):
+            return None
         end = off
-        limit = min(len(data) - 1, off + 2048)
-        while end < limit:
-            if data[end] == 0 and data[end + 1] == 0:
-                break
+        limit = min(len(blob) - 1, off + max_bytes)
+        while end < limit and (blob[end] != 0 or blob[end + 1] != 0):
             end += 2
-        if end == off:
-            return ""
+        if end >= limit or blob[end] != 0 or blob[end + 1] != 0 or end == off:
+            return None
         try:
-            return data[off:end].decode("utf-16-le")
+            return blob[off:end].decode("utf-16-le")
         except UnicodeDecodeError:
-            return ""
+            return None
 
-    # Heuristic scan for contiguous {uint64_t sai2_rva, uint64_t zh_cn_va, uint64_t zh_tw_va} triples
-    # used by the community userenv.dll patch table.
-    col = 1 if locale_tag.lower() == "zh-cn" else 2
-    entries: Dict[int, str] = {}
-    for s_va, _span, s_rptr, s_rsz in sections:
-        pos = s_rptr
-        end = s_rptr + s_rsz - 24
-        while pos <= end:
-            rva_cand, p_cn, p_tw = struct.unpack_from("<QQQ", data, pos)
-            if 0x100000 <= rva_cand < 0x1000000 and p_cn > image_base and p_tw > image_base:
-                o_cn = va_to_off(p_cn)
-                o_tw = va_to_off(p_tw)
-                if o_cn is not None and o_tw is not None:
-                    text = read_utf16le_z(o_cn if col == 1 else o_tw)
-                    if text:
-                        entries[int(rva_cand)] = text
-                        pos += 24
-                        continue
-            pos += 8
-    return list(entries.items())
+    _u_image, _u_size, u_sections = pe_layout(data)
+    if not target_exe:
+        raise ValueError("target executable is required to validate userenv pointer slots")
+    with open(target_exe, "rb") as fp:
+        target = fp.read()
+    t_image, t_size, t_sections = pe_layout(target)
+
+    records = []
+    # The tables live in initialized non-executable sections. The 16-byte
+    # records are 8-byte aligned; require a real target .rdata string pointer
+    # and a plausible translated UTF-16 string to reject coincidental QWORDs.
+    for sec_name, _s_va, _vsz, s_rptr, s_rsz in u_sections:
+        if sec_name in (".text", ".pdata", ".reloc", ".rsrc"):
+            continue
+        for pos in range(s_rptr, s_rptr + s_rsz - 15, 8):
+            rva, str_va = struct.unpack_from("<QQ", data, pos)
+            if not (0x1000 <= rva < t_size):
+                continue
+            if not (0x180052000 <= str_va < 0x180000000 + 0x200000):
+                continue
+            # Slot RVAs are directly target RVAs, independent of image base.
+            slot_off = va_to_off(target, t_sections, t_image + rva, t_image)
+            if slot_off is None or slot_off + 8 > len(target):
+                continue
+            original_ptr = struct.unpack_from("<Q", target, slot_off)[0]
+            original = read_utf16le_z(target, va_to_off(target, t_sections, original_ptr, t_image))
+            if original is None:
+                continue
+            translated = read_utf16le_z(data, va_to_off(data, u_sections, str_va, _u_image))
+            if translated is None:
+                continue
+            records.append((rva, translated))
+
+    # Split on the first repeated target RVA: each table starts with the same
+    # ordered slot list. Validate the observed duplicated layout rather than
+    # silently emitting a mixed CN/TW dictionary.
+    groups: List[List[Tuple[int, str]]] = []
+    current: List[Tuple[int, str]] = []
+    seen = set()
+    for rva, text in records:
+        if rva in seen:
+            groups.append(current)
+            current = []
+            seen = set()
+        current.append((rva, text))
+        seen.add(rva)
+    if current:
+        groups.append(current)
+    if len(groups) != 4 or not all(len(g) == 1908 for g in groups):
+        raise ValueError(f"unexpected userenv table layout: {[len(g) for g in groups]} records")
+    if groups[0] != groups[3] or groups[1] != groups[2]:
+        raise ValueError("userenv duplicate locale tables do not match")
+    return list(groups[0] if locale_tag.lower() == "zh-cn" else groups[1])
 
 
 def main() -> int:
@@ -156,7 +214,7 @@ def main() -> int:
     if args.from_json:
         entries = load_entries_from_json(args.from_json)
     else:
-        entries = extract_entries_from_userenv_dll(args.from_userenv_dll, args.locale)
+        entries = extract_entries_from_userenv_dll(args.from_userenv_dll, args.locale, args.target_exe)
 
     blob = build_lpk_bytes(args.locale, sha, entries)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

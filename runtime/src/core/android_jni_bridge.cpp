@@ -22,6 +22,7 @@
 #include "host_presentation_policy.hpp"
 #include "hybrid_compositor.hpp"
 #include "ime_bridge.hpp"
+#include "lpk_patcher.hpp"
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
 #include "pe_runner.hpp"
@@ -53,6 +54,12 @@
 #include <vector>
 
 extern thread_local recomp::CPUContext* t_current_ctx;
+
+namespace recomp::apps {
+void register_app_overrides() noexcept;
+void set_sai2_lpk_directory(const std::string& dir);
+const recomp::i18n::LpkApplyResult& get_last_lpk_result() noexcept;
+}
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SAI2Native", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "SAI2Native", __VA_ARGS__)
@@ -369,6 +376,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
     if (!s.initialized) {
         recomp::mem::init_guest_heap();
         recomp::os::register_sai2_win32_iat_hle();
+        recomp::apps::register_app_overrides();
         recomp::gfx::register_d3d11_dxgi_hle();
         recomp::gfx::register_wgl_opengl_hle();
         recomp::eh::install_hardware_fault_handlers();
@@ -410,6 +418,13 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
     }
     s.active_locale = locale.empty() ? "en" : locale;
     recomp::os::set_active_locale(s.active_locale);
+    // Kotlin extracts APK assets/sai2 recursively into this install directory
+    // before nativeInitRuntime(). Point the pre-boot .rdata patcher at the
+    // packaged localization dictionaries; en/ja keep using native tables.
+    if (!sandbox_root.empty()) {
+        recomp::apps::set_sai2_lpk_directory(
+            sandbox_root + "/Program Files/PaintTool SAI Ver.2/i18n");
+    }
 
     const auto vk = recomp::gfx::get_shared_vulkan_handles();
     const size_t fonts = recomp::gui::FontRegistry::instance().discovered_font_count();
@@ -1408,6 +1423,10 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadReal
         LOGW("nativeLoadRealSai2 FAILED pe=%s so=%s", pe_path.c_str(), so_path.c_str());
         return env->NewStringUTF("sai2=LOAD_FAILED");
     }
+    const auto& lpk = recomp::apps::get_last_lpk_result();
+    LOGI("SAI2 LPK: locale=%s status=%u entries=%u pool_bytes=%zu",
+         recomp::os::get_active_locale().c_str(), static_cast<unsigned>(lpk.status),
+         lpk.patched_entries, lpk.pool_bytes);
 
     const uint64_t entry_va = base + snap.entry_rva;
     const bool entry_ok = (mm.resolve_code_va(entry_va) != nullptr);
