@@ -1,4 +1,5 @@
 #include "guest_pointer_dispatch.hpp"
+#include "pointer_hle.hpp"
 
 #include "user32_queue.hpp"
 
@@ -88,12 +89,27 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
 
     if (pkt.action == InputAction::Cancel ||
         (pkt.action == InputAction::HoverExit && pressed_button_ != 0)) {
+        if (pkt.action == InputAction::Cancel || PointerInputManager::instance().has_active_contact()) {
+            PointerInputManager::instance().cancel_active(pkt.time_ms, gx, gy);
+        }
         cancel_active_pointer();
         hover_hwnd_ = 0;
         return result;
     }
 
     const bool pen_tool = pkt.tool == InputToolType::Stylus || pkt.tool == InputToolType::Eraser;
+    // Publish every pen sample through Windows Ink. Windows itself also
+    // raises WM_POINTER alongside WinTab; SAI consumes whichever API its
+    // driver option selected. This keeps WinTab available for high-precision
+    // strokes while Windows Ink works out of the box without switching APIs.
+    if (pen_tool) {
+        const auto pointer = PointerInputManager::instance().dispatch(pkt, gx, gy, scale);
+        if (pointer.posted && result.message == 0) {
+            result.posted = true;
+            result.hwnd = pointer.hwnd;
+            result.message = pointer.message;
+        }
+    }
     if (pen_tool && !pen_mouse_messages_allowed()) return result;
     // Pen/eraser pressure and tilt travel through the WinTab ring. The mouse
     // messages synthesized here carry ordinary (zero) extra info: SAI's SFL

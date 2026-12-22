@@ -21,6 +21,7 @@
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
 #include "pe_runner.hpp"
+#include "pointer_hle.hpp"
 #include "private_profile_ini.hpp"
 #include "sai2_base_abi.hpp"
 #include "sai2_owned_window_policy.hpp"
@@ -2667,6 +2668,110 @@ void u32_DefWindowProcW(CPUContext* c) {
     }
 }
 void u32_GetMessageExtraInfo(CPUContext* c) { note_api(1, "user32!GetMessageExtraInfo"); c->gpr[0] = recomp::gui::hle_GetMessageExtraInfo(); }
+void u32_GetPointerType(CPUContext* c) {
+    note_api(1, "user32!GetPointerType");
+    auto* out = ptr_of<uint32_t>(a2(c));
+    uint32_t type = 0;
+    const bool ok = out && recomp::input::PointerInputManager::instance().pointer_type(
+                               static_cast<uint32_t>(a1(c)), type);
+    if (ok) *out = type;
+    c->gpr[0] = ok ? 1ULL : 0ULL;
+}
+void u32_GetPointerInfo(CPUContext* c) {
+    note_api(1, "user32!GetPointerInfo");
+    auto* out = ptr_of<recomp::input::PointerInfoData>(a2(c));
+    recomp::input::PointerInfoData info{};
+    const bool ok = out && recomp::input::PointerInputManager::instance().pointer_info(
+                               static_cast<uint32_t>(a1(c)), info);
+    if (ok) *out = info;
+    c->gpr[0] = ok ? 1ULL : 0ULL;
+}
+void u32_GetPointerPenInfo(CPUContext* c) {
+    note_api(1, "user32!GetPointerPenInfo");
+    auto* out = ptr_of<recomp::input::PointerPenInfoData>(a2(c));
+    recomp::input::PointerPenInfoData info{};
+    const bool ok = out && recomp::input::PointerInputManager::instance().pen_info(
+                               static_cast<uint32_t>(a1(c)), info);
+    if (ok) *out = info;
+    c->gpr[0] = ok ? 1ULL : 0ULL;
+}
+void u32_GetPointerInfoHistory(CPUContext* c) {
+    note_api(1, "user32!GetPointerInfoHistory");
+    auto& pm = recomp::input::PointerInputManager::instance();
+    const uint32_t id = static_cast<uint32_t>(a1(c));
+    auto* count = ptr_of<uint32_t>(a2(c));
+    auto* out = ptr_of<recomp::input::PointerInfoData>(a3(c));
+    const uint32_t available = pm.history_available(id);
+    if (!count || available == 0) {
+        c->gpr[0] = 0;
+        return;
+    }
+    const uint32_t requested = *count;
+    if (!out) {
+        *count = available;
+        c->gpr[0] = 1;
+        return;
+    }
+    const uint32_t got = pm.pointer_info_history(id, std::min(requested, available), out);
+    *count = got;
+    c->gpr[0] = got > 0 ? 1ULL : 0ULL;
+}
+void u32_GetPointerPenInfoHistory(CPUContext* c) {
+    note_api(1, "user32!GetPointerPenInfoHistory");
+    auto& pm = recomp::input::PointerInputManager::instance();
+    const uint32_t id = static_cast<uint32_t>(a1(c));
+    auto* count = ptr_of<uint32_t>(a2(c));
+    auto* out = ptr_of<recomp::input::PointerPenInfoData>(a3(c));
+    const uint32_t available = pm.history_available(id);
+    if (!count || available == 0) {
+        c->gpr[0] = 0;
+        return;
+    }
+    const uint32_t requested = *count;
+    if (!out) {
+        *count = available;
+        c->gpr[0] = 1;
+        return;
+    }
+    const uint32_t got = pm.pen_info_history(id, std::min(requested, available), out);
+    *count = got;
+    c->gpr[0] = got > 0 ? 1ULL : 0ULL;
+}
+void u32_GetPointerDeviceRects(CPUContext* c) {
+    note_api(1, "user32!GetPointerDeviceRects");
+    auto& wm = recomp::gui::WindowManager::instance();
+    auto* device_rect = ptr_of<recomp::gui::WinRect>(a2(c));
+    auto* display_rect = ptr_of<recomp::gui::WinRect>(a3(c));
+    if (!device_rect || !display_rect) {
+        c->gpr[0] = 0;
+        return;
+    }
+    if (a1(c) != recomp::input::kFakePenDevice) {
+        c->gpr[0] = 0;
+        return;
+    }
+    const int32_t w = wm.get_system_metrics(recomp::gui::kSmCxScreen);
+    const int32_t h = wm.get_system_metrics(recomp::gui::kSmCyScreen);
+    *device_rect = recomp::gui::WinRect{0, 0, w, h};
+    *display_rect = recomp::gui::WinRect{0, 0, w, h};
+    c->gpr[0] = 1;
+}
+void u32_GetPointerDeviceProperties(CPUContext* c) {
+    note_api(1, "user32!GetPointerDeviceProperties");
+    auto* count = ptr_of<uint32_t>(a2(c));
+    if (!count) {
+        c->gpr[0] = 0;
+        return;
+    }
+    // No optional raw-device properties are advertised; callers fall back to
+    // the standard 0..1024 POINTER_PEN_INFO.pressure range.
+    *count = 0;
+    c->gpr[0] = 1;
+}
+void u32_GetRawPointerDeviceData(CPUContext* c) {
+    note_api(1, "user32!GetRawPointerDeviceData");
+    c->gpr[0] = 0;
+}
 void u32_BeginPaint(CPUContext* c) {
     note_api(1, "user32!BeginPaint");
     c->gpr[0] = recomp::gui::GdiManager::instance().begin_paint(a1(c), ptr_of<recomp::gui::PaintStruct64>(a2(c)));
@@ -2846,6 +2951,8 @@ void u32_GetSystemMetrics(CPUContext* c) {
     case 15: res = 20; break;                                        // CYMENU
     case 80: res = 1; break;                                         // CMONITORS
     case 43: res = 3; break;                                         // CMOUSEBUTTONS
+    case 94: res = 0xC4; break;                                      // SM_DIGITIZER: ready, multi-input, integrated pen
+    case 95: res = 10; break;                                        // SM_MAXIMUMTOUCHES
     default: res = wm.get_system_metrics(idx); break;
     }
     c->gpr[0] = static_cast<uint64_t>(static_cast<int64_t>(res));
@@ -4705,6 +4812,15 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "ReplyMessage", &u32_ret_one);
         reg("user32.dll", "DefWindowProcW", &u32_DefWindowProcW);
         reg("user32.dll", "GetMessageExtraInfo", &u32_GetMessageExtraInfo);
+        reg("user32.dll", "GetPointerType", &u32_GetPointerType);
+        reg("user32.dll", "GetPointerInfo", &u32_GetPointerInfo);
+        reg("user32.dll", "GetPointerPenInfo", &u32_GetPointerPenInfo);
+        reg("user32.dll", "GetPointerInfoHistory", &u32_GetPointerInfoHistory);
+        reg("user32.dll", "GetPointerPenInfoHistory", &u32_GetPointerPenInfoHistory);
+        reg("user32.dll", "GetPointerDeviceRects", &u32_GetPointerDeviceRects);
+        reg("user32.dll", "GetPointerDeviceProperties", &u32_GetPointerDeviceProperties);
+        reg("user32.dll", "GetRawPointerDeviceData", &u32_GetRawPointerDeviceData);
+        reg("user32.dll", "EnableMouseInPointer", &u32_ret_one);
 
         reg("user32.dll", "BeginPaint", &u32_BeginPaint);
         reg("user32.dll", "EndPaint", &u32_EndPaint);
@@ -4987,6 +5103,7 @@ Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry() {
 
 void reset_sai2_win32_telemetry() {
     auto& t = tel();
+    recomp::input::PointerInputManager::instance().reset_state();
     {
         std::lock_guard<std::mutex> lk(g_window_policy_mu);
         g_float_panel_dock_sizes.clear();

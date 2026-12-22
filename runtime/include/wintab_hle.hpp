@@ -66,7 +66,9 @@ inline constexpr uint32_t kSupportedPktData =
     kPkButtons | kPkX | kPkY | kPkZ | kPkNormalPressure | kPkOrientation;
 
 inline constexpr int32_t kSubpixelScale = 16;
-inline constexpr int32_t kMaxPressure = 4096;
+// SAI's WinTab driver advertises 14-bit pen pressure. Keep the full range for
+// the high-precision WinTab channel; Windows Ink itself is capped at 1024.
+inline constexpr int32_t kMaxPressure = 16384;
 
 struct WinTabAxis {
     int32_t axMin;

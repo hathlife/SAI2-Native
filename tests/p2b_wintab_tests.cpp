@@ -4,6 +4,7 @@
 
 #include "ime_bridge.hpp"
 #include "guest_pointer_dispatch.hpp"
+#include "pointer_hle.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -18,6 +19,7 @@
 #include <vector>
 
 using namespace recomp::gui;
+using namespace recomp::input;
 using namespace recomp::wintab;
 
 namespace {
@@ -149,7 +151,7 @@ bool test_wintab_info_alignment_and_win10() {
     pack_wintab_packet(0x60000100ULL, lc_dig, s, buf_dig);
     const auto d_sys = decode_supported_packet(buf_sys);
     const auto d_dig = decode_supported_packet(buf_dig);
-    if (d_sys.hctx != 0x60000100ULL || d_sys.pressure != 2048u ||
+    if (d_sys.hctx != 0x60000100ULL || d_sys.pressure != static_cast<uint32_t>(kMaxPressure / 2) ||
         d_sys.x != 1000 * kSubpixelScale || d_sys.y != 250 * kSubpixelScale ||
         d_dig.y != 750 * kSubpixelScale) {
         std::fprintf(stderr, "[WP2.6-A] FAIL: coord/pressure pack mismatch (sys.y=%d dig.y=%d p=%u)\n",
@@ -361,9 +363,19 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     pen.time_ms = 220;
     router.process_packet(pen);
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    auto fetch_legacy_mouse = [&](WinMsg64& out_msg) -> bool {
+        while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+            if (tmp.message < 0x0245u || tmp.message > 0x024Fu) {
+                out_msg = tmp;
+                return true;
+            }
+        }
+        return false;
+    };
     dispatcher.dispatch(pen);
-    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
-        !wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmLButtonDown ||
+    WinMsg64 legacy{};
+    if (!fetch_legacy_mouse(legacy) || legacy.message != kWmMouseMove ||
+        !fetch_legacy_mouse(legacy) || legacy.message != kWmLButtonDown ||
         tmp.hwnd != hwnd || tmp.wParam != 1ULL || hle_GetMessageExtraInfo() != expected_extra) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: unified pen down sequence/tag mismatch\n");
         return false;
@@ -374,7 +386,7 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     drag.phys_y = 330.0f;
     drag.time_ms = 222;
     dispatcher.dispatch(drag);
-    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmMouseMove ||
+    if (!fetch_legacy_mouse(legacy) || legacy.message != kWmMouseMove ||
         tmp.wParam != 1ULL || tmp.lParam != ((330LL << 16) | 390LL) || hle_GetMessageExtraInfo() != expected_extra) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: captured drag was not delivered once with MK_LBUTTON to local coords\n");
         return false;
@@ -383,7 +395,7 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     lift.action = InputAction::Up;
     lift.time_ms = 224;
     dispatcher.dispatch(lift);
-    if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmLButtonUp ||
+    if (!fetch_legacy_mouse(legacy) || legacy.message != kWmLButtonUp ||
         tmp.hwnd != hwnd || tmp.wParam != 0ULL || hle_GetMessageExtraInfo() != expected_extra) {
         std::fprintf(stderr, "[WP2.6-C] FAIL: unified pen up mismatch\n");
         return false;
@@ -423,8 +435,16 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     router.process_packet(suppressed);
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
     const auto gated = dispatcher.dispatch(suppressed);
-    if (gated.posted || wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
-        std::fprintf(stderr, "[WP2.6-C] FAIL: CXO_SYSTEM-off pen message escaped unified gate\n");
+    bool saw_pointer_only = false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWmLButtonDown || tmp.message == kWmMouseMove || tmp.message == kWmLButtonUp) {
+            std::fprintf(stderr, "[WP2.6-C] FAIL: CXO_SYSTEM-off pen mouse message escaped unified gate\n");
+            return false;
+        }
+        if (tmp.message == kWmPointerUpdate || tmp.message == kWmPointerEnter) saw_pointer_only = true;
+    }
+    if (!gated.posted || !saw_pointer_only) {
+        std::fprintf(stderr, "[WP2.6-C] FAIL: Windows Ink pointer update missing with CXO_SYSTEM off\n");
         return false;
     }
     return true;
@@ -784,6 +804,166 @@ bool test_menu_capture_not_preempted_by_fresh_down() {
     return true;
 }
 
+bool test_windows_ink_default_pointer_pen_channel() {
+    auto& wm = WindowManager::instance();
+    auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
+    auto& pointer = recomp::input::PointerInputManager::instance();
+    auto& wt = WinTabManager::instance();
+    wm.reset_for_tests();
+    dispatcher.reset_for_tests();
+    pointer.reset_for_tests();
+    wt.reset_for_tests(); // SAI's Windows API mode has no active WinTab context.
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    wm.register_class_w(u"SaiInkCanvas", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"SaiInkCanvas", u"Ink Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 tmp{};
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    NormalizedMotionPacket pen{};
+    pen.tool = InputToolType::Stylus;
+    pen.action = InputAction::Down;
+    pen.device_id = 9;
+    pen.pointer_id = 5;
+    pen.phys_x = 100.0f;
+    pen.phys_y = 120.0f;
+    pen.pressure = 0.5f;
+    pen.time_ms = 100;
+    auto r = dispatcher.dispatch(pen);
+    if (!r.posted ||
+        !wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmPointerEnter ||
+        !wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmPointerDown ||
+        (tmp.wParam & 0xFFFFu) != 5u || tmp.lParam != ((120LL << 16) | 100LL)) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: Windows Ink DOWN message shape\n");
+        return false;
+    }
+    if ((hle_GetMessageExtraInfo() & ~0xFFULL) != kMiWpSignature) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: WM_POINTER missing MI_WP_SIGNATURE extra info\n");
+        return false;
+    }
+    uint32_t type = 0;
+    recomp::input::PointerPenInfoData down{};
+    if (!pointer.pointer_type(5, type) || type != kPtPen || !pointer.pen_info(5, down) ||
+        (down.pointerInfo.pointerFlags & (kPointerFlagDown | kPointerFlagInContact |
+                                          kPointerFlagFirstButton)) !=
+            (kPointerFlagDown | kPointerFlagInContact | kPointerFlagFirstButton) ||
+        down.pressure != 512u || down.penMask !=
+            (kPenMaskPressure | kPenMaskRotation | kPenMaskTiltX | kPenMaskTiltY)) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: GetPointerPenInfo DOWN snapshot type=%u flags=0x%x pressure=%u\n",
+                     type, down.pointerInfo.pointerFlags, down.pressure);
+        return false;
+    }
+
+    // A coalesced Android MOVE expands to chronological WM_POINTERUPDATE
+    // messages. Every queued message resolves to its own pressure/position
+    // snapshot even if the host has already submitted the final point.
+    std::array<HistoricalPoint, 2> hist{};
+    hist[0] = HistoricalPoint{110.0f, 120.0f, 0.25f, 0.0f, 0.0f, 110u};
+    hist[1] = HistoricalPoint{120.0f, 122.0f, 0.30f, 0.0f, 0.0f, 112u};
+    NormalizedMotionPacket move = pen;
+    move.action = InputAction::Move;
+    move.history = hist.data();
+    move.history_count = hist.size();
+    move.phys_x = 130.0f;
+    move.phys_y = 124.0f;
+    move.pressure = 0.6f;
+    move.time_ms = 114;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    if (!dispatcher.dispatch(move).posted) return false;
+    const int32_t want_x[3] = {110, 120, 130};
+    const uint32_t want_p[3] = {256u, 307u, 614u};
+    for (int i = 0; i < 3; ++i) {
+        if (!wm.fetch_message(&tmp, 0, 0, 0, false, true) || tmp.message != kWmPointerUpdate) {
+            std::fprintf(stderr, "[WP2.6-G] FAIL: missing UPDATE %d\n", i);
+            return false;
+        }
+        recomp::input::PointerPenInfoData info{};
+        if (!pointer.pen_info(5, info) || info.pointerInfo.ptPixelLocation.x != want_x[i] ||
+            info.pressure != want_p[i] ||
+            (info.pointerInfo.pointerFlags & (kPointerFlagUpdate | kPointerFlagInContact |
+                                              kPointerFlagFirstButton)) !=
+                (kPointerFlagUpdate | kPointerFlagInContact | kPointerFlagFirstButton)) {
+            std::fprintf(stderr, "[WP2.6-G] FAIL: UPDATE snapshot %d x=%d pressure=%u flags=0x%x\n",
+                         i, info.pointerInfo.ptPixelLocation.x, info.pressure,
+                         info.pointerInfo.pointerFlags);
+            return false;
+        }
+        if (i == 1) {
+            uint32_t count = 1;
+            recomp::input::PointerPenInfoData hist_out{};
+            if (!pointer.pen_info_history(5, count, &hist_out) || hist_out.pressure != want_p[i]) {
+                std::fprintf(stderr, "[WP2.6-G] FAIL: GetPointerPenInfoHistory snapshot mismatch\n");
+                return false;
+            }
+        }
+    }
+    pen.action = InputAction::Up;
+    pen.phys_x = 140.0f;
+    pen.phys_y = 125.0f;
+    pen.pressure = 0.0f;
+    pen.time_ms = 130;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    if (dispatcher.dispatch(pen).message == kWmPointerUp &&
+        wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        // The pointer message is queued before the legacy mouse fallback; some
+        // configurations only dispatch the latter, so consume until found.
+    }
+    bool saw_pointer_up = tmp.message == kWmPointerUp;
+    while (!saw_pointer_up && wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        saw_pointer_up = tmp.message == kWmPointerUp;
+    }
+    if (!saw_pointer_up ||
+        !pointer.pen_info(5, down) ||
+        (down.pointerInfo.pointerFlags & (kPointerFlagUp | kPointerFlagInContact)) != kPointerFlagUp ||
+        down.pressure != 0u || pointer.has_active_contact()) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: Windows Ink UP did not close pressure/contact\n");
+        return false;
+    }
+
+    // Global Android cancel (even labelled as finger) terminates an active
+    // Windows Ink contact with an UP|CANCELED packet.
+    pen.action = InputAction::Down;
+    pen.phys_x = 150.0f;
+    pen.pressure = 0.4f;
+    pen.time_ms = 200;
+    dispatcher.dispatch(pen);
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    NormalizedMotionPacket cancel{};
+    cancel.tool = InputToolType::Finger;
+    cancel.action = InputAction::Cancel;
+    cancel.phys_x = 155.0f;
+    cancel.phys_y = 125.0f;
+    cancel.time_ms = 220;
+    dispatcher.dispatch(cancel);
+    bool saw_cancel_up = false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWmPointerUp) {
+            saw_cancel_up = true;
+            break;
+        }
+    }
+    if (!saw_cancel_up || !pointer.pen_info(5, down) ||
+        (down.pointerInfo.pointerFlags & kPointerFlagCanceled) == 0u ||
+        pointer.has_active_contact()) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: Windows Ink cancel did not emit UP|CANCELED\n");
+        return false;
+    }
+
+    // Finger input stays on the existing Win32 mouse path in the same mode.
+    NormalizedMotionPacket finger{};
+    finger.tool = InputToolType::Finger;
+    finger.action = InputAction::Down;
+    finger.phys_x = 100.0f;
+    finger.phys_y = 120.0f;
+    finger.time_ms = 500;
+    auto finger_result = dispatcher.dispatch(finger);
+    if (!finger_result.posted || finger_result.message != kWmLButtonDown) {
+        std::fprintf(stderr, "[WP2.6-G] FAIL: finger no longer uses mouse path in Windows Ink mode\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -794,13 +974,15 @@ int main() {
     if (!test_palm_rejection_eraser_and_ring_edge_preservation()) fail_mask |= (1u << 3);
     if (!test_stylus_cancel_recovery_and_ring_priority()) fail_mask |= (1u << 4);
     if (!test_menu_capture_not_preempted_by_fresh_down()) fail_mask |= (1u << 5);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s)\n",
+    if (!test_windows_ink_default_pointer_pen_channel()) fail_mask |= (1u << 6);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
                 (fail_mask & 4u) ? "FAIL" : "PASS",
                 (fail_mask & 8u) ? "FAIL" : "PASS",
                 (fail_mask & 16u) ? "FAIL" : "PASS",
-                (fail_mask & 32u) ? "FAIL" : "PASS");
+                (fail_mask & 32u) ? "FAIL" : "PASS",
+                (fail_mask & 64u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }
