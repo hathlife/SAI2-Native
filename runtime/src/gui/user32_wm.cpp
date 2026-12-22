@@ -238,11 +238,16 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
         // WS_CHILD children. Owned popups are deliberately not in children,
         // so collect them separately; otherwise an owned popup submenu leaks
         // after its owning menu is torn down and stays painted over the app.
-        for (const auto& entry : windows_) {
-            const auto& candidate = entry.second;
-            if (candidate && !candidate->destroyed && candidate->parent_hwnd == hwnd &&
+        // Walk z_order_ from topmost down for deterministic teardown order.
+        for (auto zit = z_order_.rbegin(); zit != z_order_.rend(); ++zit) {
+            const uint64_t oh = *zit;
+            if (oh == hwnd) continue;
+            auto oit = windows_.find(oh);
+            if (oit == windows_.end() || !oit->second) continue;
+            const auto& candidate = oit->second;
+            if (!candidate->destroyed && candidate->parent_hwnd == hwnd &&
                 (candidate->style & 0x40000000u /*WS_CHILD*/) == 0) {
-                owned.push_back(entry.first);
+                owned.push_back(oh);
             }
         }
         proc = it->second->wndproc_rip;
@@ -671,10 +676,14 @@ void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return;
-        it->second->client_rect = client;
-        it->second->nc_hit_dirty = true;
+        auto& win = *it->second;
+        win.client_rect = client;
+        win.nc_hit_dirty = true;
+        if (win.visible && win.w > 0 && win.h > 0) {
+            win.needs_paint = true;
+            win.dirty_rect = WinRect{0, 0, win.w, win.h};
+        }
     }
-    GdiManager::instance().forget_window(hwnd);
 }
 
 void WindowManager::invalidate_nonclient_hit_cache(uint64_t hwnd) {
@@ -854,23 +863,37 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
     return true;
 }
 
-bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags) {
+namespace {
+struct WindowPos64 {
+    uint64_t hwnd;
+    uint64_t hwnd_insert_after;
+    int32_t x, y, cx, cy;
+    uint32_t flags;
+    uint32_t reserved;
+};
+static_assert(sizeof(WindowPos64) == 40);
+} // namespace
+
+bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags,
+                                   bool notify_compositor) {
     constexpr uint32_t kSwpNoSize = 0x0001u;
     constexpr uint32_t kSwpNoMove = 0x0002u;
+    constexpr uint32_t kSwpNoZOrder = 0x0004u;
     constexpr uint32_t kSwpShowWindow = 0x0040u;
     constexpr uint32_t kSwpHideWindow = 0x0080u;
     constexpr uint32_t kSwpFrameChanged = 0x0020u;
     uint64_t proc = 0;
     bool size_changed = false;
     bool pos_changed = false;
+    bool vis_changed = false;
     bool now_vis = false;
-    uint64_t size_state = 0;
     int32_t nx = 0, ny = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return false;
         auto& win = *it->second;
+        const bool was_vis = win.visible;
         if ((flags & kSwpNoMove) == 0) {
             pos_changed = (win.x != x || win.y != y);
             win.x = x;
@@ -885,14 +908,13 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         }
         if (flags & kSwpShowWindow) win.visible = true;
         if (flags & kSwpHideWindow) win.visible = false;
+        vis_changed = (win.visible != was_vis);
         if (!win.maximized && !win.minimized) {
             win.restore_x = win.x;
             win.restore_y = win.y;
             win.restore_w = win.w;
             win.restore_h = win.h;
         }
-        size_state = win.maximized ? 2u /*SIZE_MAXIMIZED*/ :
-                     (win.minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
         nx = win.x;
         ny = win.y;
         now_vis = win.visible;
@@ -904,18 +926,12 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     }
     const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
     if (refresh_frame) refresh_nonclient_metrics(hwnd);
-    if (proc != 0) {
-        // Win32 delivers WM_WINDOWPOSCHANGED for every SetWindowPos. SAI's
-        // floating-frame proc uses this notification to lay out the docked
-        // panel after SetParent moves it into the new frame.
-        struct WindowPos64 {
-            uint64_t hwnd;
-            uint64_t hwnd_insert_after;
-            int32_t x, y, cx, cy;
-            uint32_t flags;
-            uint32_t reserved;
-        };
-        static_assert(sizeof(WindowPos64) == 40);
+    const bool send_pos_changed = pos_changed || size_changed || vis_changed ||
+                                  ((flags & kSwpFrameChanged) != 0) || ((flags & kSwpNoZOrder) == 0) ||
+                                  ((flags & 0x17u) == 0x17u);
+    if (proc != 0 && send_pos_changed) {
+        // Win32 delivers WM_WINDOWPOSCHANGED; DefWindowProcW derives WM_MOVE
+        // and WM_SIZE from WINDOWPOS.flags when the WndProc forwards it.
         auto* pos = static_cast<WindowPos64*>(recomp::mem::hle_calloc(1, sizeof(WindowPos64)));
         if (pos) {
             pos->hwnd = hwnd;
@@ -929,34 +945,19 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
                     pos->cy = it->second->h;
                 }
             }
-            pos->flags = flags;
-            send_message(hwnd, 0x0047u /*WM_WINDOWPOSCHANGED*/, 0ULL,
+            uint32_t out_flags = flags;
+            if (!pos_changed) out_flags |= kSwpNoMove;
+            if (!size_changed) out_flags |= kSwpNoSize;
+            pos->flags = out_flags;
+            send_message(hwnd, kWmWindowPosChanged, 0ULL,
                          static_cast<int64_t>(reinterpret_cast<uintptr_t>(pos)));
             recomp::mem::hle_free(pos);
         }
     }
-    if (pos_changed && proc != 0) {
-        WinRect client{};
-        get_client_bounds(hwnd, &client);
-        const int32_t move_x = nx + client.left;
-        const int32_t move_y = ny + client.top;
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(move_x & 0xFFFF));
-        call_window_proc_w(proc, hwnd, kWmMove, 0ULL, lp);
-    }
-    if (size_changed && proc != 0) {
-        WinRect client{};
-        get_client_bounds(hwnd, &client);
-        const int32_t client_w = std::max<int32_t>(0, client.right - client.left);
-        const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
-        const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
-                                                static_cast<uint32_t>(client_w & 0xFFFF));
-        call_window_proc_w(proc, hwnd, kWmSize, size_state, lp);
-    }
     if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {
         request_nonclient_paint(hwnd, false);
     }
-    if (now_vis) notify_compositor_unlocked();
+    if (notify_compositor && (now_vis || vis_changed)) notify_compositor_unlocked();
     return true;
 }
 
@@ -1040,10 +1041,13 @@ uint64_t WindowManager::set_parent(uint64_t hwnd, uint64_t new_parent) {
         }
     }
     it->second->parent_hwnd = new_parent;
-    if (new_parent != 0) {
+    if (new_parent != 0 && (it->second->style & 0x40000000u /*WS_CHILD*/) != 0) {
         auto np = windows_.find(new_parent);
         if (np != windows_.end() && np->second) {
-            np->second->children.push_back(hwnd);
+            auto& ch = np->second->children;
+            if (std::find(ch.begin(), ch.end(), hwnd) == ch.end()) {
+                ch.push_back(hwnd);
+            }
         }
     }
     return old_parent;
@@ -1377,6 +1381,43 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
     case kWmPaint:
         validate_rect(hwnd, nullptr);
         return 0;
+    case kWmWindowPosChanged: {
+        const auto* pos = reinterpret_cast<const WindowPos64*>(static_cast<uintptr_t>(lp));
+        if (!pos) return 0;
+        uint64_t proc = 0;
+        uint64_t size_state = 0;
+        int32_t wx = pos->x;
+        int32_t wy = pos->y;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = windows_.find(hwnd);
+            if (it == windows_.end() || !it->second) return 0;
+            proc = it->second->wndproc_rip;
+            size_state = it->second->maximized ? 2u /*SIZE_MAXIMIZED*/ :
+                         (it->second->minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
+            wx = it->second->x;
+            wy = it->second->y;
+        }
+        if (proc != 0 && (pos->flags & 0x0002u /*SWP_NOMOVE*/) == 0) {
+            WinRect client{};
+            get_client_bounds(hwnd, &client);
+            const int32_t move_x = wx + client.left;
+            const int32_t move_y = wy + client.top;
+            const int64_t move_lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
+                                                         static_cast<uint32_t>(move_x & 0xFFFF));
+            call_window_proc_w(proc, hwnd, kWmMove, 0ULL, move_lp);
+        }
+        if (proc != 0 && (pos->flags & 0x0001u /*SWP_NOSIZE*/) == 0) {
+            WinRect client{};
+            get_client_bounds(hwnd, &client);
+            const int32_t client_w = std::max<int32_t>(0, client.right - client.left);
+            const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
+            const int64_t size_lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
+                                                         static_cast<uint32_t>(client_w & 0xFFFF));
+            call_window_proc_w(proc, hwnd, kWmSize, size_state, size_lp);
+        }
+        return 0;
+    }
     case kWmNcHitTest:
         return 1; // HTCLIENT
     case kWmImeComposition:

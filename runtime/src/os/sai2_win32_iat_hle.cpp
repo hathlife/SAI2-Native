@@ -1801,6 +1801,13 @@ void u32_RegisterClassExW(CPUContext* c) {
     c->gpr[0] = atom;
 }
 static void sfl_sync_primary_caption_controls();
+struct FloatPanelDockSize {
+    int32_t width = 0;
+    int32_t height = 0;
+};
+static std::mutex g_window_policy_mu;
+static std::unordered_map<uint64_t, bool> g_pending_default_center;
+static std::unordered_map<uint64_t, FloatPanelDockSize> g_float_panel_dock_sizes;
 
 void u32_CreateWindowExW(CPUContext* c) {
     note_api(1, "user32!CreateWindowExW");
@@ -1837,14 +1844,21 @@ void u32_CreateWindowExW(CPUContext* c) {
         if (parent != 0 &&
             parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
             cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0 &&
-            !(w == 140 && h == 26) && sfl_default_position) {
-            const auto centered = recomp::host::sai2_centered_default_rect(
-                wm.get_system_metrics(recomp::gui::kSmCxScreen),
-                wm.get_system_metrics(recomp::gui::kSmCyScreen), w, h);
-            if (centered.width > 0 && centered.height > 0) {
-                // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE. Children created
-                // during WM_CREATE are parent-relative and move with the owner.
-                wm.set_window_pos(hwnd, centered.x, centered.y, centered.width, centered.height, 0x15u);
+            sfl_default_position) {
+            if (w == 140 && h == 26) {
+                // Defer default centering until the first non-zero self-layout
+                // resize; once moved or centered, never hijack (0,0) again.
+                std::lock_guard<std::mutex> lk(g_window_policy_mu);
+                g_pending_default_center[hwnd] = true;
+            } else {
+                const auto centered = recomp::host::sai2_centered_default_rect(
+                    wm.get_system_metrics(recomp::gui::kSmCxScreen),
+                    wm.get_system_metrics(recomp::gui::kSmCyScreen), w, h);
+                if (centered.width > 0 && centered.height > 0) {
+                    // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE. Children created
+                    // during WM_CREATE are parent-relative and move with the owner.
+                    wm.set_window_pos(hwnd, centered.x, centered.y, centered.width, centered.height, 0x15u);
+                }
             }
         }
         if (parent != 0 &&
@@ -1907,6 +1921,11 @@ void u32_DestroyWindow(CPUContext* c) {
             wm.invalidate_rect(visible.hwnd, nullptr);
         }
         sfl_sync_primary_caption_controls();
+    }
+    if (hwnd != 0) {
+        std::lock_guard<std::mutex> lk(g_window_policy_mu);
+        g_pending_default_center.erase(hwnd);
+        g_float_panel_dock_sizes.erase(hwnd);
     }
     if (hwnd != 0 && hwnd == tel().file_browser_hwnd.load(std::memory_order_relaxed)) {
         tel().file_browser_hwnd.store(0, std::memory_order_release);
@@ -2176,21 +2195,30 @@ void u32_MoveWindow(CPUContext* c) {
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
         static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)), a6(c) != 0) ? 1ULL : 0ULL;
 }
-struct FloatPanelDockSize {
-    int32_t width = 0;
-    int32_t height = 0;
+struct DeferredWindowPosEntry {
+    uint64_t hwnd = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t cx = 0;
+    int32_t cy = 0;
+    uint32_t flags = 0;
 };
-static std::unordered_map<uint64_t, FloatPanelDockSize> g_float_panel_dock_sizes;
+static constexpr size_t kMaxActiveDeferBatches = 64;
+static constexpr size_t kMaxDeferredEntriesPerBatch = 1024;
+static std::mutex g_defer_pos_mu;
+static uint64_t g_next_hdwp = 0x33000100ULL;
+static std::unordered_map<uint64_t, std::vector<DeferredWindowPosEntry>> g_defer_batches;
 
 void u32_SetWindowPos(CPUContext* c) {
     note_api(1, "user32!SetWindowPos");
     auto& wm = recomp::gui::WindowManager::instance();
+    const uint64_t hwnd = a1(c);
     int32_t x = static_cast<int32_t>(a3(c));
     int32_t y = static_cast<int32_t>(a4(c));
     int32_t cx = static_cast<int32_t>(a5(c));
     int32_t cy = static_cast<int32_t>(a6(c));
     uint32_t flags = static_cast<uint32_t>(a7(c));
-    if (a1(c) == tel().file_browser_hwnd.load(std::memory_order_acquire) && flags == 0x16u &&
+    if (hwnd == tel().file_browser_hwnd.load(std::memory_order_acquire) && flags == 0x16u &&
         !tel().file_browser_default_rect_applied.exchange(true, std::memory_order_acq_rel)) {
         const auto rect = recomp::host::sai2_file_browser_default_rect(
             wm.get_system_metrics(recomp::gui::kSmCxScreen),
@@ -2203,19 +2231,26 @@ void u32_SetWindowPos(CPUContext* c) {
             flags &= ~0x0002u /*SWP_NOMOVE*/;
         }
     }
-    if (cx == 0 && cy == 0 && (flags & 0x0001u /*SWP_NOSIZE*/) == 0 && a1(c) != 0) {
-        recomp::gui::WinRect before{};
-        if (wm.get_window_rect(a1(c), &before)) {
-            const int32_t before_w = before.right - before.left;
-            const int32_t before_h = before.bottom - before.top;
-            if (before_w > 0 && before_h > 0) {
-                g_float_panel_dock_sizes[a1(c)] = FloatPanelDockSize{before_w, before_h};
+    if (hwnd != 0 && (flags & 0x0001u /*SWP_NOSIZE*/) == 0) {
+        if (cx == 0 && cy == 0) {
+            recomp::gui::WinRect before{};
+            if (wm.get_window_rect(hwnd, &before)) {
+                const int32_t before_w = before.right - before.left;
+                const int32_t before_h = before.bottom - before.top;
+                if (before_w > 0 && before_h > 0) {
+                    std::lock_guard<std::mutex> lk(g_window_policy_mu);
+                    g_float_panel_dock_sizes[hwnd] = FloatPanelDockSize{before_w, before_h};
+                }
             }
+        } else {
+            std::lock_guard<std::mutex> lk(g_window_policy_mu);
+            g_float_panel_dock_sizes.erase(hwnd);
         }
-    } else if (a1(c) != 0) {
-        g_float_panel_dock_sizes.erase(a1(c));
     }
-    const uint64_t hwnd = a1(c);
+    if (hwnd != 0 && (flags & 0x0002u /*SWP_NOMOVE*/) == 0 && (x != 0 || y != 0)) {
+        std::lock_guard<std::mutex> lk(g_window_policy_mu);
+        g_pending_default_center.erase(hwnd);
+    }
     const uint32_t window_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16));
     const bool owned_floating_root =
         hwnd != 0 && (window_style & 0x40000000u /*WS_CHILD*/) == 0 &&
@@ -2223,13 +2258,13 @@ void u32_SetWindowPos(CPUContext* c) {
         wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed);
     bool centered_floating_root = false;
     if (owned_floating_root && cx > 0 && cy > 0 && (flags & 0x0002u /*SWP_NOMOVE*/) != 0) {
+        bool should_center = false;
+        {
+            std::lock_guard<std::mutex> lk(g_window_policy_mu);
+            should_center = g_pending_default_center.erase(hwnd) > 0;
+        }
         recomp::gui::WinRect current{};
-        if (wm.get_window_rect_local(hwnd, &current) && current.left == 0 && current.top == 0) {
-            // SAI may remember the previous Filter/Adjustment pane position
-            // (including a stale 0,0) in settings2.ssd. Treat the first
-            // zero-origin self-layout of any owned SFL root as its default
-            // placement and center it. Explicitly dragged/saved positions are
-            // non-zero and fall through untouched.
+        if (should_center && wm.get_window_rect_local(hwnd, &current) && current.left == 0 && current.top == 0) {
             const auto centered = recomp::host::sai2_centered_default_rect(
                 wm.get_system_metrics(recomp::gui::kSmCxScreen),
                 wm.get_system_metrics(recomp::gui::kSmCyScreen), cx, cy);
@@ -2256,15 +2291,70 @@ void u32_SetWindowPos(CPUContext* c) {
         }
     }
 }
-void u32_BeginDeferWindowPos(CPUContext* c) { note_api(1, "user32!BeginDeferWindowPos"); c->gpr[0] = 0x33000100ULL; }
+void u32_BeginDeferWindowPos(CPUContext* c) {
+    note_api(1, "user32!BeginDeferWindowPos");
+    std::lock_guard<std::mutex> lk(g_defer_pos_mu);
+    while (g_defer_batches.size() >= kMaxActiveDeferBatches) {
+        auto oldest = g_defer_batches.begin();
+        for (auto it = g_defer_batches.begin(); it != g_defer_batches.end(); ++it) {
+            if (it->first < oldest->first) oldest = it;
+        }
+        g_defer_batches.erase(oldest);
+    }
+    const uint64_t hdwp = g_next_hdwp;
+    g_next_hdwp += 0x10ULL;
+    g_defer_batches[hdwp].reserve(std::min<int32_t>(std::max<int32_t>(1, static_cast<int32_t>(a1(c))), 128));
+    c->gpr[0] = hdwp;
+}
 void u32_DeferWindowPos(CPUContext* c) {
     note_api(1, "user32!DeferWindowPos");
-    recomp::gui::WindowManager::instance().set_window_pos(
-        a2(c), static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)),
-        static_cast<int32_t>(a6(c)), static_cast<int32_t>(a7(c)), static_cast<uint32_t>(a8(c)));
-    c->gpr[0] = a1(c);
+    const uint64_t hdwp = a1(c);
+    DeferredWindowPosEntry entry{};
+    entry.hwnd = a2(c);
+    entry.x = static_cast<int32_t>(a4(c));
+    entry.y = static_cast<int32_t>(a5(c));
+    entry.cx = static_cast<int32_t>(a6(c));
+    entry.cy = static_cast<int32_t>(a7(c));
+    entry.flags = static_cast<uint32_t>(a8(c));
+    std::lock_guard<std::mutex> lk(g_defer_pos_mu);
+    auto it = g_defer_batches.find(hdwp);
+    if (it == g_defer_batches.end()) {
+        c->gpr[0] = 0ULL;
+        return;
+    }
+    if (entry.hwnd == 0) {
+        c->gpr[0] = hdwp;
+        return;
+    }
+    if (it->second.size() >= kMaxDeferredEntriesPerBatch) {
+        g_defer_batches.erase(it);
+        c->gpr[0] = 0ULL;
+        return;
+    }
+    it->second.push_back(entry);
+    c->gpr[0] = hdwp;
 }
-void u32_EndDeferWindowPos(CPUContext* c) { note_api(1, "user32!EndDeferWindowPos"); c->gpr[0] = 1ULL; }
+void u32_EndDeferWindowPos(CPUContext* c) {
+    note_api(1, "user32!EndDeferWindowPos");
+    const uint64_t hdwp = a1(c);
+    std::vector<DeferredWindowPosEntry> batch;
+    {
+        std::lock_guard<std::mutex> lk(g_defer_pos_mu);
+        auto it = g_defer_batches.find(hdwp);
+        if (it == g_defer_batches.end()) {
+            c->gpr[0] = 0ULL;
+            return;
+        }
+        batch = std::move(it->second);
+        g_defer_batches.erase(it);
+    }
+    auto& wm = recomp::gui::WindowManager::instance();
+    for (const auto& e : batch) {
+        wm.set_window_pos(e.hwnd, e.x, e.y, e.cx, e.cy, e.flags, /*notify_compositor=*/false);
+    }
+    if (!batch.empty()) wm.notify_compositor();
+    c->gpr[0] = 1ULL;
+}
 void u32_IsWindowVisible(CPUContext* c) {
     note_api(1, "user32!IsWindowVisible");
     c->gpr[0] = recomp::gui::WindowManager::instance().is_window_visible(a1(c)) ? 1ULL : 0ULL;
@@ -2292,12 +2382,19 @@ void u32_SetParent(CPUContext* c) {
     auto& wm = recomp::gui::WindowManager::instance();
     const uint64_t old_parent_result = wm.set_parent(hwnd, new_parent);
     if (old_parent_result != new_parent) {
-        // Native SetParent hides/reparents/repositions and sends
-        // WM_WINDOWPOSCHANGED. SAI's floating frame needs that notification
-        // to fit the reparented dock pane to its client area.
-        wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x17u /*NOMOVE|NOSIZE|NOZORDER|NOACTIVATE*/);
-        const auto saved = g_float_panel_dock_sizes.find(hwnd);
-        if (saved != g_float_panel_dock_sizes.end() && new_parent != 0 &&
+        FloatPanelDockSize saved_size{};
+        bool has_saved_size = false;
+        {
+            std::lock_guard<std::mutex> lk(g_window_policy_mu);
+            const auto saved = g_float_panel_dock_sizes.find(hwnd);
+            if (saved != g_float_panel_dock_sizes.end()) {
+                saved_size = saved->second;
+                has_saved_size = true;
+                g_float_panel_dock_sizes.erase(saved);
+            }
+        }
+        bool resized_into_frame = false;
+        if (has_saved_size && new_parent != 0 &&
             new_parent != tel().primary_hwnd.load(std::memory_order_relaxed)) {
             const auto root_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(new_parent, -16));
             recomp::gui::WinRect root{};
@@ -2306,15 +2403,19 @@ void u32_SetParent(CPUContext* c) {
             const int32_t root_h = root.bottom - root.top;
             // SAI's panel separation creates a 140x26 sflRootWindow frame in
             // WM_CREATE, shrinks the docked child to zero and reparents it.
-            // Native geometry fills the frame from the docked size; HLE's
-            // earlier reparent path left both at zero/title-only dimensions.
+            // Resize the new floating frame first so the reparented child gets
+            // valid client bounds on its very first WM_WINDOWPOSCHANGED.
             if ((root_style & 0x40000000u) == 0 && root_w == 140 && root_h == 26 &&
                 wm.get_parent(new_parent) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
                 const auto centered = recomp::host::sai2_centered_default_rect(
                     wm.get_system_metrics(recomp::gui::kSmCxScreen),
                     wm.get_system_metrics(recomp::gui::kSmCyScreen),
-                    saved->second.width, saved->second.height);
+                    saved_size.width, saved_size.height);
                 if (centered.width > 0 && centered.height > 0) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_window_policy_mu);
+                        g_pending_default_center.erase(new_parent);
+                    }
                     wm.set_window_pos(new_parent, centered.x, centered.y,
                                       centered.width, centered.height, 0x14u);
                     recomp::gui::WinRect client{};
@@ -2323,12 +2424,17 @@ void u32_SetParent(CPUContext* c) {
                         const int32_t ch = client.bottom - client.top;
                         if (cw > 0 && ch > 0) {
                             wm.set_window_pos(hwnd, 0, 0, cw, ch, 0x14u);
+                            resized_into_frame = true;
                         }
                     }
                 }
             }
         }
-        g_float_panel_dock_sizes.erase(hwnd);
+        if (!resized_into_frame) {
+            // Native SetParent sends WM_WINDOWPOSCHANGED so the new parent can
+            // lay out the reparented child.
+            wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x17u /*NOMOVE|NOSIZE|NOZORDER|NOACTIVATE*/);
+        }
     }
     if (old_parent_result != new_parent) {
         // Reparenting a dock pane tears down the old dock layout. SAI's status
@@ -4855,7 +4961,16 @@ Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry() {
 
 void reset_sai2_win32_telemetry() {
     auto& t = tel();
-    g_float_panel_dock_sizes.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_window_policy_mu);
+        g_float_panel_dock_sizes.clear();
+        g_pending_default_center.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_defer_pos_mu);
+        g_defer_batches.clear();
+        g_next_hdwp = 0x33000100ULL;
+    }
     sfl_glyph_refresh_timer().cancel();
     t.total_calls.store(0);
     t.k32_calls.store(0);

@@ -36,7 +36,9 @@ inline constexpr uint32_t kWmGetTextLength = 0x000Eu;
 inline constexpr uint32_t kWmPaint = 0x000Fu;
 inline constexpr uint32_t kWmClose = 0x0010u;
 inline constexpr uint32_t kWmQuit = 0x0012u;
+inline constexpr uint32_t kWmEraseBkgnd = 0x0014u;
 inline constexpr uint32_t kWmCancelMode = 0x001Fu;
+inline constexpr uint32_t kWmWindowPosChanged = 0x0047u;
 inline constexpr uint32_t kWmNcCreate = 0x0081u;
 inline constexpr uint32_t kWmNcDestroy = 0x0082u;
 inline constexpr uint32_t kWmNcCalcSize = 0x0083u;
@@ -291,7 +293,9 @@ public:
     bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
     bool client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t cy, int32_t* out_x, int32_t* out_y) const;
     bool move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint);
-    bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags);
+    bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags,
+                        bool notify_compositor = true);
+    void notify_compositor() { notify_compositor_unlocked(); }
     // UI-thread-safe position update: changes only geometry and queues WM_MOVE
     // for the owning Guest thread (never executes Guest WndProc synchronously).
     bool move_window_async(uint64_t hwnd, int32_t x, int32_t y);

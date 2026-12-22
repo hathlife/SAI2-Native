@@ -293,6 +293,8 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         forget_window(hwnd);
         return nullptr;
     }
+    WinRect cur_client{0, 0, w, h};
+    WindowManager::instance().get_client_bounds(hwnd, &cur_client);
 
     uint64_t previous_handle = 0;
     std::shared_ptr<GdiObject> previous;
@@ -323,11 +325,46 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         auto fit = objs_.find(hbmp);
         if (fit != objs_.end()) fresh = fit->second;
         if (fresh && fresh->topdown_pixels()) {
-            // Guest heap reuse is common after closing Options. Never expose
-            // stale pixels from a retired surface while a control has not yet
-            // painted its entire new client/non-client DIB.
-            std::memset(fresh->topdown_pixels(), 0, static_cast<size_t>(fresh->stride_bytes) * fresh->height);
-            fresh->has_pixels = true;
+            fresh->client_left = std::clamp(cur_client.left, 0, fresh->width);
+            fresh->client_top = std::clamp(cur_client.top, 0, fresh->height);
+            // Initialize newly allocated surfaces to a neutral Win32 UI face
+            // (COLOR_BTNFACE light gray) instead of solid black so partial
+            // non-client repaints during resize never flash pitch-black blocks.
+            uint8_t* dst_px = fresh->topdown_pixels();
+            const size_t total_px = static_cast<size_t>(fresh->width) * static_cast<size_t>(fresh->height);
+            for (size_t i = 0; i < total_px; ++i) {
+                dst_px[i * 4 + 0] = 0xF0u;
+                dst_px[i * 4 + 1] = 0xF0u;
+                dst_px[i * 4 + 2] = 0xF0u;
+                dst_px[i * 4 + 3] = 0xFFu;
+            }
+            if (previous && previous->topdown_pixels() && previous->has_pixels &&
+                previous->width > 0 && previous->height > 0) {
+                const bool same_client_origin =
+                    (previous->client_left == fresh->client_left && previous->client_top == fresh->client_top);
+                const int32_t src_x0 = same_client_origin ? 0 : std::clamp(previous->client_left, 0, previous->width);
+                const int32_t src_y0 = same_client_origin ? 0 : std::clamp(previous->client_top, 0, previous->height);
+                const int32_t dst_x0 = same_client_origin ? 0 : fresh->client_left;
+                const int32_t dst_y0 = same_client_origin ? 0 : fresh->client_top;
+                const int32_t copy_w = std::min(previous->width - src_x0, fresh->width - dst_x0);
+                const int32_t copy_h = std::min(previous->height - src_y0, fresh->height - dst_y0);
+                if (copy_w > 0 && copy_h > 0) {
+                    const uint8_t* src_px = previous->topdown_pixels();
+                    const size_t row_bytes = static_cast<size_t>(copy_w) * 4u;
+                    for (int32_t y = 0; y < copy_h; ++y) {
+                        std::memcpy(dst_px + static_cast<size_t>(dst_y0 + y) * fresh->stride_bytes +
+                                        static_cast<size_t>(dst_x0) * 4u,
+                                    src_px + static_cast<size_t>(src_y0 + y) * previous->stride_bytes +
+                                        static_cast<size_t>(src_x0) * 4u,
+                                    row_bytes);
+                    }
+                }
+                fresh->has_pixels = true;
+            } else {
+                // Keep has_pixels false on brand-new surfaces until an actual
+                // draw call writes pixels, avoiding blank flashes.
+                fresh->has_pixels = false;
+            }
         }
         // A second allocator may have installed a correctly sized surface
         // while we released mu_ to allocate. Keep that one and discard ours.
@@ -471,10 +508,11 @@ bool GdiManager::delete_dc(uint64_t hdc) {
 
 uint64_t GdiManager::begin_paint(uint64_t hwnd, PaintStruct64* out_ps) {
     const uint64_t hdc = get_dc(hwnd);
+    const int64_t erased = hdc ? WindowManager::instance().send_message(hwnd, kWmEraseBkgnd, hdc, 0LL) : 0;
     if (out_ps) {
         std::memset(out_ps, 0, sizeof(*out_ps));
         out_ps->hdc = hdc;
-        out_ps->fErase = 1;
+        out_ps->fErase = (erased != 0) ? 0 : 1;
         WindowManager::instance().get_client_rect(hwnd, &out_ps->rcPaint);
     }
     return hdc;

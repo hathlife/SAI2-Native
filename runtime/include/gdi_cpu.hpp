@@ -101,6 +101,8 @@ struct GdiObject {
     bool guest_dirty = false;
     bool compositor_dirty = false;
     bool has_pixels = false;
+    int32_t client_left = 0;
+    int32_t client_top = 0;
 
     uint8_t* topdown_pixels() noexcept {
         return top_down ? guest_bits : (topdown_mirror.empty() ? nullptr : topdown_mirror.data());
