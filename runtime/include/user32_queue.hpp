@@ -223,6 +223,10 @@ struct ThreadMessageQueue {
 
 // Implemented in agdk_stylus_bridge.cpp / user32_wm.cpp
 extern thread_local uint64_t t_last_msg_extra_info;
+// Synthetic timestamp of the queued message currently being processed. The
+// Windows Ink bridge uses its full 32-bit value to identify a snapshot; the
+// public GetMessageExtraInfo signature is only 8-bit-index capable.
+extern thread_local uint32_t t_current_queued_message_time;
 extern uint64_t hle_GetMessageExtraInfo() noexcept;
 
 // Native C++ handler hook (optional override for unit tests and HLE built-in window classes)
@@ -518,6 +522,7 @@ public:
                     if (matches_filter(it->msg, filter_hwnd, min_msg, max_msg)) {
                         *out_msg = it->msg;
                         t_last_msg_extra_info = it->extra_info;
+                        t_current_queued_message_time = it->msg.time;
                         if (remove_msg) {
                             sync_pointer_button_key_state(it->msg.message);
                             q->posted_queue.erase(it);
@@ -531,6 +536,7 @@ public:
                     out_msg->message = kWmQuit;
                     out_msg->wParam = static_cast<uint64_t>(q->quit_code);
                     t_last_msg_extra_info = 0;
+                    t_current_queued_message_time = 0;
                     if (remove_msg) q->quit_posted = false;
                     return true;
                 }
@@ -538,6 +544,7 @@ public:
             // Level 4: synthesized WM_PAINT and monotonic WM_TIMER
             if (try_synthesize_paint_or_timer(current_guest_tid(), filter_hwnd, min_msg, max_msg, remove_msg, out_msg)) {
                 t_last_msg_extra_info = 0;
+                t_current_queued_message_time = 0;
                 return true;
             }
             if (!blocking) return false;

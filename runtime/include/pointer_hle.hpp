@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -113,7 +114,9 @@ public:
     void reset_state() noexcept {
         std::lock_guard<std::mutex> lk(mu_);
         snapshots_.fill(PointerSnapshot{});
-        next_snapshot_ = 1;
+        next_generation_ = 1;
+        latest_generation_ = 0;
+        guest_pointer_api_used_.store(false, std::memory_order_release);
         next_frame_ = 1;
         contact_active_ = false;
         contact_eraser_ = false;
@@ -264,28 +267,11 @@ public:
 
         if (pkt.action == InputAction::Move) {
             if (!contact_active_ || pointer_id != contact_id_) return result;
-            // Android batches historical samples in one MotionEvent. Emit them
-            // chronologically as separate updates; each gets its own snapshot.
-            if (pkt.history && pkt.history_count > 0) {
-                for (size_t i = 0; i < pkt.history_count; ++i) {
-                    const auto& hp = pkt.history[i];
-                    const int32_t hx = std::clamp(
-                        static_cast<int32_t>(std::lround(hp.phys_x / static_cast<float>(sc))), 0,
-                        width - 1);
-                    const int32_t hy = std::clamp(
-                        static_cast<int32_t>(std::lround(hp.phys_y / static_cast<float>(sc))), 0,
-                        height - 1);
-                    const uint32_t flags = kPointerFlagInRange | kPointerFlagInContact |
-                                           kPointerFlagFirstButton | kPointerFlagPrimary |
-                                           kPointerFlagConfidence | kPointerFlagUpdate;
-                    result = post_sample_locked(pkt, contact_hwnd_, pointer_id, contact_x_,
-                                                contact_y_, hx, hy, hp.time_ms, hp.pressure, true,
-                                                true, flags, kPointerChangeNone);
-                    contact_x_ = hx;
-                    contact_y_ = hy;
-                    contact_time_ = hp.time_ms;
-                }
-            }
+            // Match the verified GrazySAI Android path: one WM_POINTERUPDATE
+            // for the final sample of each MotionEvent. Replaying Android's
+            // hidden historical batch as independent pointer frames fed SAI's
+            // stabilizer extra ownership transitions and caused intermittent
+            // tangent curls. WinTab keeps its separate history expansion.
             const uint32_t flags = kPointerFlagInRange | kPointerFlagInContact |
                                    kPointerFlagFirstButton | kPointerFlagPrimary |
                                    kPointerFlagConfidence | kPointerFlagUpdate;
@@ -325,11 +311,16 @@ public:
     }
 
     bool pen_info(uint32_t pointer_id, PointerPenInfoData& out) const {
+        guest_pointer_api_used_.store(true, std::memory_order_release);
         return snapshot_for(pointer_id, out);
     }
 
-    // Current synthetic stream is emitted sample-by-sample, so the one-entry
-    // history returned here already contains every coalesced pen position.
+    bool guest_pointer_api_used() const noexcept {
+        return guest_pointer_api_used_.load(std::memory_order_acquire);
+    }
+
+    // The Windows Ink channel publishes one final sample per MotionEvent, as
+    // the verified GrazySAI path does. Its history therefore has one entry.
     uint32_t pen_info_history(uint32_t pointer_id, uint32_t count,
                               PointerPenInfoData* out) const {
         PointerPenInfoData pen{};
@@ -351,14 +342,17 @@ public:
 
 private:
     struct PointerSnapshot {
-        bool valid = false;
+        uint32_t generation = 0;
         PointerPenInfoData pen{};
     };
 
+    static constexpr uint32_t kSnapshotSlots = 4096;
     uint32_t next_frame_ = 1;
-    uint8_t next_snapshot_ = 1;
+    uint32_t next_generation_ = 1;
+    uint32_t latest_generation_ = 0;
     mutable std::mutex mu_;
-    std::array<PointerSnapshot, 256> snapshots_{};
+    std::array<PointerSnapshot, kSnapshotSlots> snapshots_{};
+    mutable std::atomic<bool> guest_pointer_api_used_{false};
     bool contact_active_ = false;
     bool contact_eraser_ = false;
     uint32_t contact_id_ = 0;
@@ -372,19 +366,23 @@ private:
 
     bool snapshot_for(uint32_t pointer_id, PointerPenInfoData& out) const {
         std::lock_guard<std::mutex> lk(mu_);
-        const uint64_t extra = recomp::gui::hle_GetMessageExtraInfo();
-        if ((extra & ~0xFFULL) == kMiWpSignature) {
-            const uint8_t index = static_cast<uint8_t>(extra & 0xFFu);
-            const auto& s = snapshots_[index];
-            if (index != 0 && s.valid && s.pen.pointerInfo.pointerId == pointer_id) {
+        // Exact match: fetch_message stored the synthetic message time in TLS.
+        // It is unique for 4096 queued pointer messages despite the low-byte
+        // MI_WP_SIGNATURE limit on the public extra-info word.
+        const uint32_t queued_time = recomp::gui::t_current_queued_message_time;
+        if (queued_time != 0) {
+            const auto& s = snapshots_[queued_time & (kSnapshotSlots - 1u)];
+            if (s.generation == queued_time && s.pen.pointerInfo.pointerId == pointer_id) {
                 out = s.pen;
                 return true;
             }
         }
-        for (uint32_t back = 1; back < 256; ++back) {
-            const uint8_t index = static_cast<uint8_t>((next_snapshot_ - back) & 0xFFu);
-            const auto& s = snapshots_[index];
-            if (index != 0 && s.valid && s.pen.pointerInfo.pointerId == pointer_id) {
+        // Calls made outside a pointer message fall back to the latest live
+        // snapshot for this pointer.
+        for (uint32_t back = 0; back < kSnapshotSlots && back < latest_generation_; ++back) {
+            const uint32_t generation = latest_generation_ - back;
+            const auto& s = snapshots_[generation & (kSnapshotSlots - 1u)];
+            if (s.generation == generation && s.pen.pointerInfo.pointerId == pointer_id) {
                 out = s.pen;
                 return true;
             }
@@ -461,14 +459,15 @@ private:
                                                const PointerPenInfoData& pen) {
         PointerDispatchResult result{};
         if (target == 0 || message == 0) return result;
-        uint8_t index = next_snapshot_;
-        if (index == 0) index = 1;
-        next_snapshot_ = static_cast<uint8_t>(index + 1u);
-        snapshots_[index] = PointerSnapshot{true, pen};
+        uint32_t generation = next_generation_++;
+        if (generation == 0) generation = next_generation_++;
+        const uint32_t slot = generation & (kSnapshotSlots - 1u);
+        snapshots_[slot] = PointerSnapshot{generation, pen};
+        latest_generation_ = generation;
         auto& wm = recomp::gui::WindowManager::instance();
         const uint32_t tid = wm.get_window_owner_tid(target);
         if (tid == 0) {
-            snapshots_[index].valid = false;
+            snapshots_[slot].generation = 0;
             return result;
         }
         recomp::gui::WinMsg64 msg{};
@@ -478,8 +477,8 @@ private:
         msg.lParam = static_cast<int64_t>(
             (static_cast<uint32_t>(pen.pointerInfo.ptPixelLocation.y & 0xFFFF) << 16) |
             static_cast<uint32_t>(pen.pointerInfo.ptPixelLocation.x & 0xFFFF));
-        msg.time = static_cast<uint32_t>(time_ms);
-        wm.post_message(tid, msg, static_cast<uint64_t>(kMiWpSignature) | index);
+        msg.time = generation;
+        wm.post_message(tid, msg, static_cast<uint64_t>(kMiWpSignature) | (generation & 0xFFu));
         result.posted = true;
         result.hwnd = target;
         result.message = message;

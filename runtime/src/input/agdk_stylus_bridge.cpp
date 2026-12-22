@@ -16,6 +16,7 @@
 namespace recomp::gui {
 
 thread_local uint64_t t_last_msg_extra_info = 0;
+thread_local uint32_t t_current_queued_message_time = 0;
 
 uint64_t hle_GetMessageExtraInfo() noexcept {
     return t_last_msg_extra_info;

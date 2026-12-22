@@ -133,6 +133,15 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
             result.hwnd = pointer.hwnd;
             result.message = pointer.message;
         }
+        if (PointerInputManager::instance().guest_pointer_api_used()) {
+            // SAI is actively handling WM_POINTER (Use Windows API mode).
+            // Do not also inject an untagged legacy mouse stream for the same
+            // pen: two asynchronous coordinate consumers make SAI's stabilizer
+            // intermittently overshoot sideways at speed changes. WinTab mode
+            // never queries GetPointerPenInfo and keeps its mouse fallback.
+            if (pressed_button_ != 0 && !pressed_is_finger_) cancel_active_pointer();
+            return result;
+        }
     }
     if (pen_tool && !pen_mouse_messages_allowed()) return result;
     // Pen/eraser pressure and tilt travel through the WinTab ring. The mouse
