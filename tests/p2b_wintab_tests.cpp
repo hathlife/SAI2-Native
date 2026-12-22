@@ -484,8 +484,13 @@ bool test_palm_rejection_eraser_and_ring_edge_preservation() {
         std::fprintf(stderr, "[WP2.6-D] FAIL: finger rejected 155ms after hover exit\n");
         return false;
     }
+    {
+        std::vector<uint8_t> hover_drain(4 * 64u, 0);
+        wt.wt_packets_get(hctx, 4, hover_drain.data());
+    }
 
-    // 2. Session isolation: secondary stylus ignored while primary is DOWN
+    // 2. A fresh DOWN supersedes the previous stroke even if Android changed
+    // the pointer id. The old transaction must receive an UP edge first.
     NormalizedMotionPacket s1{};
     s1.tool = InputToolType::Stylus;
     s1.action = InputAction::Down;
@@ -500,20 +505,26 @@ bool test_palm_rejection_eraser_and_ring_edge_preservation() {
     NormalizedMotionPacket s2 = s1;
     s2.pointer_id = 2;
     s2.time_ms = 1305;
-    if (router.process_packet(s2)) {
-        std::fprintf(stderr, "[WP2.6-D] FAIL: secondary stylus accepted during active stroke\n");
+    if (!router.process_packet(s2)) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: new DOWN rejected while previous pointer was active\n");
         return false;
     }
 
-    // Lift primary stylus
-    s1.action = InputAction::Up;
-    s1.pressure = 0.0f;
-    s1.time_ms = 1310;
-    router.process_packet(s1);
+    // Lift the new pointer. The stale UP for the superseded pointer must not
+    // terminate the new session.
+    s2.action = InputAction::Up;
+    s2.pressure = 0.0f;
+    s2.time_ms = 1310;
+    if (!router.process_packet(s2) || router.has_active_stylus()) return false;
 
-    // Drain ring before eraser check
+    // Drain ring before eraser check: DOWN(1) + synthetic UP(1) + new DOWN(1) + UP(1).
     std::vector<uint8_t> drain(1024 * 64u, 0);
-    wt.wt_packets_get(hctx, 1024, drain.data());
+    if (wt.wt_packets_get(hctx, 1024, drain.data()) != 4) return false;
+    const auto superseded_up = decode_supported_packet(drain.data() + 64u);
+    if (superseded_up.buttons != 0u || superseded_up.pressure != 0u) {
+        std::fprintf(stderr, "[WP2.6-D] FAIL: superseded pointer did not receive lift packet\n");
+        return false;
+    }
 
     // 3. Eraser detection: cursor_id == 1, TPS_INVERT set, negative altitude
     NormalizedMotionPacket er{};
@@ -569,6 +580,210 @@ bool test_palm_rejection_eraser_and_ring_edge_preservation() {
     return true;
 }
 
+bool test_stylus_cancel_recovery_and_ring_priority() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+    dispatcher.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiCanvasRecovery", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"SaiCanvasRecovery", u"Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 tmp{};
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoSystem | kCxoMessages;
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    NormalizedMotionPacket pen{};
+    pen.tool = InputToolType::Stylus;
+    pen.action = InputAction::Down;
+    pen.device_id = 7;
+    pen.pointer_id = 11;
+    pen.phys_x = 300.0f;
+    pen.phys_y = 300.0f;
+    pen.pressure = 0.6f;
+    pen.time_ms = 100;
+    if (!router.process_packet(pen)) return false;
+    if (dispatcher.dispatch(pen).posted != true) return false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    // Android may label the cancel with a finger/palm index. The active pen
+    // transaction must still receive a pressure=0/buttons=0 UP packet.
+    NormalizedMotionPacket cancel{};
+    cancel.tool = InputToolType::Finger;
+    cancel.action = InputAction::Cancel;
+    cancel.device_id = 1;
+    cancel.pointer_id = 2;
+    cancel.phys_x = 100.0f;
+    cancel.phys_y = 100.0f;
+    cancel.time_ms = 120;
+    if (!router.process_packet(cancel) || router.has_active_stylus()) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: global cancel left stylus state active\n");
+        return false;
+    }
+    std::array<uint8_t, 4 * 64> raw{};
+    const int32_t canceled = wt.wt_packets_get(hctx, 4, raw.data());
+    const auto cancel_up = canceled >= 2 ? decode_supported_packet(raw.data() + 64) : DecodedPacket{};
+    if (canceled != 2 || cancel_up.buttons != 0u || cancel_up.pressure != 0u ||
+        cancel_up.time_ms != 120u) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: cancel UP missing (packets=%d buttons=%u pressure=%u)\n",
+                     canceled, cancel_up.buttons, cancel_up.pressure);
+        return false;
+    }
+    // The dispatcher cancel path must also release an outstanding Guest
+    // capture, and its queued button-up must precede CAPTURECHANGED.
+    wm.set_capture(hwnd);
+    dispatcher.cancel_active_pointer();
+    bool saw_up = false, saw_capture_changed = false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == kWmLButtonUp) saw_up = true;
+        if (tmp.message == 0x0215u && !saw_capture_changed) saw_capture_changed = saw_up;
+    }
+    if (!saw_up || !saw_capture_changed || wm.get_capture() != 0 || dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: cancel did not release capture/pressed pointer\n");
+        return false;
+    }
+
+    // HoverExit while the tip is down is the final possible notification on
+    // devices that withdraw the pen without sending ACTION_UP.
+    pen.pointer_id = 12;
+    pen.time_ms = 200;
+    if (!router.process_packet(pen) || !router.has_active_stylus()) return false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    dispatcher.dispatch(pen);
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    NormalizedMotionPacket exit = pen;
+    exit.action = InputAction::HoverExit;
+    exit.pressure = 0.0f;
+    exit.time_ms = 240;
+    if (!router.process_packet(exit) || router.has_active_stylus()) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: HoverExit left tip down\n");
+        return false;
+    }
+    const int32_t exited = wt.wt_packets_get(hctx, 4, raw.data());
+    const auto exit_up = exited >= 2 ? decode_supported_packet(raw.data() + 64) : DecodedPacket{};
+    if (exited != 2 || exit_up.buttons != 0u || exit_up.pressure != 0u) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: HoverExit lift packet missing\n");
+        return false;
+    }
+
+    // Direct ring test: after a saturated stroke, the next stroke can fill the
+    // final reserved slot. A third edge packet must evict an oldest sample
+    // rather than dropping the newest UP.
+    LockFreeStylusRing<4> ring;
+    RawStylusSample sample{};
+    sample.pressure = 0.5f;
+    for (uint32_t serial = 1; serial <= 6; ++serial) {
+        sample.serial = serial;
+        sample.is_state_edge = serial != 2 && serial != 3;
+        const bool pushed = ring.try_push(sample);
+        if ((serial == 3 && pushed) || (serial != 3 && !pushed)) {
+            std::fprintf(stderr, "[WP2.6-E] FAIL: ring priority changed at serial %u\n", serial);
+            return false;
+        }
+    }
+    RawStylusSample popped{};
+    uint32_t last_serial = 0;
+    int count = 0;
+    while (ring.try_pop(popped)) {
+        ++count;
+        last_serial = popped.serial;
+    }
+    if (count != 4 || last_serial != 6u) {
+        std::fprintf(stderr, "[WP2.6-E] FAIL: saturated ring dropped newest UP (count=%d last=%u)\n",
+                     count, last_serial);
+        return false;
+    }
+    return true;
+}
+
+bool test_menu_capture_not_preempted_by_fresh_down() {
+    auto& wm = WindowManager::instance();
+    auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
+    wm.reset_for_tests();
+    dispatcher.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    wm.register_class_w(u"SaiMenuBar", kHleDefWindowProcRip);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"SaiMenuBar", u"Menu", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 tmp{};
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    NormalizedMotionPacket pkt{};
+    pkt.tool = InputToolType::Finger;
+    pkt.action = InputAction::Down;
+    pkt.device_id = 1;
+    pkt.pointer_id = 1;
+    pkt.phys_x = 100.0f;
+    pkt.phys_y = 100.0f;
+    pkt.time_ms = 100;
+    const auto first = dispatcher.dispatch(pkt);
+    if (!first.posted || !dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-F] FAIL: first menu tap posted=%d hwnd=0x%x msg=0x%x capture=0x%llx hwnd=0x%llx pressed=%d\n",
+                     first.posted ? 1 : 0, static_cast<unsigned>(first.hwnd),
+                     static_cast<unsigned>(first.message),
+                     static_cast<unsigned long long>(wm.get_capture()),
+                     static_cast<unsigned long long>(hwnd),
+                     dispatcher.has_pressed_pointer() ? 1 : 0);
+        return false;
+    }
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+
+    // SAI sets capture on its menu helper when the first tap opens a top-bar
+    // dropdown. The matching UP must leave that capture for the Guest.
+    wm.set_capture(hwnd);
+    pkt.action = InputAction::Up;
+    pkt.time_ms = 130;
+    dispatcher.dispatch(pkt);
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
+    if (wm.get_capture() != hwnd || dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-F] FAIL: normal UP reset an open menu's capture\n");
+        return false;
+    }
+
+    // A fresh tap on a dropdown item is not a supersession of the dispatcher
+    // transaction (there is none). It must remain routed through SAI's menu
+    // capture instead of queuing CAPTURECHANGED and dismissing the dropdown.
+    pkt.action = InputAction::Down;
+    pkt.phys_x = 150.0f;
+    pkt.phys_y = 80.0f;
+    pkt.time_ms = 200;
+    const auto fresh = dispatcher.dispatch(pkt);
+    if (!fresh.posted || wm.get_capture() != hwnd || !dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-F] FAIL: fresh dropdown tap posted=%d hwnd=0x%x msg=0x%x capture=0x%llx want=0x%llx pressed=%d\n",
+                     fresh.posted ? 1 : 0, static_cast<unsigned>(fresh.hwnd),
+                     static_cast<unsigned>(fresh.message),
+                     static_cast<unsigned long long>(wm.get_capture()),
+                     static_cast<unsigned long long>(hwnd),
+                     dispatcher.has_pressed_pointer() ? 1 : 0);
+        return false;
+    }
+    bool saw_capture_changed = false;
+    while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
+        if (tmp.message == 0x0215u) saw_capture_changed = true;
+    }
+    if (saw_capture_changed) {
+        std::fprintf(stderr, "[WP2.6-F] FAIL: dropdown tap queued WM_CAPTURECHANGED\n");
+        return false;
+    }
+
+    // Real cancellation still has to clear the menu transaction and capture.
+    dispatcher.cancel_active_pointer();
+    if (wm.get_capture() != 0 || dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-F] FAIL: explicit cancellation did not release menu input\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -577,11 +792,15 @@ int main() {
     if (!test_history_expansion_and_dual_exports()) fail_mask |= (1u << 1);
     if (!test_anti_double_fire_and_ordinary_pen_mouse_messages()) fail_mask |= (1u << 2);
     if (!test_palm_rejection_eraser_and_ring_edge_preservation()) fail_mask |= (1u << 3);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s)\n",
+    if (!test_stylus_cancel_recovery_and_ring_priority()) fail_mask |= (1u << 4);
+    if (!test_menu_capture_not_preempted_by_fresh_down()) fail_mask |= (1u << 5);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
                 (fail_mask & 4u) ? "FAIL" : "PASS",
-                (fail_mask & 8u) ? "FAIL" : "PASS");
+                (fail_mask & 8u) ? "FAIL" : "PASS",
+                (fail_mask & 16u) ? "FAIL" : "PASS",
+                (fail_mask & 32u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

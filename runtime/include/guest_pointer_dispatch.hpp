@@ -44,6 +44,10 @@ public:
     void reset_for_tests() noexcept;
     bool pen_mouse_messages_allowed() const noexcept;
     bool has_pressed_pointer() const noexcept { return pressed_button_ != 0; }
+    // Emergency closure for a cancelled or superseded host pointer gesture.
+    // Posts the missing capture-relative button-up and releases any stale
+    // User32 capture so a lost Android UP/CANCEL cannot lock the UI.
+    void cancel_active_pointer() noexcept;
 
     // pkt.phys_x/phys_y are Android surface pixels. Guest coordinates are
     // round(phys / guest_scale); message lParam is relative to the target
@@ -58,6 +62,8 @@ private:
     int32_t guest_scale_ = 1;
     uint32_t pressed_button_ = 0; // 0 none, 1 left, 2 right, 3 middle
     uint64_t pressed_hwnd_ = 0;
+    int32_t pressed_x_ = 0;
+    int32_t pressed_y_ = 0;
     uint64_t hover_hwnd_ = 0;
     bool has_last_left_down_ = false;
     uint64_t last_left_down_hwnd_ = 0;

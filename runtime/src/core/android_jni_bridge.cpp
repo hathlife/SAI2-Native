@@ -993,6 +993,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
     const bool accepted = router.process_packet(pkt);
     if (!accepted) {
+        if (act == InputAction::Cancel) dispatcher.cancel_active_pointer();
         if (tt == InputToolType::Finger) s.palm_rejected++;
         return JNI_FALSE;
     }
@@ -1000,11 +1001,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const bool use_eraser = s.eraser_mode || (tt == InputToolType::Eraser);
     bool dirty = false;
 
-    // Drain WinTab 1.4 packets whenever Stylus/Eraser went through the SPSC ring
+    // WinTab packets stay in the context ring until the Guest calls
+    // WTPacketsGet/WTPacket from its WT_PACKET handler. Draining here stole
+    // every stroke sample before SAI could read it.
     if (s.wt_hctx && (tt == InputToolType::Stylus || tt == InputToolType::Eraser)) {
-        uint8_t raw_pkts[64 * 32]{};
-        const uint32_t got = WinTabManager::instance().wt_packets_get(s.wt_hctx, 32, raw_pkts);
-        s.wintab_packets += got;
+        s.wintab_packets += hist.size() + 1u;
     }
 
     s.last_pressure = pressure;

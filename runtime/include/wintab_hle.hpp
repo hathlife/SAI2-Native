@@ -151,40 +151,63 @@ class LockFreeStylusRing {
 
 public:
     bool try_push(const RawStylusSample& s) noexcept {
-        const size_t w = write_idx_.load(std::memory_order_relaxed);
-        const size_t r = read_idx_.load(std::memory_order_acquire);
-        const size_t free_slots = CapacityPow2 - (w - r);
+        while (lock_.test_and_set(std::memory_order_acquire)) {}
+        size_t w = write_idx_.load(std::memory_order_relaxed);
+        size_t r = read_idx_.load(std::memory_order_relaxed);
+        size_t free_slots = CapacityPow2 - (w - r);
+        if (free_slots == 0 && s.is_state_edge) {
+            // Keep the newest DOWN/UP/CANCEL even after a long saturation: drop
+            // one oldest queued sample to make room. Losing the lift packet
+            // leaves SAI's WinTab stroke state stuck down forever.
+            ++r;
+            read_idx_.store(r, std::memory_order_release);
+            ++free_slots;
+        }
         // Reserve last 2 slots strictly for DOWN / UP / CANCEL edge packets so brush lifts never drop!
         if (free_slots == 0 || (!s.is_state_edge && free_slots <= 2)) {
+            lock_.clear(std::memory_order_release);
             return false;
         }
         buf_[w & (CapacityPow2 - 1)] = s;
         write_idx_.store(w + 1, std::memory_order_release);
+        lock_.clear(std::memory_order_release);
         return true;
     }
 
     bool try_pop(RawStylusSample& out) noexcept {
+        while (lock_.test_and_set(std::memory_order_acquire)) {}
         const size_t r = read_idx_.load(std::memory_order_relaxed);
-        const size_t w = write_idx_.load(std::memory_order_acquire);
-        if (r == w) return false;
+        const size_t w = write_idx_.load(std::memory_order_relaxed);
+        if (r == w) {
+            lock_.clear(std::memory_order_release);
+            return false;
+        }
         out = buf_[r & (CapacityPow2 - 1)];
         read_idx_.store(r + 1, std::memory_order_release);
+        lock_.clear(std::memory_order_release);
         return true;
     }
 
     size_t size_approx() const noexcept {
-        return write_idx_.load(std::memory_order_acquire) - read_idx_.load(std::memory_order_acquire);
+        LockFreeStylusRing* self = const_cast<LockFreeStylusRing*>(this);
+        while (self->lock_.test_and_set(std::memory_order_acquire)) {}
+        const size_t n = write_idx_.load(std::memory_order_relaxed) - read_idx_.load(std::memory_order_relaxed);
+        self->lock_.clear(std::memory_order_release);
+        return n;
     }
 
     bool empty() const noexcept {
-        return read_idx_.load(std::memory_order_acquire) == write_idx_.load(std::memory_order_acquire);
+        return size_approx() == 0;
     }
 
     void clear() noexcept {
-        read_idx_.store(write_idx_.load(std::memory_order_acquire), std::memory_order_release);
+        while (lock_.test_and_set(std::memory_order_acquire)) {}
+        read_idx_.store(write_idx_.load(std::memory_order_relaxed), std::memory_order_release);
+        lock_.clear(std::memory_order_release);
     }
 
 private:
+    mutable std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
     alignas(64) std::atomic<size_t> write_idx_{0};
     alignas(64) std::atomic<size_t> read_idx_{0};
     std::array<RawStylusSample, CapacityPow2> buf_{};
@@ -523,9 +546,11 @@ public:
         // Drain matching sample from SPSC ring or history table
         RawStylusSample sample{};
         bool found = ctx->find_serial(serial, sample);
+        bool drained = false;
         if (!found) {
             RawStylusSample tmp{};
             while (ctx->ring.try_pop(tmp)) {
+                drained = true;
                 ctx->last_popped = tmp;
                 ctx->record_serial(tmp);
                 if (tmp.serial == serial) {
@@ -534,10 +559,8 @@ public:
                     break;
                 }
             }
-            if (ctx->ring.empty()) {
-                ctx->wt_msg_pending.store(false, std::memory_order_release);
-            }
         }
+        if (drained) ctx->wt_msg_pending.store(false, std::memory_order_release);
         if (!found) return false;
         if (lp_pkt) {
             pack_wintab_packet(ctx->hctx, ctx->lc, sample, static_cast<uint8_t*>(lp_pkt));
@@ -567,15 +590,33 @@ public:
             }
             ++count;
         }
-        if (ctx->ring.empty()) {
-            ctx->wt_msg_pending.store(false, std::memory_order_release);
-        }
+        // The consumer owns the follow-up wake decision. Never leave the
+        // coalescing latch stuck true when only part of the queue was drained.
+        if (count > 0) ctx->wt_msg_pending.store(false, std::memory_order_release);
         return count;
     }
 
     std::shared_ptr<WinTabContext> active_context() {
         std::lock_guard<std::mutex> lk(mu_);
         return (active_ctx_ && active_ctx_->enabled) ? active_ctx_ : nullptr;
+    }
+
+    std::shared_ptr<WinTabContext> context_by_handle(uint64_t hctx) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = contexts_.find(hctx);
+        return it != contexts_.end() ? it->second : nullptr;
+    }
+
+    // Called by WTPacketsGet/WTPacket HLE after a partial drain. Claim one
+    // coalesced wake for the samples still queued.
+    bool wt_claim_remaining_wake(uint64_t hctx, uint32_t& serial_out) {
+        const auto ctx = context_by_handle(hctx);
+        if (!ctx || !(ctx->lc.lcOptions & kCxoMessages) || ctx->ring.empty()) return false;
+        bool expected = false;
+        if (!ctx->wt_msg_pending.compare_exchange_strong(expected, true,
+                                                         std::memory_order_acq_rel)) return false;
+        serial_out = ctx->last_popped.serial;
+        return true;
     }
 
     int32_t desktop_w() const noexcept { return desktop_w_.load(std::memory_order_relaxed); }
@@ -644,6 +685,12 @@ private:
     int32_t active_ptr_id_ = -1;
     bool stylus_down_ = false;
     bool stylus_in_proximity_ = false;
+    bool last_stylus_eraser_ = false;
+    float last_stylus_x_ = 0.0f;
+    float last_stylus_y_ = 0.0f;
+    float last_stylus_pressure_ = 0.0f;
+    float last_stylus_tilt_ = 0.0f;
+    float last_stylus_orient_ = 0.0f;
     uint64_t last_stylus_ms_ = 0;
     std::atomic<uint32_t> next_serial_{1u};
 };

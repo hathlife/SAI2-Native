@@ -34,6 +34,8 @@ void GuestPointerDispatcher::reset_for_tests() noexcept {
     guest_scale_ = 1;
     pressed_button_ = 0;
     pressed_hwnd_ = 0;
+    pressed_x_ = 0;
+    pressed_y_ = 0;
     hover_hwnd_ = 0;
     has_last_left_down_ = false;
     last_left_down_hwnd_ = 0;
@@ -45,6 +47,30 @@ void GuestPointerDispatcher::reset_for_tests() noexcept {
 bool GuestPointerDispatcher::pen_mouse_messages_allowed() const noexcept {
     const auto ctx = WinTabManager::instance().active_context();
     return !ctx || ((ctx->lc.lcOptions & kCxoSystem) != 0);
+}
+
+void GuestPointerDispatcher::cancel_active_pointer() noexcept {
+    auto& wm = WindowManager::instance();
+    if (pressed_button_ != 0 && pressed_hwnd_ != 0) {
+        WinRect rect{};
+        if (wm.get_window_rect(pressed_hwnd_, &rect)) {
+            int32_t lx = pressed_x_;
+            int32_t ly = pressed_y_;
+            if (wm.screen_to_client_coords(pressed_hwnd_, pressed_x_, pressed_y_, &lx, &ly)) {
+                const uint32_t up = pressed_button_ == 2 ? kWmRButtonUp
+                                  : (pressed_button_ == 3 ? kWmMButtonUp : kWmLButtonUp);
+                wm.post_message_hwnd(pressed_hwnd_, up, 0ULL, pack_xy_lparam(lx, ly));
+            }
+        }
+    }
+    pressed_button_ = 0;
+    pressed_hwnd_ = 0;
+    pressed_x_ = 0;
+    pressed_y_ = 0;
+    // Android ACTION_CANCEL / FLAG_CANCELED can end the host gesture without
+    // its pointer-up ever being dispatched. Queue CAPTURECHANGED instead of
+    // synchronously re-entering Guest while the JNI runtime lock is held.
+    if (wm.get_capture() != 0) wm.release_capture_async();
 }
 
 GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMotionPacket& pkt) {
@@ -59,6 +85,13 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
                                   0, std::max(0, desktop_h - 1));
     wm.set_cursor_pos(gx, gy);
     result.consumed = true;
+
+    if (pkt.action == InputAction::Cancel ||
+        (pkt.action == InputAction::HoverExit && pressed_button_ != 0)) {
+        cancel_active_pointer();
+        hover_hwnd_ = 0;
+        return result;
+    }
 
     const bool pen_tool = pkt.tool == InputToolType::Stylus || pkt.tool == InputToolType::Eraser;
     if (pen_tool && !pen_mouse_messages_allowed()) return result;
@@ -110,7 +143,14 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     };
 
     if (pkt.action == InputAction::Down) {
-        if (pressed_button_ != 0) return result; // one captured pointer per Guest input stream
+        // A fresh DOWN from any source supersedes an unclosed prior gesture.
+        // Queue its button-up and release stale capture before hit-testing the
+        // new press, so one cancelled pen event cannot lock all later input.
+        // Only recover a transaction owned by this dispatcher. SAI sets
+        // capture on a menu helper while a top-bar dropdown is open; an
+        // unrelated fresh tap must be routed to that menu, not treated as a
+        // stuck pointer and have its capture cleared (which closes the menu).
+        if (pressed_button_ != 0) cancel_active_pointer();
         const uint32_t buttons = pkt.android_buttons;
         const uint32_t button = (buttons & 0x2u) != 0 ? 2u : ((buttons & 0x4u) != 0 ? 3u : 1u);
         const uint64_t target = wm.hit_test_window(gx, gy);
@@ -139,6 +179,8 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
         if (post(target, down_msg, button_state(button))) {
             pressed_button_ = button;
             pressed_hwnd_ = target;
+            pressed_x_ = gx;
+            pressed_y_ = gy;
         }
         return result;
     }
@@ -146,6 +188,8 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     if (pkt.action == InputAction::Move) {
         if (pressed_button_ != 0 && pressed_hwnd_ != 0 && window_alive(pressed_hwnd_)) {
             post(pressed_hwnd_, kWmMouseMove, button_state(pressed_button_));
+            pressed_x_ = gx;
+            pressed_y_ = gy;
         } else {
             pressed_button_ = 0;
             pressed_hwnd_ = 0;
@@ -154,13 +198,18 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
         return result;
     }
 
-    if (pkt.action == InputAction::Up || pkt.action == InputAction::Cancel) {
+    if (pkt.action == InputAction::Up) {
         if (pressed_button_ != 0 && pressed_hwnd_ != 0 && window_alive(pressed_hwnd_)) {
             post(pressed_hwnd_, button_up_msg(pressed_button_), 0ULL);
         }
         pressed_button_ = 0;
         pressed_hwnd_ = 0;
-        if (pkt.action == InputAction::Cancel) leave_hover();
+        pressed_x_ = 0;
+        pressed_y_ = 0;
+        // A normal UP must leave capture untouched until the Guest processes
+        // the queued button-up. Clearing it eagerly makes SAI's custom
+        // controls observe GetCapture()!=hwnd and drop the click. Only the
+        // abnormal cancel/supersede paths force release_capture_async().
         return result;
     }
 
@@ -169,6 +218,7 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
         return result;
     }
     if (pkt.action == InputAction::HoverExit) {
+        if (pressed_button_ != 0) cancel_active_pointer();
         leave_hover();
         return result;
     }

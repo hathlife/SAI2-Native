@@ -664,7 +664,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val idx = ev.actionIndex.coerceIn(0, (ev.pointerCount - 1).coerceAtLeast(0))
         val ptrId = ev.getPointerId(idx)
         val tool = mapToolType(ev.getToolType(idx))
-        val action = mapAction(ev.actionMasked)
+        // FLAG_CANCELED marks a gesture that Android aborted even when the
+        // action itself is still reported as MOVE/UP. Route it through the
+        // same terminal path so the pen transaction cannot stay pressed.
+        val action = if ((ev.flags and MotionEvent.FLAG_CANCELED) != 0) 3 else mapAction(ev.actionMasked)
         val tilt = ev.getAxisValue(MotionEvent.AXIS_TILT, idx)
         val orient = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, idx)
         val buttons =

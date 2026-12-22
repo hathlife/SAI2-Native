@@ -352,6 +352,13 @@ public:
     uint64_t get_focus() const noexcept { return focus_hwnd_.load(std::memory_order_acquire); }
     uint64_t set_capture(uint64_t hwnd);
     bool release_capture();
+    // Non-blocking recovery variant for host input callers: clear capture and
+    // queue WM_CAPTURECHANGED instead of synchronously re-entering Guest code.
+    bool release_capture_async() {
+        const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
+        if (previous != 0) post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        return true;
+    }
     uint64_t get_capture() const noexcept { return capture_hwnd_.load(std::memory_order_acquire); }
     bool enable_window(uint64_t hwnd, bool enable);
     bool is_window_enabled(uint64_t hwnd) const;

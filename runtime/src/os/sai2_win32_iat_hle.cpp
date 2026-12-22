@@ -4432,13 +4432,39 @@ void wt_WTSetW(CPUContext* c) {
 }
 void wt_WTPacket(CPUContext* c) {
     note_api(3, "wintab32!WTPacket");
-    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_packet(
-        a1(c), static_cast<uint32_t>(a2(c)), ptr_of<void>(a3(c))) ? 1ULL : 0ULL;
+    auto& wt = recomp::wintab::WinTabManager::instance();
+    const uint64_t hctx = a1(c);
+    const bool got = wt.wt_packet(hctx, static_cast<uint32_t>(a2(c)), ptr_of<void>(a3(c)));
+    c->gpr[0] = got ? 1ULL : 0ULL;
+    uint32_t wake_serial = 0;
+    if (got && wt.wt_claim_remaining_wake(hctx, wake_serial)) {
+        if (const auto ctx = wt.context_by_handle(hctx)) {
+            recomp::gui::WinMsg64 msg{};
+            msg.hwnd = ctx->hwnd;
+            msg.message = ctx->lc.lcMsgBase;
+            msg.wParam = wake_serial;
+            msg.lParam = static_cast<int64_t>(ctx->hctx);
+            recomp::gui::WindowManager::instance().post_message(ctx->owner_tid, msg, 0ULL);
+        }
+    }
 }
 void wt_WTPacketsGet(CPUContext* c) {
     note_api(3, "wintab32!WTPacketsGet");
-    c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_packets_get(
-        a1(c), static_cast<uint32_t>(a2(c)), ptr_of<void>(a3(c)));
+    auto& wt = recomp::wintab::WinTabManager::instance();
+    const uint64_t hctx = a1(c);
+    const int32_t got = wt.wt_packets_get(hctx, static_cast<int32_t>(a2(c)), ptr_of<void>(a3(c)));
+    c->gpr[0] = static_cast<uint64_t>(std::max<int32_t>(0, got));
+    uint32_t wake_serial = 0;
+    if (got > 0 && wt.wt_claim_remaining_wake(hctx, wake_serial)) {
+        if (const auto ctx = wt.context_by_handle(hctx)) {
+            recomp::gui::WinMsg64 msg{};
+            msg.hwnd = ctx->hwnd;
+            msg.message = ctx->lc.lcMsgBase;
+            msg.wParam = wake_serial;
+            msg.lParam = static_cast<int64_t>(ctx->hctx);
+            recomp::gui::WindowManager::instance().post_message(ctx->owner_tid, msg, 0ULL);
+        }
+    }
 }
 void wt_WTEnable(CPUContext* c) { note_api(3, "wintab32!WTEnable"); c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_enable(a1(c), a2(c) != 0) ? 1ULL : 0ULL; }
 void wt_WTOverlap(CPUContext* c) { note_api(3, "wintab32!WTOverlap"); c->gpr[0] = recomp::wintab::WinTabManager::instance().wt_overlap(a1(c), a2(c) != 0) ? 1ULL : 0ULL; }
