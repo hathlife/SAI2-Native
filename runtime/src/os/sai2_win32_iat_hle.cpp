@@ -1888,7 +1888,22 @@ void u32_DestroyWindow(CPUContext* c) {
     note_api(1, "user32!DestroyWindow");
     SAI2_LOGW("DestroyWindow(hwnd=0x%llx)\n", static_cast<unsigned long long>(a1(c)));
     const uint64_t hwnd = a1(c);
-    c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
+    auto& wm = recomp::gui::WindowManager::instance();
+    const bool owned_ui_root =
+        hwnd != 0 && hwnd != tel().primary_hwnd.load(std::memory_order_relaxed) &&
+        wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed) &&
+        (static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16)) & 0x40000000u) == 0;
+    const bool destroyed = wm.destroy_window(hwnd);
+    c->gpr[0] = destroyed ? 1ULL : 0ULL;
+    if (destroyed && owned_ui_root) {
+        // Closing a modal Filter/Adjustment pane restores the owner/dock
+        // non-client state. SAI repaints the former owner windows, but their
+        // cached surfaces can still contain the modal-disabled frame; queue a
+        // full repaint of every surviving visible window just as on opening.
+        for (const auto& visible : wm.get_visible_windows_in_z_order()) {
+            wm.invalidate_rect(visible.hwnd, nullptr);
+        }
+    }
     if (hwnd != 0 && hwnd == tel().file_browser_hwnd.load(std::memory_order_relaxed)) {
         tel().file_browser_hwnd.store(0, std::memory_order_release);
         tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
