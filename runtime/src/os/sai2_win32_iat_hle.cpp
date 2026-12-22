@@ -2014,9 +2014,6 @@ static void sfl_sync_primary_caption_controls() {
         if (close_only != before_os) {
             wm.set_window_long_ptr_w(primary, -16, static_cast<int64_t>(close_only));
             before_os = close_only;
-            // Let SFL recompute its non-client metrics from the close-only
-            // native style before the inactive/modal titlebar is painted.
-            wm.refresh_nonclient_metrics(primary);
         }
         // SAI's inactive/disabled titlebar renderer derives the two action
         // boxes from the placement state even when the caption style bits are
@@ -2028,9 +2025,10 @@ static void sfl_sync_primary_caption_controls() {
     // every such owner transition, not only on primary ShowWindow/SysCommand.
     sfl_set_virtual_placement_style(primary, virtual_policy);
     wm.invalidate_nonclient_hit_cache(primary);
-    wm.request_nonclient_paint(primary, false);
-    // The synchronous request above runs while SAI is still inside its modal
-    // disable transition; queue one more frame paint after that call unwinds.
+    // Defer the repaint itself. Synchronous WM_NCCALCSIZE/WM_NCPAINT messages
+    // here re-enter SAI while it is still inside CreateWindowExW's modal setup;
+    // that consumes its initial center calculation and leaves the pane at 0,0.
+    // Style/memory edits are safe now; queue the frame paint for after unwind.
     wm.post_message_hwnd(primary, 0x0085u /*WM_NCPAINT*/, 1ULL, 0LL);
 }
 
@@ -2220,15 +2218,18 @@ void u32_SetWindowPos(CPUContext* c) {
     const uint64_t hwnd = a1(c);
     const uint32_t window_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16));
     const bool owned_floating_root =
-        window_style == 0x82048108u && hwnd != 0 &&
+        hwnd != 0 && (window_style & 0x40000000u /*WS_CHILD*/) == 0 &&
+        (window_style & 0x02000000u /*WS_CLIPCHILDREN*/) != 0 &&
         wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed);
     bool centered_floating_root = false;
     if (owned_floating_root && cx > 0 && cy > 0 && (flags & 0x0002u /*SWP_NOMOVE*/) != 0) {
         recomp::gui::WinRect current{};
         if (wm.get_window_rect_local(hwnd, &current) && current.left == 0 && current.top == 0) {
-            // Some SAI panels (Tool, Tool Parameters, Brush Size List) size
-            // their own native floating root after creation, from the default
-            // (0,0) origin. Re-center at the final self-reported size too.
+            // SAI may remember the previous Filter/Adjustment pane position
+            // (including a stale 0,0) in settings2.ssd. Treat the first
+            // zero-origin self-layout of any owned SFL root as its default
+            // placement and center it. Explicitly dragged/saved positions are
+            // non-zero and fall through untouched.
             const auto centered = recomp::host::sai2_centered_default_rect(
                 wm.get_system_metrics(recomp::gui::kSmCxScreen),
                 wm.get_system_metrics(recomp::gui::kSmCyScreen), cx, cy);
