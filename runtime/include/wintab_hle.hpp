@@ -676,6 +676,9 @@ public:
     // Returns true if event was routed/consumed, false if rejected (e.g., palm rejection / wrong session)
     bool process_packet(const NormalizedMotionPacket& pkt);
     bool has_active_stylus() const noexcept { return stylus_down_; }
+    // Finger gestures are limited to touch-only operation. A hovering pen is
+    // included because it already owns palm rejection in process_packet().
+    bool stylus_proximity_active() const noexcept { return stylus_down_ || stylus_in_proximity_; }
     void reset_for_tests() noexcept;
 
 private:

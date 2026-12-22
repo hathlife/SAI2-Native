@@ -63,6 +63,17 @@ object RecompNativeBridge {
     ): String
 
     @JvmStatic
+    external fun nativeOnTouchFrame(
+        deviceId: Int,
+        pointerIds: IntArray,
+        xs: FloatArray,
+        ys: FloatArray,
+        actionMasked: Int,
+        changedPointerId: Int,
+        timeMs: Long,
+    ): Boolean
+
+    @JvmStatic
     external fun nativeOnPointerEvent(
         deviceId: Int,
         pointerId: Int,

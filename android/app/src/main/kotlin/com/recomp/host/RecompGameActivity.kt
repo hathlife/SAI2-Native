@@ -666,8 +666,40 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val tool = mapToolType(ev.getToolType(idx))
         // FLAG_CANCELED marks a gesture that Android aborted even when the
         // action itself is still reported as MOVE/UP. Route it through the
-        // same terminal path so the pen transaction cannot stay pressed.
-        val action = if ((ev.flags and MotionEvent.FLAG_CANCELED) != 0) 3 else mapAction(ev.actionMasked)
+        // same terminal path for both touch frames and stylus events.
+        val canceled = (ev.flags and MotionEvent.FLAG_CANCELED) != 0
+        if (tool == 0) {
+            // Canvas gestures need every active finger on every frame. The
+            // legacy JNI event below carries only actionIndex, which is enough
+            // for drawing and taps but cannot express a pinch.
+            val ids = IntArray(ev.pointerCount)
+            val xs = FloatArray(ev.pointerCount)
+            val ys = FloatArray(ev.pointerCount)
+            var count = 0
+            for (p in 0 until ev.pointerCount) {
+                if (ev.getToolType(p) != MotionEvent.TOOL_TYPE_FINGER) continue
+                ids[count] = ev.getPointerId(p)
+                xs[count] = ev.getX(p)
+                ys[count] = ev.getY(p)
+                count++
+            }
+            val frameAction = if (canceled) MotionEvent.ACTION_CANCEL else ev.actionMasked
+            if (count > 0 && RecompNativeBridge.nativeOnTouchFrame(
+                    ev.deviceId,
+                    ids.copyOf(count),
+                    xs.copyOf(count),
+                    ys.copyOf(count),
+                    frameAction,
+                    ptrId,
+                    ev.eventTime,
+                )
+            ) {
+                requestPresentFrame()
+                refreshStatusStrip()
+                return true
+            }
+        }
+        val action = if (canceled) 3 else mapAction(ev.actionMasked)
         val tilt = ev.getAxisValue(MotionEvent.AXIS_TILT, idx)
         val orient = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION, idx)
         val buttons =

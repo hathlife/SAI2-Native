@@ -1,4 +1,6 @@
 #include "guest_pointer_dispatch.hpp"
+#include "canvas_gesture.hpp"
+#include "ime_bridge.hpp"
 #include "pointer_hle.hpp"
 
 #include "user32_queue.hpp"
@@ -378,6 +380,397 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     }
     result.consumed = false;
     return result;
+}
+
+CanvasGestureRecognizer& CanvasGestureRecognizer::instance() {
+    static CanvasGestureRecognizer inst;
+    return inst;
+}
+
+void CanvasGestureRecognizer::reset_for_tests() noexcept {
+    mode_ = Mode::Idle;
+    canvas_hwnd_ = 0;
+    primary_device_ = 0;
+    primary_pointer_ = 0;
+    buffered_count_ = 0;
+    middle_down_ = false;
+    pan_hwnd_ = 0;
+    pan_x_ = pan_y_ = 0;
+    finger_a_id_ = finger_b_id_ = 0;
+    anchor_x_ = anchor_y_ = last_x_ = last_y_ = 0.0f;
+    last_distance_ = wheel_remainder_ = 0.0f;
+}
+
+uint64_t CanvasGestureRecognizer::resolve_canvas_hwnd() {
+    auto& wm = WindowManager::instance();
+    if (canvas_hwnd_ != 0) {
+        WinRect existing{};
+        if (wm.get_window_rect(canvas_hwnd_, &existing)) return canvas_hwnd_;
+        canvas_hwnd_ = 0;
+    }
+    const auto visible = wm.get_visible_windows_in_z_order();
+    uint64_t main_hwnd = 0;
+    int64_t best_area = 0;
+    for (const auto& v : visible) {
+        const int64_t area = static_cast<int64_t>(std::max(0, v.w)) * std::max(0, v.h);
+        if (area > best_area) {
+            best_area = area;
+            main_hwnd = v.hwnd;
+        }
+    }
+    if (main_hwnd == 0) return 0;
+
+    // Pass 1: exact match for a sole full-size leaf child (SAI's classic layout).
+    uint64_t fallback_leaf = 0;
+    int64_t fallback_area = 0;
+    for (const auto& v : visible) {
+        if (v.hwnd == main_hwnd || v.w < 400 || v.h < 250) continue;
+        if (wm.get_parent(v.hwnd) != main_hwnd) continue;
+        const auto children = wm.get_child_windows(v.hwnd);
+        if (children.empty()) continue;
+        WinRect pane{};
+        if (!wm.get_window_rect(v.hwnd, &pane)) continue;
+        if (children.size() == 1u) {
+            WinRect leaf{};
+            if (wm.get_window_rect(children[0], &leaf) &&
+                pane.left == leaf.left && pane.top == leaf.top &&
+                pane.right == leaf.right && pane.bottom == leaf.bottom) {
+                canvas_hwnd_ = children[0];
+                return canvas_hwnd_;
+            }
+        }
+        // Pass 2 candidate: largest leaf child covering most of the pane
+        // (tolerates sibling scrollbars/rulers or small frame insets).
+        for (uint64_t child : children) {
+            WinRect leaf{};
+            if (!wm.get_window_rect(child, &leaf)) continue;
+            const int32_t lw = std::max(0, leaf.right - leaf.left);
+            const int32_t lh = std::max(0, leaf.bottom - leaf.top);
+            const int64_t larea = static_cast<int64_t>(lw) * lh;
+            const int64_t parea = static_cast<int64_t>(std::max(1, v.w)) * std::max(1, v.h);
+            if (lw >= 320 && lh >= 200 && larea * 4 >= parea * 3 && larea > fallback_area) {
+                fallback_area = larea;
+                fallback_leaf = child;
+            }
+        }
+    }
+    if (fallback_leaf != 0) {
+        canvas_hwnd_ = fallback_leaf;
+        return canvas_hwnd_;
+    }
+    return 0;
+}
+
+bool CanvasGestureRecognizer::is_canvas_point(int32_t gx, int32_t gy) {
+    auto& wm = WindowManager::instance();
+    const uint64_t canvas = resolve_canvas_hwnd();
+    if (canvas == 0) return false;
+    WinRect r{};
+    if (!wm.get_window_rect(canvas, &r)) return false;
+    if (gx < r.left || gx >= r.right || gy < r.top || gy >= r.bottom) return false;
+    const uint64_t hit = wm.hit_test_window(gx, gy);
+    if (hit == 0) return false;
+    // Never intercept non-client hits (scrollbars, borders, captions): those
+    // must go straight through nativeOnPointerEvent's NC hit-test path.
+    if (wm.nonclient_hit_test_cached(hit, gx, gy) != 1 /*HTCLIENT*/) return false;
+    if (hit == canvas) return true;
+    // SAI2 nests the active document view inside the full-size canvas host
+    // child. Accept canvas-sized descendants of the host while still rejecting
+    // thin scrollbars/rulers and floating dialogs.
+    bool is_descendant = false;
+    uint64_t cur = hit;
+    for (int depth = 0; depth < 8; ++depth) {
+        cur = wm.get_parent(cur);
+        if (cur == 0) break;
+        if (cur == canvas) {
+            is_descendant = true;
+            break;
+        }
+    }
+    if (is_descendant) {
+        WinRect hr{};
+        if (wm.get_window_rect(hit, &hr)) {
+            const int32_t hw = std::max(0, hr.right - hr.left);
+            const int32_t hh = std::max(0, hr.bottom - hr.top);
+            const int32_t cw = std::max(1, r.right - r.left);
+            const int32_t ch = std::max(1, r.bottom - r.top);
+            const int64_t harea = static_cast<int64_t>(hw) * hh;
+            const int64_t carea = static_cast<int64_t>(cw) * ch;
+            return hw >= 320 && hh >= 200 && harea * 4 >= carea;
+        }
+    }
+    return false;
+}
+
+bool CanvasGestureRecognizer::post_mouse(uint32_t message, uint64_t wparam, int32_t gx,
+                                         int32_t gy) const {
+    if (pan_hwnd_ == 0) return false;
+    int32_t lx = gx, ly = gy;
+    auto& wm = WindowManager::instance();
+    if (!wm.screen_to_client_coords(pan_hwnd_, gx, gy, &lx, &ly)) return false;
+    return wm.post_message_hwnd(pan_hwnd_, message, wparam, pack_xy_lparam(lx, ly), 0ULL);
+}
+
+void CanvasGestureRecognizer::release_injected_buttons() {
+    if (middle_down_) {
+        constexpr uint32_t kVkSpace = 0x20u;
+        auto& wm = WindowManager::instance();
+        post_mouse(kWmLButtonUp, 0ULL, pan_x_, pan_y_);
+        ImeBridge::instance().set_pointer_button_state(kVkSpace, false);
+        if (pan_hwnd_ != 0) {
+            wm.post_message_hwnd(pan_hwnd_, kWmKeyUp, kVkSpace,
+                                 static_cast<int64_t>(0xC0390001u), 0ULL);
+        }
+        middle_down_ = false;
+    }
+}
+
+bool CanvasGestureRecognizer::promote_pending(bool ending, const CanvasTouchContact& end_contact,
+                                               uint64_t time_ms) {
+    if (buffered_count_ == 0) return false;
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    for (size_t i = 0; i < buffered_count_; ++i) {
+        const auto& sample = buffered_[i];
+        NormalizedMotionPacket pkt{};
+        pkt.tool = InputToolType::Finger;
+        pkt.action = i == 0 ? InputAction::Down : InputAction::Move;
+        pkt.device_id = sample.contact.device_id;
+        pkt.pointer_id = sample.contact.pointer_id;
+        pkt.phys_x = sample.contact.phys_x;
+        pkt.phys_y = sample.contact.phys_y;
+        pkt.pressure = 1.0f;
+        pkt.time_ms = sample.time_ms;
+        dispatcher.dispatch(pkt);
+    }
+    if (ending) {
+        NormalizedMotionPacket pkt{};
+        pkt.tool = InputToolType::Finger;
+        pkt.action = InputAction::Up;
+        pkt.device_id = end_contact.device_id;
+        pkt.pointer_id = end_contact.pointer_id;
+        pkt.phys_x = end_contact.phys_x;
+        pkt.phys_y = end_contact.phys_y;
+        pkt.pressure = 0.0f;
+        pkt.time_ms = time_ms;
+        dispatcher.dispatch(pkt);
+    }
+    buffered_count_ = 0;
+    return true;
+}
+
+void CanvasGestureRecognizer::begin_gesture(const CanvasTouchContact& a,
+                                             const CanvasTouchContact& b) {
+    mode_ = Mode::Gesture;
+    buffered_count_ = 0;
+    pan_device_ = a.device_id;
+    const uint64_t hit = WindowManager::instance().hit_test_window(a.guest_x, a.guest_y);
+    pan_hwnd_ = hit != 0 ? hit : canvas_hwnd_;
+    finger_a_id_ = a.pointer_id;
+    finger_b_id_ = b.pointer_id;
+    anchor_x_ = last_x_ = (static_cast<float>(a.guest_x) + static_cast<float>(b.guest_x)) * 0.5f;
+    anchor_y_ = last_y_ = (static_cast<float>(a.guest_y) + static_cast<float>(b.guest_y)) * 0.5f;
+    last_distance_ = std::hypot(static_cast<float>(a.guest_x - b.guest_x),
+                                static_cast<float>(a.guest_y - b.guest_y));
+    wheel_remainder_ = 0.0f;
+    middle_down_ = false;
+    pan_x_ = static_cast<int32_t>(std::lround(anchor_x_));
+    pan_y_ = static_cast<int32_t>(std::lround(anchor_y_));
+}
+
+void CanvasGestureRecognizer::update_gesture(const CanvasTouchContact* contacts, size_t count,
+                                              uint64_t /*time_ms*/) {
+    const CanvasTouchContact* a = nullptr;
+    const CanvasTouchContact* b = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        if (contacts[i].pointer_id == finger_a_id_) a = &contacts[i];
+        if (contacts[i].pointer_id == finger_b_id_) b = &contacts[i];
+    }
+    if (!a || !b) {
+        release_injected_buttons();
+        mode_ = Mode::Drain;
+        return;
+    }
+    const float x = (static_cast<float>(a->guest_x) + static_cast<float>(b->guest_x)) * 0.5f;
+    const float y = (static_cast<float>(a->guest_y) + static_cast<float>(b->guest_y)) * 0.5f;
+    const int32_t ix = static_cast<int32_t>(std::lround(x));
+    const int32_t iy = static_cast<int32_t>(std::lround(y));
+    auto& wm = WindowManager::instance();
+
+    // Pinch is accumulated in Windows wheel notches and delivered at the
+    // centroid, so SAI keeps the same canvas point under the fingers.
+    const float distance = std::hypot(static_cast<float>(a->guest_x - b->guest_x),
+                                      static_cast<float>(a->guest_y - b->guest_y));
+    bool emitted_wheel = false;
+    if (distance > 1.0f && last_distance_ > 1.0f) {
+        constexpr double kZoomPerWheelNotch = 1.15;
+        wheel_remainder_ += static_cast<float>(
+            std::log(static_cast<double>(distance / last_distance_)) * 120.0 /
+            std::log(kZoomPerWheelNotch));
+        const int32_t notches = static_cast<int32_t>(wheel_remainder_ / 120.0f);
+        if (notches != 0) {
+            emitted_wheel = true;
+            // Release any active pan drag before wheel zoom so SAI2 does
+            // not ignore or mis-handle WM_MOUSEWHEEL during a pan drag.
+            release_injected_buttons();
+            wm.set_cursor_pos(ix, iy);
+            wheel_remainder_ -= static_cast<float>(notches * 120);
+            const int32_t delta = std::clamp(notches * 120, -1200, 1200);
+            const uint64_t wparam = static_cast<uint64_t>(static_cast<uint16_t>(delta)) << 16;
+            if (wm.get_focus() != pan_hwnd_) wm.request_focus_async(pan_hwnd_);
+            wm.post_message_hwnd(pan_hwnd_, kWmMouseWheel, wparam,
+                                 pack_xy_lparam(ix, iy), 0ULL);
+            anchor_x_ = x;
+            anchor_y_ = y;
+            pan_x_ = ix;
+            pan_y_ = iy;
+        }
+    }
+
+    // Panning uses SAI's default Space + Left-button drag (middle-button drag
+    // is not bound to pan on the target SAI2 setup). Keep cursor position
+    // aligned with the message coordinates and avoid starting a pan on the
+    // exact frame a pinch notch fires.
+    if (!emitted_wheel) {
+        constexpr uint32_t kVkSpace = 0x20u;
+        constexpr int64_t kSpaceKeyDownLParam = 0x00390001LL;
+        if (!middle_down_ && std::hypot(x - anchor_x_, y - anchor_y_) >= 6.0f) {
+            if (wm.get_focus() != pan_hwnd_) wm.request_focus_async(pan_hwnd_);
+            ImeBridge::instance().set_pointer_button_state(kVkSpace, true);
+            wm.post_message_hwnd(pan_hwnd_, kWmKeyDown, kVkSpace, kSpaceKeyDownLParam, 0ULL);
+            wm.set_cursor_pos(pan_x_, pan_y_);
+            post_mouse(kWmMouseMove, 0ULL, pan_x_, pan_y_);
+            if (post_mouse(kWmLButtonDown, kMkLButton, pan_x_, pan_y_)) {
+                middle_down_ = true;
+                last_x_ = anchor_x_;
+                last_y_ = anchor_y_;
+            } else {
+                ImeBridge::instance().set_pointer_button_state(kVkSpace, false);
+                wm.post_message_hwnd(pan_hwnd_, kWmKeyUp, kVkSpace,
+                                     static_cast<int64_t>(0xC0390001u), 0ULL);
+            }
+        }
+        if (middle_down_ && (ix != pan_x_ || iy != pan_y_)) {
+            wm.set_cursor_pos(ix, iy);
+            if (post_mouse(kWmMouseMove, kMkLButton, ix, iy)) {
+                pan_x_ = ix;
+                pan_y_ = iy;
+                last_x_ = x;
+                last_y_ = y;
+            }
+        }
+    }
+    last_distance_ = distance;
+    last_x_ = x;
+    last_y_ = y;
+}
+
+void CanvasGestureRecognizer::cancel_for_pen() {
+    if (mode_ == Mode::Gesture) release_injected_buttons();
+    mode_ = Mode::Idle;
+    buffered_count_ = 0;
+    middle_down_ = false;
+}
+
+bool CanvasGestureRecognizer::dispatch_frame(int32_t action_masked, int32_t changed_pointer_id,
+                                              uint64_t time_ms,
+                                              const CanvasTouchContact* contacts, size_t count) {
+    // Android MotionEvent constants: DOWN=0, UP=1, MOVE=2, CANCEL=3,
+    // POINTER_DOWN=5, POINTER_UP=6.
+    const bool lifted = action_masked == 1 || action_masked == 6;
+    std::array<CanvasTouchContact, kMaxContacts> active{};
+    size_t n = 0;
+    if (contacts) {
+        for (size_t i = 0; i < count && n < active.size(); ++i) {
+            if (lifted && contacts[i].pointer_id == changed_pointer_id) continue;
+            active[n++] = contacts[i];
+        }
+    }
+    if (action_masked == 3 || (n == 0 && mode_ != Mode::Pending)) {
+        const bool owned = mode_ != Mode::Idle;
+        if (mode_ == Mode::Gesture) release_injected_buttons();
+        mode_ = Mode::Idle;
+        buffered_count_ = 0;
+        middle_down_ = false;
+        return owned;
+    }
+    if (mode_ == Mode::Idle) {
+        if (!contacts || action_masked != 0 || count != 1 ||
+            contacts[0].pointer_id != changed_pointer_id ||
+            !is_canvas_point(contacts[0].guest_x, contacts[0].guest_y)) {
+            return false;
+        }
+        mode_ = Mode::Pending;
+        primary_device_ = contacts[0].device_id;
+        primary_pointer_ = contacts[0].pointer_id;
+        buffered_[0] = Sample{contacts[0], time_ms};
+        buffered_count_ = 1;
+        return true;
+    }
+    if (mode_ == Mode::Drain) return true;
+
+    auto find_primary = [&]() -> const CanvasTouchContact* {
+        for (size_t i = 0; i < count; ++i) {
+            if (contacts[i].pointer_id == primary_pointer_ &&
+                contacts[i].device_id == primary_device_) return &contacts[i];
+        }
+        return nullptr;
+    };
+    if (mode_ == Mode::Pending) {
+        const CanvasTouchContact* primary = find_primary();
+        if (!primary) {
+            mode_ = Mode::Drain;
+            buffered_count_ = 0;
+            return true;
+        }
+        if (lifted && changed_pointer_id == primary_pointer_) {
+            if (n == 0) {
+                promote_pending(true, *primary, time_ms);
+                mode_ = Mode::Idle;
+            } else {
+                mode_ = Mode::Drain;
+                buffered_count_ = 0;
+            }
+            return true;
+        }
+        const CanvasTouchContact* second = nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            if (active[i].pointer_id != primary_pointer_ ||
+                active[i].device_id != primary_device_) {
+                second = &active[i];
+                break;
+            }
+        }
+        if (second) {
+            if (is_canvas_point(second->guest_x, second->guest_y)) {
+                begin_gesture(*primary, *second);
+            } else {
+                mode_ = Mode::Drain; // One contact outside the canvas: never draw or pan.
+                buffered_count_ = 0;
+            }
+            return true;
+        }
+        if (buffered_count_ < kMaxBuffered) {
+            buffered_[buffered_count_++] = Sample{*primary, time_ms};
+        }
+        const auto& down = buffered_[0].contact;
+        const float distance = std::hypot(static_cast<float>(primary->guest_x - down.guest_x),
+                                          static_cast<float>(primary->guest_y - down.guest_y));
+        if (distance >= 12.0f || buffered_count_ == kMaxBuffered) {
+            promote_pending(false, *primary, time_ms);
+            mode_ = Mode::Idle;
+        }
+        return true;
+    }
+    if (mode_ == Mode::Gesture) {
+        if (n < 2) {
+            release_injected_buttons();
+            mode_ = Mode::Drain;
+            return true;
+        }
+        update_gesture(active.data(), n, time_ms);
+        return true;
+    }
+    return true;
 }
 
 } // namespace recomp::input

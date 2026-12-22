@@ -10,6 +10,7 @@
 #if defined(__ANDROID__)
 
 #include "crash_reporter.hpp"
+#include "canvas_gesture.hpp"
 #include "d3d11_dxvk_proxy.hpp"
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
@@ -680,6 +681,50 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeConfigur
     return env->NewStringUTF(win_path.c_str());
 }
 
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnTouchFrame(
+    JNIEnv* env, jclass /*cls*/, jint device_id, jintArray j_ids, jfloatArray j_x, jfloatArray j_y,
+    jint action_masked, jint changed_pointer_id, jlong time_ms) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.initialized || !s.dib_va || !s.sai2_boot_started || !j_ids || !j_x || !j_y) {
+        return JNI_FALSE;
+    }
+    const jsize count = env->GetArrayLength(j_ids);
+    if (count <= 0 || env->GetArrayLength(j_x) < count || env->GetArrayLength(j_y) < count) {
+        return JNI_FALSE;
+    }
+    std::vector<jint> ids(static_cast<size_t>(count));
+    std::vector<jfloat> xs(static_cast<size_t>(count));
+    std::vector<jfloat> ys(static_cast<size_t>(count));
+    env->GetIntArrayRegion(j_ids, 0, count, ids.data());
+    env->GetFloatArrayRegion(j_x, 0, count, xs.data());
+    env->GetFloatArrayRegion(j_y, 0, count, ys.data());
+    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    std::vector<recomp::input::CanvasTouchContact> contacts;
+    contacts.reserve(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        recomp::input::CanvasTouchContact c{};
+        c.device_id = device_id;
+        c.pointer_id = ids[static_cast<size_t>(i)];
+        c.phys_x = xs[static_cast<size_t>(i)];
+        c.phys_y = ys[static_cast<size_t>(i)];
+        c.guest_x = static_cast<int32_t>(std::lround(c.phys_x / static_cast<float>(sc)));
+        c.guest_y = static_cast<int32_t>(std::lround(c.phys_y / static_cast<float>(sc)));
+        contacts.push_back(c);
+    }
+    auto& router = recomp::wintab::StylusInputRouter::instance();
+    auto& recognizer = recomp::input::CanvasGestureRecognizer::instance();
+    if (router.stylus_proximity_active()) {
+        recognizer.cancel_for_pen();
+        return JNI_FALSE;
+    }
+    return recognizer.dispatch_frame(action_masked, changed_pointer_id,
+                                     static_cast<uint64_t>(time_ms), contacts.data(),
+                                     contacts.size())
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPointerEvent(
     JNIEnv* env, jclass /*cls*/,
     jint device_id, jint pointer_id, jint tool_type, jint action_kind,
@@ -707,6 +752,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     else if (action_kind == 4) act = InputAction::HoverEnter;
     else if (action_kind == 5) act = InputAction::HoverMove;
     else if (action_kind == 6) act = InputAction::HoverExit;
+
+    if (tt == InputToolType::Stylus || tt == InputToolType::Eraser) {
+        recomp::input::CanvasGestureRecognizer::instance().cancel_for_pen();
+    }
 
     std::vector<HistoricalPoint> hist;
     if (j_hist_x && j_hist_y && j_hist_p && j_hist_t) {

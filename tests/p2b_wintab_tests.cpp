@@ -3,6 +3,7 @@
 // palm rejection, eraser invert, and 1024-slot ring edge-packet preservation.
 
 #include "ime_bridge.hpp"
+#include "canvas_gesture.hpp"
 #include "guest_pointer_dispatch.hpp"
 #include "pointer_hle.hpp"
 #include "user32_queue.hpp"
@@ -1306,6 +1307,129 @@ bool test_pointer_defwndproc_promotion_and_msg_time() {
     return hwnd != 0;
 }
 
+bool test_canvas_touch_gesture_disambiguation_and_injection() {
+    auto& wm = WindowManager::instance();
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    auto& recognizer = CanvasGestureRecognizer::instance();
+    wm.reset_for_tests();
+    dispatcher.reset_for_tests();
+    recognizer.reset_for_tests();
+    wm.set_desktop_metrics(1696, 1087, 1.0f);
+    const uint64_t proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    const uint16_t atom = wm.register_class_w(u"SaiGestureTest", proc);
+    const uint64_t main = wm.create_window_ex_w(0, u"SaiGestureTest", u"main", 0x10000000u,
+                                                 0, 0, 1696, 1087, 0);
+    const uint64_t pane = wm.create_window_ex_w(0, u"SaiGestureTest", u"pane", 0x50000000u,
+                                                 273, 74, 1173, 988, main);
+    const uint64_t canvas = wm.create_window_ex_w(0, u"SaiGestureTest", u"canvas", 0x56000400u,
+                                                  0, 0, 1173, 988, pane);
+    if (!main || !pane || !canvas) { std::fprintf(stderr, "gesture create atom=%u %llx %llx %llx\n", atom, (unsigned long long)main, (unsigned long long)pane, (unsigned long long)canvas); return false; }
+    WinMsg64 m{};
+    auto drain = [&]() {
+        std::vector<WinMsg64> out;
+        while (wm.fetch_message(&m, 0, 0, 0, false, true)) out.push_back(m);
+        return out;
+    };
+    drain();
+    auto contact = [](int id, int x, int y) {
+        CanvasTouchContact c{};
+        c.device_id = 7;
+        c.pointer_id = id;
+        c.phys_x = static_cast<float>(x);
+        c.phys_y = static_cast<float>(y);
+        c.guest_x = x;
+        c.guest_y = y;
+        return c;
+    };
+    auto has = [](const std::vector<WinMsg64>& v, uint32_t msg) {
+        return std::any_of(v.begin(), v.end(), [msg](const WinMsg64& x) { return x.message == msg; });
+    };
+    // Outside the dedicated canvas child: recognizer must not intercept.
+    CanvasTouchContact outside = contact(1, 500, 60);
+    if (recognizer.dispatch_frame(0, 1, 10, &outside, 1)) { std::fprintf(stderr, "gesture outside intercepted canvas=0x%llx\n", (unsigned long long)recognizer.canvas_hwnd()); return false; }
+    // A canvas tap is deferred, then promoted with its original down and up.
+    CanvasTouchContact a = contact(1, 500, 300);
+    if (!recognizer.dispatch_frame(0, 1, 20, &a, 1) || !recognizer.pending_active()) {
+        WinRect mr{}, pr{}, cr{};
+        wm.get_window_rect(main, &mr); wm.get_window_rect(pane, &pr); wm.get_window_rect(canvas, &cr);
+        std::fprintf(stderr, "gesture pending fail canvas=0x%llx hit=0x%llx main=%d,%d,%d,%d pane=%d,%d,%d,%d canvas=%d,%d,%d,%d\n",
+                     (unsigned long long)recognizer.canvas_hwnd(), (unsigned long long)wm.hit_test_window(500,300),
+                     mr.left,mr.top,mr.right,mr.bottom,pr.left,pr.top,pr.right,pr.bottom,cr.left,cr.top,cr.right,cr.bottom);
+        return false;
+    }
+    auto pending_msgs = drain();
+    if (has(pending_msgs, kWmLButtonDown) || has(pending_msgs, kWmLButtonUp))
+        { std::fprintf(stderr, "gesture stage: pending emitted\n"); return false; }
+    if (!recognizer.dispatch_frame(1, 1, 25, &a, 1)) { std::fprintf(stderr, "gesture tap up not consumed\n"); return false; }
+    auto tap = drain();
+    if (recognizer.pending_active() || !has(tap, kWmLButtonDown) || !has(tap, kWmLButtonUp)) {
+        std::fprintf(stderr, "gesture tap bad pending=%d count=%zu:", recognizer.pending_active(), tap.size());
+        for (auto& q : tap) std::fprintf(stderr, " %x(h=%llx)", q.message, (unsigned long long)q.hwnd);
+        std::fprintf(stderr, "\n"); return false;
+    }
+    // First-finger movement beyond slop promotes a single stroke, not a gesture.
+    dispatcher.reset_for_tests();
+    a = contact(1, 500, 300);
+    if (!recognizer.dispatch_frame(0, 1, 30, &a, 1)) return false;
+    CanvasTouchContact am = contact(1, 520, 300);
+    if (!recognizer.dispatch_frame(2, 1, 35, &am, 1) || recognizer.pending_active()) return false;
+    auto single = drain();
+    if (!has(single, kWmLButtonDown) || has(single, kWmMButtonDown) || has(single, kWmMouseWheel)) {
+        std::fprintf(stderr, "gesture single messages %zu\n", single.size());
+        for (auto& q : single) std::fprintf(stderr, " %x", q.message);
+        std::fprintf(stderr, "\n"); return false;
+    }
+    CanvasTouchContact au = contact(1, 510, 300);
+    dispatcher.dispatch(NormalizedMotionPacket{InputToolType::Finger, InputAction::Up, 7, 1, 0, 510, 300,
+                                                0, 0, 0, 40, nullptr, 0});
+    drain();
+    dispatcher.reset_for_tests();
+    // Two fingers: the first finger's buffered stroke is dropped completely.
+    CanvasTouchContact f1 = contact(2, 500, 300), f2 = contact(3, 700, 300);
+    if (!recognizer.dispatch_frame(0, 2, 100, &f1, 1)) return false;
+    std::array<CanvasTouchContact, 2> both{f1, f2};
+    if (!recognizer.dispatch_frame(5, 3, 105, both.data(), 2) || !recognizer.gesture_active()) return false;
+    auto gesture_msgs = drain();
+    if (has(gesture_msgs, kWmLButtonDown) || has(gesture_msgs, kWmLButtonUp) ||
+        has(gesture_msgs, kWmMButtonDown)) { std::fprintf(stderr, "gesture stage: gesture emitted\n"); return false; } // Crucially no LButton down/up or dot.
+    both[0] = contact(2, 520, 300);
+    both[1] = contact(3, 720, 300);
+    if (!recognizer.dispatch_frame(2, 2, 110, both.data(), 2)) return false;
+    auto pan = drain();
+    if (!has(pan, kWmKeyDown) || !has(pan, kWmLButtonDown) || !has(pan, kWmMouseMove) ||
+        has(pan, kWmMButtonDown)) return false;
+    both[0] = contact(2, 500, 300);
+    both[1] = contact(3, 780, 300); // distance 280 vs 200 => zoom in.
+    if (!recognizer.dispatch_frame(2, 2, 115, both.data(), 2)) return false;
+    auto zoom = drain();
+    bool wheel_in = false;
+    for (const auto& x : zoom) {
+        if (x.message == kWmMouseWheel && static_cast<int16_t>(x.wParam >> 16) > 0) wheel_in = true;
+    }
+    // A pinch notch releases any active pan drag (LButton + Space) before wheel delivery.
+    if (!wheel_in || !has(zoom, kWmLButtonUp) || !has(zoom, kWmKeyUp)) {
+        std::fprintf(stderr, "gesture wheel missing %zu\n", zoom.size());
+        for (auto& q : zoom) std::fprintf(stderr, " %x", q.message);
+        std::fprintf(stderr, "\n"); return false;
+    }
+    // The wheel already released the pan drag. Lifting one finger must keep
+    // the gesture lock for the remaining finger so it cannot start a stroke.
+    if (!recognizer.dispatch_frame(6, 2, 120, both.data(), 2)) return false;
+    auto up = drain();
+    if (has(up, kWmLButtonDown) || has(up, kWmMouseWheel) || recognizer.gesture_active()) return false;
+    CanvasTouchContact remain = contact(3, 780, 300);
+    if (!recognizer.dispatch_frame(2, 3, 125, &remain, 1) || !drain().empty()) return false;
+    if (!recognizer.dispatch_frame(1, 3, 130, &remain, 1) || !drain().empty()) return false;
+    // Once all fingers are up a fresh canvas touch can draw again.
+    CanvasTouchContact fresh = contact(4, 520, 310);
+    if (!recognizer.dispatch_frame(0, 4, 140, &fresh, 1) || !recognizer.pending_active()) return false;
+    recognizer.cancel_for_pen();
+    return !recognizer.pending_active() && !recognizer.gesture_active();
+}
+
 } // namespace
 
 int main() {
@@ -1320,7 +1444,8 @@ int main() {
     if (!test_palm_grip_touch_rollback_before_pen()) fail_mask |= (1u << 7);
     if (!test_windows_ink_pointer_snapshot_generations()) fail_mask |= (1u << 8);
     if (!test_pointer_defwndproc_promotion_and_msg_time()) fail_mask |= (1u << 9);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s)\n",
+    if (!test_canvas_touch_gesture_disambiguation_and_injection()) fail_mask |= (1u << 10);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s canvas_gesture=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
@@ -1331,6 +1456,7 @@ int main() {
                 (fail_mask & 64u) ? "FAIL" : "PASS",
                 (fail_mask & 128u) ? "FAIL" : "PASS",
                 (fail_mask & 256u) ? "FAIL" : "PASS",
-                (fail_mask & 512u) ? "FAIL" : "PASS");
+                (fail_mask & 512u) ? "FAIL" : "PASS",
+                (fail_mask & 1024u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }
