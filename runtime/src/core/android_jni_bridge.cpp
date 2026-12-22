@@ -501,11 +501,19 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         ANativeWindow_release(win);
         return JNI_FALSE;
     }
-    if (ANativeWindow_setBuffersDataSpace(win, g_present_data_space.load(std::memory_order_relaxed)) != 0) {
+    const int32_t requested_data_space = g_present_data_space.load(std::memory_order_relaxed);
+    if (ANativeWindow_setBuffersDataSpace(win, requested_data_space) != 0) {
         LOGW("nativePresentToSurface: ANativeWindow_setBuffersDataSpace failed (dataSpace=0x%x)",
-             g_present_data_space.load(std::memory_order_relaxed));
-        ANativeWindow_release(win);
-        return JNI_FALSE;
+             requested_data_space);
+        if (requested_data_space == ADATASPACE_SRGB ||
+            ANativeWindow_setBuffersDataSpace(win, ADATASPACE_SRGB) != 0) {
+            ANativeWindow_release(win);
+            return JNI_FALSE;
+        }
+        // Present the same sRGB pixel buffers instead of leaving the display
+        // permanently black on surfaces that reject the wide data space.
+        g_present_data_space.store(ADATASPACE_SRGB, std::memory_order_relaxed);
+        LOGW("nativePresentToSurface: fell back to ADATASPACE_SRGB");
     }
 
     ANativeWindow_Buffer out_buf{};
@@ -630,6 +638,25 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeConfigur
     params.parametric = true;
 
     const bool wide = wide_gamut != 0;
+    if (wide) {
+        // The only wide Surface transport we publish is ADATASPACE_DISPLAY_P3.
+        // Reject a different wide profile so Kotlin can fall back to sRGB
+        // instead of combining a mismatched ICC with the P3 data space.
+        constexpr float kDisplayP3Primaries[6] = {0.680f, 0.320f, 0.265f, 0.690f, 0.150f, 0.060f};
+        constexpr float kDisplayP3White[2] = {0.3127f, 0.3290f};
+        for (int i = 0; i < 6; ++i) {
+            if (!(std::abs(params.primaries[i] - kDisplayP3Primaries[i]) <= 0.002f)) {
+                LOGW("Display color profile: wide profile is not Display P3, requesting sRGB fallback");
+                return env->NewStringUTF("");
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!(std::abs(params.white_point[i] - kDisplayP3White[i]) <= 0.002f)) {
+                LOGW("Display color profile: wide white point is not Display P3, requesting sRGB fallback");
+                return env->NewStringUTF("");
+            }
+        }
+    }
     const std::string file_name = wide ? "Android_Display_P3.icm" : "Android_Display_sRGB.icm";
     const std::string description = wide ? "Android Display P3" : "Android Display sRGB";
     const std::string color_dir =

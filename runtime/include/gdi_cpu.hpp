@@ -125,6 +125,11 @@ struct GdiDcState {
     int32_t viewport_org_y = 0;
     int32_t cursor_x = 0;
     int32_t cursor_y = 0;
+    // Saved by SaveDC and restored by RestoreDC along with the other state.
+    // Coordinates are surface coordinates; SelectClipRgn converts the
+    // caller's device coordinates into this space.
+    bool has_custom_clip = false;
+    GdiRegionRects clip_region;
 };
 
 struct GdiDc {
@@ -138,10 +143,6 @@ struct GdiDc {
     int32_t clip_top = -0x3fffffff;
     int32_t clip_right = 0x3fffffff;
     int32_t clip_bottom = 0x3fffffff;
-    // Optional Guest-selected clip region (SelectClipRgn/ExtSelectClipRgn) in
-    // surface coordinates. It is always intersected with the base bounds above.
-    bool has_custom_clip = false;
-    GdiRegionRects clip_region;
 };
 
 // Rectilinear region helpers (normalized, disjoint rectangle lists).
@@ -149,6 +150,13 @@ GdiRegionRects gdi_rect_region(WinRect rect);
 GdiRegionRects gdi_combine_regions(const GdiRegionRects& a, const GdiRegionRects& b, int32_t mode);
 GdiRegionRects gdi_offset_region(const GdiRegionRects& region, int32_t dx, int32_t dy);
 int32_t gdi_region_type(const GdiRegionRects& region) noexcept;
+// XFORM values use the Win32 logical-to-device convention. Parses RGNDATA
+// (RGNDATAHEADER + RECT[]) and returns an empty region for invalid input.
+struct GdiXformF {
+    float eM11 = 1.0f, eM12 = 0.0f, eM21 = 0.0f, eM22 = 1.0f, eDx = 0.0f, eDy = 0.0f;
+};
+bool gdi_region_from_rgndata(const uint8_t* data, uint32_t byte_count,
+                             const GdiXformF* transform, GdiRegionRects* out_region);
 
 // Convert Win32 COLORREF (0x00BBGGRR) -> BGRA8 little-endian uint32_t (0xFFRRGGBB in mem: B, G, R, A)
 inline constexpr uint32_t colorref_to_bgra(uint32_t colorref) noexcept {
@@ -264,6 +272,12 @@ bool install_display_rgb_color_profile(const DisplayRgbProfileParams& params, co
 // Active display profile accessors consumed by mscms/WCS HLE.
 std::string active_display_color_profile_file_name();
 std::u16string active_display_color_profile_win_path();
+struct DisplayColorProfileState {
+    std::string file_name;
+    std::u16string win_path;
+};
+DisplayColorProfileState snapshot_active_display_color_profile();
+void restore_active_display_color_profile(const DisplayColorProfileState& state);
 
 // Lightweight GDI32!GetICMProfileW + mscms.dll stubs (WP2.2: SAI 2 color profile path queries)
 bool hle_GetICMProfileW(uint64_t hdc, uint32_t* inout_chars, char16_t* out_path);

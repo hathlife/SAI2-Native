@@ -21,6 +21,7 @@
 #include "ntdll_kernel_hle.hpp"
 #include "pe_runner.hpp"
 #include "private_profile_ini.hpp"
+#include "sai2_base_abi.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -141,6 +142,7 @@ struct TelemetryState {
     std::atomic<uint64_t> msgs_dispatched{0};
     std::atomic<uint64_t> threads_spawned{0};
     std::atomic<uint64_t> primary_hwnd{0};
+    std::atomic<bool> primary_startup_maximize_pending{false};
     std::atomic<bool> trace_log{true};
 
     std::mutex mu;
@@ -1826,6 +1828,7 @@ void u32_CreateWindowExW(CPUContext* c) {
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
+            tel().primary_startup_maximize_pending.store(true, std::memory_order_release);
         }
         if (!t8.empty()) {
             std::lock_guard<std::mutex> lk(tel().mu);
@@ -1849,25 +1852,88 @@ void u32_DestroyWindow(CPUContext* c) {
     c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
 }
 // SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO+0xc0.
-// Placement bits (WS_MAXIMIZE/WS_MINIMIZE) live in the same word as the
-// caption bits consumed by the non-client painter.
-static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
+// That layout is private to the pinned sai2.exe build: every access below is
+// gated by the mapped PE image identity and a low-39-bit range check.
+static constexpr uint32_t kSflCaptionBits = 0x00049000u; // WS_THICKFRAME + SFL caption flags
+static constexpr uint32_t kSflPlacementBits = 0x21000000u; // WS_MAXIMIZE | WS_MINIMIZE
+static constexpr uint32_t kSflWinInfoStyleOffset = 0xc0u;
+static constexpr uint32_t kPinnedSai2SizeOfImage = 0x00534000u;
+static constexpr uint32_t kPinnedSai2Timestamp = 0x6b1540f5u;
+static constexpr uint32_t kPinnedSai2Checksum = 0x0050f6b3u;
+
+static bool sfl_known_layout_supported() {
+    recomp::ldr::LoadedModule mod;
+    const bool snapshot_ok = recomp::ldr::ModuleManager::instance().get_module_snapshot("sai2.exe", mod);
+    if (!snapshot_ok ||
+        mod.kind != recomp::ldr::ModKind::RecompiledPe || mod.base == 0 ||
+        mod.size_of_image != kPinnedSai2SizeOfImage ||
+        (static_cast<uint64_t>(mod.base) >> sai2::x64::kGuestVaBits) != 0) return false;
+    const auto* image = reinterpret_cast<const uint8_t*>(mod.base);
+    uint16_t dos_magic = 0;
+    int32_t pe_offset = 0;
+    std::memcpy(&dos_magic, image, sizeof(dos_magic));
+    std::memcpy(&pe_offset, image + 0x3c, sizeof(pe_offset));
+    if (dos_magic != 0x5a4du || pe_offset < 0 || pe_offset > 0x1000 ||
+        static_cast<uint64_t>(pe_offset) + 24u + 68u > mod.size_of_image) return false;
+    const uint8_t* nt = image + pe_offset;
+    if (std::memcmp(nt, "PE\0\0", 4) != 0) return false;
+    uint16_t machine = 0, optional_magic = 0;
+    uint32_t timestamp = 0, size_of_image = 0, checksum = 0;
+    std::memcpy(&machine, nt + 4, sizeof(machine));
+    std::memcpy(&timestamp, nt + 8, sizeof(timestamp));
+    std::memcpy(&optional_magic, nt + 24, sizeof(optional_magic));
+    std::memcpy(&size_of_image, nt + 24 + 56, sizeof(size_of_image));
+    std::memcpy(&checksum, nt + 24 + 64, sizeof(checksum));
+    return machine == 0x8664u && optional_magic == 0x20bu &&
+           timestamp == kPinnedSai2Timestamp && size_of_image == kPinnedSai2SizeOfImage &&
+           checksum == kPinnedSai2Checksum;
+}
+
+static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
+    if (!out_style || !sfl_known_layout_supported()) {
+        return false;
+    }
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto hit = u32_aux().hwnd_props.find(hwnd);
-    if (hit == u32_aux().hwnd_props.end()) return;
+    if (hit == u32_aux().hwnd_props.end()) return false;
     auto pit = hit->second.find("SYSTEMAX-WININFO");
-    if (pit == hit->second.end() || pit->second == 0) return;
-    auto* info = ptr_of<uint8_t>(pit->second);
-    auto* style = reinterpret_cast<uint32_t*>(info + 0xc0);
-    *style = (*style & ~0x21000000u /*WS_MAXIMIZE|WS_MINIMIZE*/) |
-             (placement_bits & 0x21000000u);
+    if (pit == hit->second.end() || pit->second == 0 ||
+        (pit->second >> sai2::x64::kGuestVaBits) != 0) return false;
+    std::memcpy(out_style, ptr_of<const uint8_t>(pit->second) + kSflWinInfoStyleOffset,
+                sizeof(*out_style));
+    return true;
+}
+
+static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
+    if (!sfl_known_layout_supported()) return false;
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto hit = u32_aux().hwnd_props.find(hwnd);
+    if (hit == u32_aux().hwnd_props.end()) return false;
+    auto pit = hit->second.find("SYSTEMAX-WININFO");
+    constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
+    if (pit == hit->second.end() || pit->second == 0 ||
+        !sai2::x64::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
+    std::memcpy(ptr_of<uint8_t>(pit->second) + kSflWinInfoStyleOffset, &style, sizeof(style));
+    return true;
+}
+
+static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
+    uint32_t current = 0;
+    if (!sfl_read_virtual_style(hwnd, &current)) return;
+    const uint32_t next = (current & ~kSflPlacementBits) |
+                          (placement_bits & kSflPlacementBits);
+    if (next != current) sfl_write_virtual_style(hwnd, next);
 }
 
 void u32_ShowWindow(CPUContext* c) {
     note_api(1, "user32!ShowWindow");
     int32_t cmd = static_cast<int32_t>(a2(c));
-    if (cmd == 1 /*SW_SHOWNORMAL*/ && a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
-        cmd = 3; // SAI's primary window starts maximized on the Android display.
+    if (a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        const bool startup_show = tel().primary_startup_maximize_pending.exchange(
+            false, std::memory_order_acq_rel);
+        if (cmd == 1 /*SW_SHOWNORMAL*/ && startup_show) {
+            cmd = 3; // First show of SAI's primary window starts maximized.
+        }
     }
     SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), cmd);
     auto& wm = recomp::gui::WindowManager::instance();
@@ -2068,45 +2134,21 @@ void u32_GetWindowLongPtrW(CPUContext* c) {
 void u32_SetWindowLongPtrW(CPUContext* c) {
     note_api(1, "user32!SetWindowLongPtrW");
     uint64_t effective = static_cast<uint64_t>(static_cast<int64_t>(a3(c)));
-    bool restore_caption = false;
     bool sfl_decorated_child = false;
     if (static_cast<int32_t>(a2(c)) == -16 /*GWL_STYLE*/) {
         const uint32_t old_style = static_cast<uint32_t>(
             recomp::gui::WindowManager::instance().get_window_long_ptr_w(a1(c), -16));
-        constexpr uint32_t kSflCaptionBits = 0x00049000u; // WS_THICKFRAME + SFL caption flags
         sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
                               (old_style & kSflCaptionBits) == kSflCaptionBits;
-        if (sfl_decorated_child &&
-            (static_cast<uint32_t>(effective) & kSflCaptionBits) != kSflCaptionBits) {
-            // SFL sends a staged GWL_STYLE update that drops its caption flags while
-            // a document view is settling. Windows keeps those nonstandard style bits;
-            // preserve them so the following WM_NCPAINT still draws the caption.
-            effective = (effective & ~static_cast<uint64_t>(kSflCaptionBits)) |
-                        (static_cast<uint64_t>(old_style & kSflCaptionBits));
-            restore_caption = true;
-        }
     }
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().set_window_long_ptr_w(
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int64_t>(effective)));
     if (sfl_decorated_child) {
-        // Keep WS_MAXIMIZE/WS_MINIMIZE coherent in both the OS style and the
-        // SFL virtual style word used by layout and non-client rendering.
+        // Keep WS_MAXIMIZE/WS_MINIMIZE coherent in both the OS style and
+        // SFL's virtual style word used by layout/non-client rendering.
+        // Caption visibility is intentionally left to SFL's native state:
+        // maximizing a document enters its exclusive canvas view (no title bar).
         sfl_set_virtual_placement_style(a1(c), static_cast<uint32_t>(effective));
-    }
-    if (restore_caption) {
-        std::lock_guard<std::mutex> lk(u32_aux().mu);
-        auto hit = u32_aux().hwnd_props.find(a1(c));
-        if (hit != u32_aux().hwnd_props.end()) {
-            auto pit = hit->second.find("SYSTEMAX-WININFO");
-            if (pit != hit->second.end() && pit->second != 0) {
-                auto* info = ptr_of<uint8_t>(pit->second);
-                *reinterpret_cast<uint32_t*>(info + 0xc0) =
-                    static_cast<uint32_t>(effective) | 0x00F00000u;
-            }
-        }
-    }
-    if (restore_caption) {
-        recomp::gui::WindowManager::instance().request_nonclient_paint(a1(c), false);
     }
 }
 void u32_GetMessageW(CPUContext* c) {
@@ -3039,7 +3081,34 @@ void gdi_CreateRectRgnIndirect(CPUContext* c) {
     u32_aux().regions[h] = recomp::gui::gdi_rect_region(src ? *src : recomp::gui::WinRect{0, 0, 0, 0});
     c->gpr[0] = h;
 }
-void gdi_ExtCreateRegion(CPUContext* c) { note_api(2, "gdi32!ExtCreateRegion"); gdi_CreateRectRgn(c); }
+void gdi_ExtCreateRegion(CPUContext* c) {
+    note_api(2, "gdi32!ExtCreateRegion");
+    const uint32_t byte_count = static_cast<uint32_t>(a2(c));
+    const uint64_t data_va = a3(c);
+    recomp::gui::GdiXformF xform{};
+    const recomp::gui::GdiXformF* transform = nullptr;
+    if (a1(c) != 0) {
+        if (!sai2::x64::is_valid_guest_range(a1(c), sizeof(xform))) {
+            c->gpr[0] = 0;
+            return;
+        }
+        std::memcpy(&xform, reinterpret_cast<const void*>(static_cast<uintptr_t>(a1(c))), sizeof(xform));
+        transform = &xform;
+    }
+    recomp::gui::GdiRegionRects region;
+    if (data_va == 0 || !sai2::x64::is_valid_guest_range(data_va, byte_count) ||
+        !recomp::gui::gdi_region_from_rgndata(
+            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(data_va)), byte_count,
+            transform, &region)) {
+        c->gpr[0] = 0;
+        return;
+    }
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    const uint64_t h = u32_aux().next_rgn;
+    u32_aux().next_rgn += 4ULL;
+    u32_aux().regions[h] = std::move(region);
+    c->gpr[0] = h;
+}
 void gdi_CombineRgn(CPUContext* c) {
     note_api(2, "gdi32!CombineRgn");
     auto& aux = u32_aux();
@@ -3854,15 +3923,16 @@ void mscms_WcsGetUsePerUserProfiles(CPUContext* c) {
 void mscms_WcsGetDefaultColorProfile(CPUContext* c) {
     note_api(3, "mscms!WcsGetDefaultColorProfile");
     auto* dst = ptr_of<char16_t>(a7(c));
-    const uint32_t cap = static_cast<uint32_t>(a6(c));
+    // cbProfileName is a byte count (SAI passes 0x104 for a WCHAR[130]).
+    const uint32_t cap_bytes = static_cast<uint32_t>(a6(c));
     const std::u16string name = recomp::io::utf8_to_utf16(recomp::gui::active_display_color_profile_file_name());
     const uint32_t needed = static_cast<uint32_t>(name.size() + 1u);
-    if (!dst || cap < needed) {
+    if (!dst || cap_bytes / sizeof(char16_t) < needed) {
         hle_SetLastError(122u /*ERROR_INSUFFICIENT_BUFFER*/);
         c->gpr[0] = 0ULL;
         return;
     }
-    copy_u16_to_guest(dst, cap, name);
+    copy_u16_to_guest(dst, cap_bytes / sizeof(char16_t), name);
     c->gpr[0] = 1ULL;
 }
 
@@ -4438,6 +4508,7 @@ void reset_sai2_win32_telemetry() {
     t.msgs_dispatched.store(0);
     t.threads_spawned.store(0);
     t.primary_hwnd.store(0);
+    t.primary_startup_maximize_pending.store(false);
     std::lock_guard<std::mutex> lk(t.mu);
     t.last_api.clear();
     t.last_window_title.clear();

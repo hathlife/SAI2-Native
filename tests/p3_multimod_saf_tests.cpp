@@ -683,7 +683,25 @@ bool test_gate6_ntdll_kernel_and_cleanroom_ini() {
                             std::memcmp(overlap_hi, overlap_pattern.data() + 260, 4) == 0 &&
                             std::memcmp(overlap_lo, overlap_pattern.data() + 5, 4) == 0 &&
                             overlap_cursor_after_hi == 5 && overlap_cursor_after_lo == 9;
-    if (!overlap_ok) {
+    const uint64_t h_ov_rw = hle_CreateFileW(
+        u"C:\\his\\overlap_read.dat", kGenericRead | kGenericWrite, 0, kOpenExisting);
+    int64_t overlap_write_cursor = 0;
+    hle_SetFilePointerEx(h_ov_rw, 7, &overlap_write_cursor, 0);
+    const uint8_t overlap_payload[4] = {0xA5, 0x5A, 0xC3, 0x3C};
+    uint32_t overlap_written_now = 0;
+    const bool overlap_write_ok = h_ov_rw != 0 &&
+        hle_WriteFile(h_ov_rw, overlap_payload, 4, &overlap_written_now, 300);
+    int64_t overlap_write_cursor_after = -1;
+    hle_SetFilePointerEx(h_ov_rw, 0, &overlap_write_cursor_after, 1);
+    uint8_t overlap_playback[4]{};
+    uint32_t overlap_playback_n = 0;
+    const bool overlap_playback_ok = hle_ReadFile(
+        h_ov_rw, overlap_playback, 4, &overlap_playback_n, 300);
+    hle_CloseHandle(h_ov_rw);
+    const bool overlap_write_result = overlap_write_ok && overlap_written_now == 4 &&
+        overlap_write_cursor_after == 7 && overlap_playback_ok && overlap_playback_n == 4 &&
+        std::memcmp(overlap_payload, overlap_playback, 4) == 0;
+    if (!overlap_ok || !overlap_write_result) {
         std::fprintf(stderr,
                      "[P3-OVERLAP] FAIL: written=%u hi_ok=%d hi_n=%u lo_ok=%d lo_n=%u "
                      "cursor=%lld hi=%02x%02x%02x%02x lo=%02x%02x%02x%02x\n",
@@ -694,7 +712,8 @@ bool test_gate6_ntdll_kernel_and_cleanroom_ini() {
                      overlap_lo[0], overlap_lo[1], overlap_lo[2], overlap_lo[3]);
         return false;
     }
-    std::printf("[P3-OVERLAP] explicit_offset_read=true cursor_preserved=true ok=true\n");
+    std::printf("[P3-OVERLAP] explicit_offset_read=%s explicit_offset_write=%s cursor_preserved=true ok=true\n",
+                overlap_ok ? "true" : "false", overlap_write_result ? "true" : "false");
 
     // 3. Clean-room line-preserving INI HLE
     auto& ini = PrivateProfileStore::instance();

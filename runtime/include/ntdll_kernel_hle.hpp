@@ -161,7 +161,8 @@ uint64_t hle_CreateFileW(const char16_t* path, uint32_t access, uint32_t share_m
                          uint32_t creation_disp, uint32_t flags_and_attrs = 0);
 bool hle_ReadFile(uint64_t handle, void* buf, uint32_t bytes_to_read, uint32_t* out_read,
                   uint64_t overlapped_offset = UINT64_MAX);
-bool hle_WriteFile(uint64_t handle, const void* buf, uint32_t bytes_to_write, uint32_t* out_written);
+bool hle_WriteFile(uint64_t handle, const void* buf, uint32_t bytes_to_write, uint32_t* out_written,
+                   uint64_t overlapped_offset = UINT64_MAX);
 bool hle_SetFilePointerEx(uint64_t handle, int64_t dist, int64_t* out_new_pos, uint32_t move_method);
 bool hle_SetEndOfFile(uint64_t handle);
 bool hle_FlushFileBuffers(uint64_t handle);

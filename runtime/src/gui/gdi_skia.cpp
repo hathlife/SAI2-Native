@@ -77,9 +77,9 @@ inline ClipBox dc_clip_box(const GdiDc& dc) {
     box.top = dc.clip_top;
     box.right = dc.clip_right;
     box.bottom = dc.clip_bottom;
-    if (dc.has_custom_clip) {
+    if (dc.state.has_custom_clip) {
         box.has_region = true;
-        box.region = dc.clip_region;
+        box.region = dc.state.clip_region;
     }
     return box;
 }
@@ -188,6 +188,66 @@ GdiRegionRects gdi_offset_region(const GdiRegionRects& region, int32_t dx, int32
         r.top += dy; r.bottom += dy;
     }
     return out;
+}
+
+bool gdi_region_from_rgndata(const uint8_t* data, uint32_t byte_count,
+                             const GdiXformF* transform, GdiRegionRects* out_region) {
+    if (!data || !out_region || byte_count < 32u) return false;
+    auto read_u32 = [&](size_t off) {
+        uint32_t v = 0;
+        std::memcpy(&v, data + off, sizeof(v));
+        return v;
+    };
+    const uint32_t header_size = read_u32(0);
+    const uint32_t region_type = read_u32(4);
+    const uint32_t rect_count = read_u32(8);
+    const uint32_t rect_bytes_in_data = read_u32(12);
+    constexpr uint32_t kRdhRectangles = 1u;
+    if (header_size < 32u || header_size > byte_count || region_type != kRdhRectangles ||
+        rect_count > 65536u) return false;
+    const uint64_t rect_bytes = static_cast<uint64_t>(rect_count) * 16u;
+    if (rect_count != 0 && rect_bytes_in_data < rect_bytes) return false;
+    if (rect_bytes_in_data > static_cast<uint64_t>(byte_count - header_size)) return false;
+    if (rect_bytes > static_cast<uint64_t>(byte_count - header_size)) return false;
+    if (transform) {
+        const float values[6] = {transform->eM11, transform->eM12, transform->eM21,
+                                 transform->eM22, transform->eDx, transform->eDy};
+        for (float v : values) if (!std::isfinite(v)) return false;
+    }
+    GdiRegionRects result;
+    for (uint32_t i = 0; i < rect_count; ++i) {
+        int32_t src[4]{};
+        std::memcpy(src, data + header_size + static_cast<size_t>(i) * 16u, 16u);
+        double min_x = src[0], max_x = src[0], min_y = src[1], max_y = src[1];
+        if (transform) {
+            double xs[4], ys[4];
+            const double corners[4][2] = {{static_cast<double>(src[0]), static_cast<double>(src[1])},
+                                          {static_cast<double>(src[2]), static_cast<double>(src[1])},
+                                          {static_cast<double>(src[2]), static_cast<double>(src[3])},
+                                          {static_cast<double>(src[0]), static_cast<double>(src[3])}};
+            for (int c = 0; c < 4; ++c) {
+                const double x = corners[c][0], y = corners[c][1];
+                xs[c] = x * transform->eM11 + y * transform->eM21 + transform->eDx;
+                ys[c] = x * transform->eM12 + y * transform->eM22 + transform->eDy;
+                if (!std::isfinite(xs[c]) || !std::isfinite(ys[c])) return false;
+            }
+            min_x = *std::min_element(xs, xs + 4);
+            max_x = *std::max_element(xs, xs + 4);
+            min_y = *std::min_element(ys, ys + 4);
+            max_y = *std::max_element(ys, ys + 4);
+        }
+        if (min_x < -2147483648.0 || max_x > 2147483647.0 ||
+            min_y < -2147483648.0 || max_y > 2147483647.0) return false;
+        const WinRect transformed{static_cast<int32_t>(std::floor(min_x)),
+                                  static_cast<int32_t>(std::floor(min_y)),
+                                  static_cast<int32_t>(std::ceil(max_x)),
+                                  static_cast<int32_t>(std::ceil(max_y))};
+        // RGNDATA rectangles are already disjoint; normalize and union to
+        // maintain the rectilinear region invariant.
+        result = gdi_combine_regions(result, gdi_rect_region(transformed), kRgnOr);
+    }
+    *out_region = std::move(result);
+    return true;
 }
 
 uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
@@ -586,20 +646,28 @@ bool GdiManager::select_clip_region(uint64_t hdc, const GdiRegionRects& region, 
     auto& dc = *it->second;
     const GdiRegionRects base = gdi_rect_region(
         WinRect{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom});
+    // SelectClipRgn/ExtSelectClipRgn take regions in the DC's device space.
+    // A client DC starts at the client origin of the shared window surface,
+    // so translate into the surface coordinates used by ClipBox.
+    const int32_t origin_x = dc.hwnd != 0 ? dc.clip_left : 0;
+    const int32_t origin_y = dc.hwnd != 0 ? dc.clip_top : 0;
+    auto& state = dc.state;
     GdiRegionRects incoming;
     for (const auto& rect : region) {
-        auto normalized = gdi_rect_region(rect);
+        auto normalized = gdi_rect_region(
+            WinRect{rect.left + origin_x, rect.top + origin_y,
+                    rect.right + origin_x, rect.bottom + origin_y});
         incoming.insert(incoming.end(), normalized.begin(), normalized.end());
     }
     GdiRegionRects result;
     if (mode == kRgnCopy) {
         result = incoming;
     } else {
-        const GdiRegionRects current = dc.has_custom_clip ? dc.clip_region : base;
+        const GdiRegionRects current = state.has_custom_clip ? state.clip_region : base;
         result = gdi_combine_regions(current, incoming, mode);
     }
-    dc.clip_region = gdi_combine_regions(result, base, kRgnAnd);
-    dc.has_custom_clip = true;
+    state.clip_region = gdi_combine_regions(result, base, kRgnAnd);
+    state.has_custom_clip = true;
     return true;
 }
 
@@ -607,8 +675,8 @@ bool GdiManager::reset_clip_region(uint64_t hdc) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = dcs_.find(hdc);
     if (it == dcs_.end() || !it->second) return false;
-    it->second->has_custom_clip = false;
-    it->second->clip_region.clear();
+    it->second->state.has_custom_clip = false;
+    it->second->state.clip_region.clear();
     return true;
 }
 
@@ -619,11 +687,11 @@ bool GdiManager::offset_clip_region(uint64_t hdc, int32_t dx, int32_t dy) {
     auto& dc = *it->second;
     const GdiRegionRects base = gdi_rect_region(
         WinRect{dc.clip_left, dc.clip_top, dc.clip_right, dc.clip_bottom});
-    if (!dc.has_custom_clip) {
-        dc.clip_region = base;
-        dc.has_custom_clip = true;
+    if (!dc.state.has_custom_clip) {
+        dc.state.clip_region = base;
+        dc.state.has_custom_clip = true;
     }
-    dc.clip_region = gdi_combine_regions(gdi_offset_region(dc.clip_region, dx, dy), base, kRgnAnd);
+    dc.state.clip_region = gdi_combine_regions(gdi_offset_region(dc.state.clip_region, dx, dy), base, kRgnAnd);
     return true;
 }
 
@@ -631,8 +699,8 @@ int32_t GdiManager::clip_region_type(uint64_t hdc) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = dcs_.find(hdc);
     if (it == dcs_.end() || !it->second) return kRgnError;
-    if (!it->second->has_custom_clip) return kRgnSimple;
-    return gdi_region_type(it->second->clip_region);
+    if (!it->second->state.has_custom_clip) return kRgnSimple;
+    return gdi_region_type(it->second->state.clip_region);
 }
 
 std::shared_ptr<GdiObject> GdiManager::resolve_dc_bitmap_locked(const GdiDc& dc) {
@@ -1234,7 +1302,8 @@ std::vector<uint8_t> icc_text_description_v2(const std::string& text) {
     icc_put_u32(d, 0);
     icc_put_u32(d, static_cast<uint32_t>(ascii.size()));
     d.insert(d.end(), ascii.begin(), ascii.end());
-    icc_pad4(d);
+    // ICC v2 textDescriptionType packs the Unicode language code immediately
+    // after the ASCII NUL. Padding here shifts every remaining field.
     icc_put_u32(d, 0); // Unicode language code
     icc_put_u32(d, 0); // Unicode count
     icc_put_u16(d, 0); // ScriptCode code
@@ -1355,9 +1424,10 @@ bool build_display_rgb_icc_v2(const DisplayRgbProfileParams& params, const std::
     icc_put_u32_at(icc, 40, 0x4D534654u);  // 'MSFT'
     icc_put_u32_at(icc, 48, 0x53414932u);  // 'SAI2'
     icc_put_u32_at(icc, 64, 1u);           // relative colorimetric intent
-    icc_put_u32_at(icc, 68, 63190u << 16); // D50 X, s15Fixed16
-    icc_put_u32_at(icc, 72, 1u << 16);     // D50 Y
-    icc_put_u32_at(icc, 76, 54061u << 16); // D50 Z
+    // PCS illuminant is directly s15Fixed16, not an integer to be shifted.
+    icc_put_u32_at(icc, 68, 63190u);   // D50 X = 0.96420288
+    icc_put_u32_at(icc, 72, 1u << 16); // D50 Y = 1.0
+    icc_put_u32_at(icc, 76, 54061u);   // D50 Z = 0.82490540
     icc_put_u32_at(icc, 80, 0x52454350u);  // profile creator 'RECP'
 
     icc_put_u32(icc, static_cast<uint32_t>(tags.size()));
@@ -1416,6 +1486,19 @@ std::u16string active_display_color_profile_win_path() {
     auto& active = active_display_color_profile();
     std::lock_guard<std::mutex> lk(active.mu);
     return active.win_path;
+}
+
+DisplayColorProfileState snapshot_active_display_color_profile() {
+    auto& active = active_display_color_profile();
+    std::lock_guard<std::mutex> lk(active.mu);
+    return DisplayColorProfileState{active.file_name, active.win_path};
+}
+
+void restore_active_display_color_profile(const DisplayColorProfileState& state) {
+    auto& active = active_display_color_profile();
+    std::lock_guard<std::mutex> lk(active.mu);
+    active.file_name = state.file_name;
+    active.win_path = state.win_path;
 }
 
 bool hle_GetICMProfileW(uint64_t /*hdc*/, uint32_t* inout_chars, char16_t* out_path) {

@@ -463,10 +463,18 @@ bool test_cancel_mode_and_syscommand_defaults() {
     return ok;
 }
 
+uint64_t g_placement_size_state = UINT64_MAX;
+
+int64_t placement_recording_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
+    if (msg == kWmSize) g_placement_size_state = wp;
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+}
+
 bool test_window_placement_state() {
     auto& wm = WindowManager::instance();
     wm.reset_for_tests();
     wm.set_desktop_metrics(800, 600, 1.0f);
+    wm.register_class_w(u"PlacementChildClass", wm.register_native_wndproc(&placement_recording_wndproc));
     const uint64_t root = wm.create_window_ex_w(
         0, u"PlacementRootClass", u"Root", 0, 30, 40, 500, 400, 0);
     const uint64_t child = wm.create_window_ex_w(
@@ -479,21 +487,45 @@ bool test_window_placement_state() {
 
     // SW_SHOWMAXIMIZED fills the parent's client area and retains the normal
     // rectangle separately from the maximized bounds.
+    g_placement_size_state = UINT64_MAX;
     ok &= !wm.show_window(child, 3); // ShowWindow returns the previous visibility.
+    ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
     const uint32_t max_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
     ok &= (max_style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
           rect.right == 500 && rect.bottom == 400;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 3 &&
           normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
+    // SW_SHOW and SW_SHOWNA are visibility-only commands: they must preserve
+    // an existing maximized state.
+    ok &= wm.show_window(child, 5) && wm.show_window(child, 8);
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x01000000u) != 0;
+    ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
+          rect.right == 500 && rect.bottom == 400;
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 3;
 
     // SW_RESTORE returns to the saved normal rectangle and clears both state bits.
+    g_placement_size_state = UINT64_MAX;
     ok &= wm.show_window(child, 9);
+    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
     const uint32_t restored_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
     ok &= (restored_style & 0x21000000u) == 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 1;
+
+    // Normal move/resize operations refresh the window placement's saved
+    // normal rectangle, including asynchronous caption dragging.
+    ok &= wm.move_window(child, 20, 30, 120, 90, false);
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
+          normal.left == 50 && normal.top == 70 && normal.right == 170 && normal.bottom == 160;
+    ok &= wm.set_window_pos(child, 22, 31, 110, 70, 0);
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
+          normal.left == 52 && normal.top == 71 && normal.right == 162 && normal.bottom == 141;
+    ok &= wm.move_window_async(child, 26, 34);
+    ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
+          normal.left == 56 && normal.top == 74 && normal.right == 166 && normal.bottom == 144;
+    ok &= wm.move_window(child, 10, 20, 100, 80, false);
 
     // SFL clears WS_MAXIMIZE directly through SetWindowLong before repositioning
     // the restored document. The cached placement state must follow that edit.
@@ -507,17 +539,25 @@ bool test_window_placement_state() {
 
     // Default SC_MAXIMIZE / SC_RESTORE / SC_MINIMIZE handling follows the same
     // placement state machine used by the caption buttons.
+    g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF030u, 0) == 0;
+    ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x01000000u) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.right == 500 && rect.bottom == 400;
+    g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
+    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x21000000u) == 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
+    g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF020u, 0) == 0;
+    ok &= g_placement_size_state == 1u /*SIZE_MINIMIZED*/;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x20000000u) != 0;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 2;
+    g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
+    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
 
@@ -1047,15 +1087,18 @@ bool test_gdi_dc_clip_all_primitives() {
         }
         return false;
     };
-    const GdiRegionRects region_a = gdi_rect_region(WinRect{12, 10, 30, 24});
-    const GdiRegionRects region_b = gdi_rect_region(WinRect{20, 15, 36, 30});
+    // SelectClipRgn coordinates are device coordinates of the client DC.
+    // Their surface-space equivalents are shifted by the client inset.
+    const GdiRegionRects region_a = gdi_rect_region(WinRect{4, 4, 22, 18});
+    const GdiRegionRects region_b = gdi_rect_region(WinRect{12, 9, 28, 24});
+    const GdiRegionRects region_a_surface = gdi_offset_region(region_a, kClipL, kClipT);
     ok &= gdi.select_clip_region(hdc_client, region_a, kRgnCopy) &&
           gdi.clip_region_type(hdc_client) == kRgnSimple;
     reset_bg();
     gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, red_brush);
     bool region_ok = true;
     for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
-        const uint32_t expected = region_contains(region_a, x, y) ? red : bg;
+        const uint32_t expected = region_contains(region_a_surface, x, y) ? red : bg;
         region_ok &= (px(x, y) == expected);
     }
     ok &= region_ok;
@@ -1067,7 +1110,9 @@ bool test_gdi_dc_clip_all_primitives() {
     gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, green_brush);
     region_ok = true;
     for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
-        const uint32_t expected = region_contains(region_a, x, y) && region_contains(region_b, x, y) ? green : bg;
+        const uint32_t expected =
+            region_contains(region_a_surface, x, y) && region_contains(region_b, x - kClipL, y - kClipT)
+                ? green : bg;
         region_ok &= (px(x, y) == expected);
     }
     ok &= region_ok;
@@ -1080,7 +1125,8 @@ bool test_gdi_dc_clip_all_primitives() {
     region_ok = true;
     for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
         const uint32_t expected =
-            region_contains(region_a, x - 3, y + 2) && region_contains(region_b, x - 3, y + 2) ? magenta : bg;
+            region_contains(region_a_surface, x - 3, y + 2) &&
+                region_contains(region_b, x - 3 - kClipL, y + 2 - kClipT) ? magenta : bg;
         region_ok &= (px(x, y) == expected);
     }
     ok &= region_ok;
@@ -1089,10 +1135,38 @@ bool test_gdi_dc_clip_all_primitives() {
     gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, red_brush);
     ok &= only_clip_changed(red);
 
+    // SaveDC/RestoreDC must restore the selected clip region as well.
+    ok &= gdi.select_clip_region(hdc_client, region_a, kRgnCopy);
+    const int32_t saved_clip_state = gdi.save_dc(hdc_client);
+    ok &= saved_clip_state != 0 &&
+          gdi.select_clip_region(hdc_client, region_b, kRgnAnd);
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, green_brush);
+    region_ok = true;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        region_ok &= (px(x, y) ==
+                      (region_contains(region_a_surface, x, y) &&
+                               region_contains(region_b, x - kClipL, y - kClipT)
+                           ? green : bg));
+    }
+    ok &= region_ok;
+    ok &= gdi.restore_dc(hdc_client, saved_clip_state);
+    reset_bg();
+    gdi.fill_rect(hdc_client, WinRect{-20, -20, 100, 100}, magenta_brush);
+    region_ok = true;
+    for (int32_t y = 0; y < kH; ++y) for (int32_t x = 0; x < kW; ++x) {
+        region_ok &= (px(x, y) == (region_contains(region_a_surface, x, y) ? magenta : bg));
+    }
+    ok &= region_ok;
+    ok &= gdi.reset_clip_region(hdc_client);
+    stage(7);
+
     // Rectilinear CombineRgn algebra (used by the HLE CombineRgn entry).
-    const GdiRegionRects reg_or = gdi_combine_regions(region_a, region_b, kRgnOr);
-    const GdiRegionRects reg_diff = gdi_combine_regions(region_a, region_b, kRgnDiff);
-    const GdiRegionRects reg_xor = gdi_combine_regions(region_a, region_b, kRgnXor);
+    const GdiRegionRects algebra_a = gdi_rect_region(WinRect{12, 10, 30, 24});
+    const GdiRegionRects algebra_b = gdi_rect_region(WinRect{20, 15, 36, 30});
+    const GdiRegionRects reg_or = gdi_combine_regions(algebra_a, algebra_b, kRgnOr);
+    const GdiRegionRects reg_diff = gdi_combine_regions(algebra_a, algebra_b, kRgnDiff);
+    const GdiRegionRects reg_xor = gdi_combine_regions(algebra_a, algebra_b, kRgnXor);
     ok &= gdi_region_type(reg_or) == kRgnComplex && gdi_region_type(reg_diff) == kRgnComplex &&
           gdi_region_type(reg_xor) == kRgnComplex;
     ok &= region_contains(reg_or, 13, 11) && region_contains(reg_or, 25, 20) &&
@@ -1103,6 +1177,39 @@ bool test_gdi_dc_clip_all_primitives() {
     ok &= region_contains(reg_xor, 15, 20) && region_contains(reg_xor, 25, 12) &&
           region_contains(reg_xor, 33, 25) && !region_contains(reg_xor, 25, 20);
     stage(7);
+
+    // ExtCreateRegion input: RGNDATAHEADER + RECT[] with an XFORM translation.
+    // It must not be interpreted as the four corners of CreateRectRgn.
+    std::vector<uint8_t> rgndata(32u + 2u * 16u, 0);
+    auto put_le32 = [](std::vector<uint8_t>& bytes, size_t off, uint32_t v) {
+        bytes[off] = static_cast<uint8_t>(v); bytes[off + 1] = static_cast<uint8_t>(v >> 8);
+        bytes[off + 2] = static_cast<uint8_t>(v >> 16); bytes[off + 3] = static_cast<uint8_t>(v >> 24);
+    };
+    put_le32(rgndata, 0, 32); // dwSize
+    put_le32(rgndata, 4, 1);  // RDH_RECTANGLES
+    put_le32(rgndata, 8, 2);  // nCount
+    put_le32(rgndata, 12, 32); // nRgnSize
+    const int32_t rects[2][4] = {{10, 20, 30, 40}, {40, 10, 50, 20}};
+    for (size_t i = 0; i < 2; ++i)
+        for (size_t c = 0; c < 4; ++c)
+            put_le32(rgndata, 32u + i * 16u + c * 4u, static_cast<uint32_t>(rects[i][c]));
+    GdiXformF translate{};
+    translate.eDx = 5.0f;
+    translate.eDy = -3.0f;
+    GdiRegionRects parsed_region;
+    ok &= gdi_region_from_rgndata(rgndata.data(), static_cast<uint32_t>(rgndata.size()),
+                                  &translate, &parsed_region);
+    ok &= region_contains(parsed_region, 16, 18) && region_contains(parsed_region, 50, 8) &&
+          !region_contains(parsed_region, 11, 18) && !region_contains(parsed_region, 50, 20);
+    auto truncated = rgndata;
+    truncated.resize(truncated.size() - 1u);
+    ok &= !gdi_region_from_rgndata(truncated.data(), static_cast<uint32_t>(truncated.size()),
+                                   &translate, &parsed_region);
+    auto wrong_type = rgndata;
+    put_le32(wrong_type, 4, 2);
+    ok &= !gdi_region_from_rgndata(wrong_type.data(), static_cast<uint32_t>(wrong_type.size()),
+                                   &translate, &parsed_region);
+    stage(8);
 
     gdi.release_dc(hwnd, hdc_client);
     gdi.release_dc(hwnd, hdc_win);
@@ -1207,6 +1314,8 @@ bool test_wp22_gdi() {
     icc_ok &= icc.size() > 240 && icc_be32(0) == icc.size();
     icc_ok &= icc_be32(8) == 0x02100000u && icc_be32(12) == 0x6D6E7472u;
     icc_ok &= icc_be32(16) == 0x52474220u && icc_be32(20) == 0x58595A20u && icc_be32(36) == 0x61637370u;
+    // Header illuminant is already s15Fixed16: raw << 16 would encode negative D50 XYZ.
+    icc_ok &= icc_be32(68) == 63190u && icc_be32(72) == 65536u && icc_be32(76) == 54061u;
     const uint32_t tag_count = icc_be32(128);
     icc_ok &= tag_count == 9;
     auto icc_tag_off = [&](uint32_t sig) -> size_t {
@@ -1236,10 +1345,22 @@ bool test_wp22_gdi() {
         icc_ok &= ((icc[trc_off + 12] << 8) | icc[trc_off + 13]) == 0;
         icc_ok &= ((icc[trc_off + 2058] << 8) | icc[trc_off + 2059]) == 65535;
     }
+    const size_t desc_off = icc_tag_off(0x64657363u);
+    uint32_t desc_size = 0;
+    for (uint32_t i = 0; i < tag_count; ++i) {
+        const size_t e = 132 + static_cast<size_t>(i) * 12;
+        if (icc_be32(e) == 0x64657363u) desc_size = icc_be32(e + 8);
+    }
+    // textDescriptionType v2: ASCII + NUL is followed immediately by the
+    // Unicode language code, without 4-byte alignment padding.
+    icc_ok &= desc_off != 0 && desc_size == 112 && desc_off + desc_size <= icc.size() &&
+              icc_be32(desc_off + 8) == 21 && icc_be32(desc_off + 33) == 0 &&
+              icc_be32(desc_off + 37) == 0;
     std::printf("[ICC-V2] bytes=%zu tags=%u d50_sum=(%.6f,%.6f,%.6f) ok=%s\n", icc.size(), tag_count,
                 col_sum[0], col_sum[1], col_sum[2], icc_ok ? "true" : "false");
     ok &= icc_ok;
 #if defined(__ANDROID__)
+    const DisplayColorProfileState previous_profile = snapshot_active_display_color_profile();
     std::string installed_icc_path;
     const bool install_ok = install_display_rgb_color_profile(
         icc_params, "/data/local/tmp/sai2_reg_tests", "android_display_srgb_test.icm", "Android Display sRGB",
@@ -1254,6 +1375,11 @@ bool test_wp22_gdi() {
     std::printf("[ICC-INSTALL] path='%s' active_path_ok=%s\n", installed_icc_path.c_str(),
                 active_path_ok ? "true" : "false");
     ok &= active_path_ok;
+    // Installing the test profile is a global side effect; restore the
+    // profile that the interactive process was using before this test.
+    restore_active_display_color_profile(previous_profile);
+    ok &= active_display_color_profile_file_name() == previous_profile.file_name &&
+          active_display_color_profile_win_path() == previous_profile.win_path;
 #endif
 
     std::printf("[WP2.2-GDI] td_va=0x%llx bu_va=0x%llx low39_ok=%d rowflip_ok=%d rect1px_xor_ok=%d ok=%s\n",

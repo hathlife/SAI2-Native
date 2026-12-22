@@ -922,7 +922,8 @@ bool hle_ReadFile(uint64_t handle, void* buf, uint32_t bytes_to_read, uint32_t* 
 #endif
 }
 
-bool hle_WriteFile(uint64_t handle, const void* buf, uint32_t bytes_to_write, uint32_t* out_written) {
+bool hle_WriteFile(uint64_t handle, const void* buf, uint32_t bytes_to_write, uint32_t* out_written,
+                   uint64_t overlapped_offset) {
     if (handle == 0x101ULL || handle == 0x102ULL) {
         FILE* f = (handle == 0x102ULL) ? stderr : stdout;
         const size_t w = (buf && bytes_to_write > 0) ? std::fwrite(buf, 1, bytes_to_write, f) : 0;
@@ -936,7 +937,9 @@ bool hle_WriteFile(uint64_t handle, const void* buf, uint32_t bytes_to_write, ui
         return false;
     }
 #if defined(__linux__) || defined(__ANDROID__)
-    const ssize_t w = write(ent->posix_fd, buf, bytes_to_write);
+    const ssize_t w = (overlapped_offset != UINT64_MAX)
+        ? pwrite64(ent->posix_fd, buf, bytes_to_write, static_cast<off64_t>(overlapped_offset))
+        : write(ent->posix_fd, buf, bytes_to_write);
     if (w < 0) {
         hle_SetLastError(kErrorAccessDenied);
         return false;
@@ -1744,9 +1747,20 @@ void thunk_GetStdHandle(CPUContext* ctx) {
 
 void thunk_WriteFile(CPUContext* ctx) {
     uint32_t written = 0;
+    const uint64_t ov = recomp::mem_r<uint64_t>(ctx->gpr[4] + 0x28ULL);
+    uint64_t ov_off = UINT64_MAX;
+    if (ov != 0) {
+        // Win64 OVERLAPPED union at +16: { uint32 Offset, uint32 OffsetHigh }.
+        ov_off = static_cast<uint64_t>(recomp::mem_r<uint32_t>(ov + 16)) |
+                 (static_cast<uint64_t>(recomp::mem_r<uint32_t>(ov + 20)) << 32);
+    }
     const bool ok = hle_WriteFile(ctx->gpr[1], reinterpret_cast<const void*>(static_cast<uintptr_t>(ctx->gpr[2])),
-                                  static_cast<uint32_t>(ctx->gpr[8]), &written);
+                                  static_cast<uint32_t>(ctx->gpr[8]), &written, ov_off);
     if (ctx->gpr[9] != 0) recomp::mem_w<uint32_t>(ctx->gpr[9], written);
+    if (ov != 0 && ok) {
+        recomp::mem_w<uint64_t>(ov, 0); // Internal = STATUS_SUCCESS
+        recomp::mem_w<uint64_t>(ov + 8, written); // InternalHigh = bytes transferred
+    }
     ctx->gpr[0] = ok ? 1ULL : 0ULL;
 }
 

@@ -319,8 +319,9 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         const bool want_max = (cmd_show == kSwShowMaximized);
         const bool want_min = (cmd_show == kSwShowMinimized || cmd_show == kSwMinimize ||
                                cmd_show == kSwShowMinNoActive || cmd_show == kSwForceMinimize);
-        const bool normal_show = (cmd_show == 1 || cmd_show == 4 || cmd_show == 5 ||
-                                  cmd_show == 8 || cmd_show == 10);
+        // SW_SHOW / SW_SHOWNA reveal a window without changing its placement.
+        // Only explicit normal/restore commands cancel maximize/minimize.
+        const bool normal_show = (cmd_show == 1 || cmd_show == 4);
         const bool want_restore = (cmd_show == kSwRestore) ||
                                   (normal_show && (win.maximized || win.minimized));
         if (want_max && !win.maximized) {
@@ -756,6 +757,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
     uint64_t proc = 0;
     bool size_changed = false;
     bool pos_changed = false;
+    uint64_t size_state = 0;
     int32_t nx = 0, ny = 0;
     const int32_t requested_w = std::max<int32_t>(0, w);
     const int32_t requested_h = std::max<int32_t>(0, h);
@@ -770,6 +772,14 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         win.y = y;
         win.w = requested_w;
         win.h = requested_h;
+        if (!win.maximized && !win.minimized) {
+            win.restore_x = win.x;
+            win.restore_y = win.y;
+            win.restore_w = win.w;
+            win.restore_h = win.h;
+        }
+        size_state = win.maximized ? 2u /*SIZE_MAXIMIZED*/ :
+                     (win.minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
         nx = win.x;
         ny = win.y;
         proc = win.wndproc_rip;
@@ -800,7 +810,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
         const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
                                                 static_cast<uint32_t>(client_w & 0xFFFF));
-        call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
+        call_window_proc_w(proc, hwnd, kWmSize, size_state, lp);
     }
     if (repaint && size_changed) request_nonclient_paint(hwnd, false);
     if (repaint) notify_compositor_unlocked();
@@ -817,6 +827,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     bool size_changed = false;
     bool pos_changed = false;
     bool now_vis = false;
+    uint64_t size_state = 0;
     int32_t nx = 0, ny = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -837,6 +848,14 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         }
         if (flags & kSwpShowWindow) win.visible = true;
         if (flags & kSwpHideWindow) win.visible = false;
+        if (!win.maximized && !win.minimized) {
+            win.restore_x = win.x;
+            win.restore_y = win.y;
+            win.restore_w = win.w;
+            win.restore_h = win.h;
+        }
+        size_state = win.maximized ? 2u /*SIZE_MAXIMIZED*/ :
+                     (win.minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
         nx = win.x;
         ny = win.y;
         now_vis = win.visible;
@@ -864,7 +883,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         const int32_t client_h = std::max<int32_t>(0, client.bottom - client.top);
         const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
                                                 static_cast<uint32_t>(client_w & 0xFFFF));
-        call_window_proc_w(proc, hwnd, kWmSize, 0ULL, lp);
+        call_window_proc_w(proc, hwnd, kWmSize, size_state, lp);
     }
     if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {
         request_nonclient_paint(hwnd, false);
@@ -884,6 +903,10 @@ bool WindowManager::move_window_async(uint64_t hwnd, int32_t x, int32_t y) {
         if (it->second->x == x && it->second->y == y) return true;
         it->second->x = x;
         it->second->y = y;
+        if (!it->second->maximized && !it->second->minimized) {
+            it->second->restore_x = x;
+            it->second->restore_y = y;
+        }
         move_x = x + it->second->client_rect.left;
         move_y = y + it->second->client_rect.top;
         it->second->needs_paint = it->second->needs_paint ||

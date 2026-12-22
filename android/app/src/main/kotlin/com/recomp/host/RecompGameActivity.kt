@@ -262,14 +262,23 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val requestedWide = getSharedPreferences("display_color", MODE_PRIVATE)
             .getBoolean("wide_gamut", false) ||
             intent?.getBooleanExtra("wide_color_gamut", false) == true
-        val detectedWide = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && display.isWideColorGamut
+        val detectedWide = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            display?.isWideColorGamut == true
         val preferredWide = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            display.preferredWideGamutColorSpace as? ColorSpace.Rgb
+            display?.preferredWideGamutColorSpace as? ColorSpace.Rgb
+        } else {
+            null
+        }
+        // The native Surface transport currently maps wide output exclusively
+        // to ADATASPACE_DISPLAY_P3. Do not pair an arbitrary wide-gamut ICC
+        // (DCI-P3, Adobe RGB, OEM RGB) with the P3 Surface data space.
+        val displayP3 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
         } else {
             null
         }
         var useWide = requestedWide && detectedWide && preferredWide != null &&
-            preferredWide.transferParameters != null
+            preferredWide == displayP3 && preferredWide.transferParameters != null
         var rgb = if (useWide) preferredWide!! else ColorSpace.get(ColorSpace.Named.SRGB) as ColorSpace.Rgb
         var transfer = rgb.transferParameters
         if (transfer == null) {
