@@ -3737,7 +3737,11 @@ void gdi_EnumFontFamiliesExW(CPUContext* c) {
         write_u16(tm, 48, static_cast<uint16_t>(u'?'));
         write_u16(tm, 50, static_cast<uint16_t>(u' '));
         tm[52] = face.italic ? 1u : 0u;
-        tm[55] = elf[27];
+        // Win32 TEXTMETRIC.tmPitchAndFamily inverts the fixed/variable pitch bit
+        // relative to LOGFONT.lfPitchAndFamily: TMPF_FIXED_PITCH (0x01) means
+        // variable-pitch (proportional). Always advertise vector + TrueType.
+        const uint8_t tm_pitch = static_cast<uint8_t>((face.mono ? 0x00u : 0x01u) | 0x02u | 0x04u);
+        tm[55] = static_cast<uint8_t>((elf[27] & 0xF0u) | tm_pitch);
         tm[56] = face.charset;
         write_u32(tm, 60, 0x00040000u); // NTM_TT_OPENTYPE
         write_u32(tm, 64, 1000u);

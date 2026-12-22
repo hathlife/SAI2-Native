@@ -536,10 +536,13 @@ bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
             w.dirty_rect.bottom = std::max(w.dirty_rect.bottom, add.bottom);
         }
         // SFL draws custom scrollbars/hit regions whose shape depends on the
-        // active page. A client invalidation can therefore change what
-        // WM_NCHITTEST reports even when the window rectangle is unchanged.
-        // Mark only; the Guest thread rebuilds before its next dispatch.
-        w.nc_hit_dirty = true;
+        // active page. A full-window invalidation or any rect touching the
+        // non-client margin can change WM_NCHITTEST even when the window size
+        // is unchanged. Mark only; the Guest thread rebuilds before dispatch.
+        const bool touches_nc_margin = !rect ||
+            add.left < w.client_rect.left || add.top < w.client_rect.top ||
+            add.right > w.client_rect.right || add.bottom > w.client_rect.bottom;
+        if (touches_nc_margin) w.nc_hit_dirty = true;
         owner_tid = w.owner_tid;
     }
     if (owner_tid != 0) {
@@ -727,6 +730,25 @@ bool WindowManager::nonclient_hit_cache_ready(uint64_t hwnd) const {
 }
 
 void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {
+    // Fast-fail hidden or invalid-sized windows before walking the full Z-order
+    // snapshot tree. Keep nc_hit_dirty true so gesture capture fails open until
+    // the window is actually visible and rebuildable.
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return;
+        const auto& w = *it->second;
+        constexpr int32_t kCell = 4;
+        const int32_t cols = (w.w + kCell - 1) / kCell;
+        const int32_t rows = (w.h + kCell - 1) / kCell;
+        if (!w.visible || cols <= 0 || rows <= 0 || cols > 2048 || rows > 2048) {
+            it->second->nc_hit_map.clear();
+            it->second->nc_cols = 0;
+            it->second->nc_rows = 0;
+            it->second->nc_hit_dirty = true;
+            return;
+        }
+    }
     const auto vis = get_visible_windows_in_z_order();
     const VisibleWindowSnap* snap = nullptr;
     for (const auto& v : vis) {
