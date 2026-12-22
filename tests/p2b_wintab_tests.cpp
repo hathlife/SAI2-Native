@@ -1430,6 +1430,63 @@ bool test_canvas_touch_gesture_disambiguation_and_injection() {
     return !recognizer.pending_active() && !recognizer.gesture_active();
 }
 
+bool test_nonclient_hit_cache_rebuilds_before_guest_dispatch() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    static int s_hit_code = 6;
+    auto proc = [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+        if (msg == kWmNcHitTest) return s_hit_code;
+        if (msg == kWmNcCalcSize && lp != 0) {
+            auto* r = reinterpret_cast<WinRect*>(static_cast<uintptr_t>(lp));
+            r->left += 8;
+            r->top += 8;
+            r->right -= 8;
+            r->bottom -= 8;
+            return 0;
+        }
+        return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+    };
+    const uint64_t native = wm.register_native_wndproc(proc);
+    wm.register_class_w(u"SaiNcCacheTest", native);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiNcCacheTest", u"Options view", 0x10000000u,
+                                                100, 100, 600, 400, 0);
+    if (!hwnd) return false;
+    wm.rebuild_nonclient_hit_cache(hwnd);
+    if (!wm.nonclient_hit_cache_ready(hwnd) || wm.nonclient_hit_test_cached(hwnd, 102, 102) != 6) {
+        std::fprintf(stderr, "nc_cache initial build failed\n");
+        return false;
+    }
+    // A page switch invalidates client content without resizing the window.
+    // The old HTVSCROLL map is stale until the Guest thread dispatches again.
+    s_hit_code = 1;
+    wm.invalidate_rect(hwnd, nullptr);
+    if (wm.nonclient_hit_cache_ready(hwnd)) {
+        std::fprintf(stderr, "nc_cache dirty state was reported ready\n");
+        return false;
+    }
+    if (wm.nonclient_hit_test_cached(hwnd, 102, 102) != 6) {
+        std::fprintf(stderr, "nc_cache old map disappeared before rebuild\n");
+        return false;
+    }
+    // Guest dispatch rebuilds first, using the current page's hit test before
+    // the message reaches the window procedure.
+    WinMsg64 wake{};
+    wake.hwnd = hwnd;
+    wake.message = kWmNull;
+    wm.dispatch_message(wake);
+    if (!wm.nonclient_hit_cache_ready(hwnd) || wm.nonclient_hit_test_cached(hwnd, 102, 102) != 1) {
+        std::fprintf(stderr, "nc_cache was not rebuilt before Guest dispatch\n");
+        return false;
+    }
+    // A later invalidation is likewise refreshed on dispatch and can return
+    // the cache to identifying the custom scrollbar again.
+    s_hit_code = 6;
+    wm.invalidate_rect(hwnd, nullptr);
+    wm.dispatch_message(wake);
+    return wm.nonclient_hit_cache_ready(hwnd) && wm.nonclient_hit_test_cached(hwnd, 102, 102) == 6;
+}
+
 } // namespace
 
 int main() {
@@ -1445,7 +1502,8 @@ int main() {
     if (!test_windows_ink_pointer_snapshot_generations()) fail_mask |= (1u << 8);
     if (!test_pointer_defwndproc_promotion_and_msg_time()) fail_mask |= (1u << 9);
     if (!test_canvas_touch_gesture_disambiguation_and_injection()) fail_mask |= (1u << 10);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s canvas_gesture=%s)\n",
+    if (!test_nonclient_hit_cache_rebuilds_before_guest_dispatch()) fail_mask |= (1u << 11);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s canvas_gesture=%s nc_cache=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
@@ -1457,6 +1515,7 @@ int main() {
                 (fail_mask & 128u) ? "FAIL" : "PASS",
                 (fail_mask & 256u) ? "FAIL" : "PASS",
                 (fail_mask & 512u) ? "FAIL" : "PASS",
-                (fail_mask & 1024u) ? "FAIL" : "PASS");
+                (fail_mask & 1024u) ? "FAIL" : "PASS",
+                (fail_mask & 2048u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

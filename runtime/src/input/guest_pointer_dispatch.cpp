@@ -470,8 +470,14 @@ bool CanvasGestureRecognizer::is_canvas_point(int32_t gx, int32_t gy) {
     if (gx < r.left || gx >= r.right || gy < r.top || gy >= r.bottom) return false;
     const uint64_t hit = wm.hit_test_window(gx, gy);
     if (hit == 0) return false;
-    // Never intercept non-client hits (scrollbars, borders, captions): those
-    // must go straight through nativeOnPointerEvent's NC hit-test path.
+    // Never interpret a dirty, absent, or incomplete non-client hit map as
+    // HTCLIENT. SFL scrollbars are custom hit-tested regions that can appear
+    // after a page switch without a window resize. The native pointer path may
+    // retain its last-known fallback, but gesture capture must fail open and
+    // leave the event to nativeOnPointerEvent until the Guest-thread rebuild.
+    if (!wm.nonclient_hit_cache_ready(hit)) return false;
+    // A fresh non-client hit (scrollbar, border, caption) also stays on the
+    // native NC tracking path.
     if (wm.nonclient_hit_test_cached(hit, gx, gy) != 1 /*HTCLIENT*/) return false;
     if (hit == canvas) return true;
     // SAI2 nests the active document view inside the full-size canvas host

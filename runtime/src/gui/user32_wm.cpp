@@ -535,6 +535,11 @@ bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
             w.dirty_rect.right = std::max(w.dirty_rect.right, add.right);
             w.dirty_rect.bottom = std::max(w.dirty_rect.bottom, add.bottom);
         }
+        // SFL draws custom scrollbars/hit regions whose shape depends on the
+        // active page. A client invalidation can therefore change what
+        // WM_NCHITTEST reports even when the window rectangle is unchanged.
+        // Mark only; the Guest thread rebuilds before its next dispatch.
+        w.nc_hit_dirty = true;
         owner_tid = w.owner_tid;
     }
     if (owner_tid != 0) {
@@ -707,6 +712,18 @@ void WindowManager::invalidate_nonclient_hit_cache(uint64_t hwnd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
     if (it != windows_.end() && it->second) it->second->nc_hit_dirty = true;
+}
+
+bool WindowManager::nonclient_hit_cache_ready(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    const auto& w = *it->second;
+    if (w.nc_hit_dirty) return false;
+    // An empty, zero-dimensional map is the intentional all-HTCLIENT cache.
+    if (w.nc_hit_map.empty()) return w.nc_cols == 0 && w.nc_rows == 0;
+    return w.nc_cols > 0 && w.nc_rows > 0 &&
+           w.nc_hit_map.size() == static_cast<size_t>(w.nc_cols) * static_cast<size_t>(w.nc_rows);
 }
 
 void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {

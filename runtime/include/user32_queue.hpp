@@ -292,6 +292,9 @@ public:
     bool get_window_rect_local(uint64_t hwnd, WinRect* out_rect) const;
     void refresh_nonclient_metrics(uint64_t hwnd);
     void rebuild_nonclient_hit_cache(uint64_t hwnd);
+    // True only when the cached map belongs to the current window/state.
+    // A dirty or incomplete cache must not be used to classify touch input.
+    bool nonclient_hit_cache_ready(uint64_t hwnd) const;
     void request_nonclient_paint(uint64_t hwnd, bool activate = false);
     int nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, int32_t screen_y) const;
     bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
@@ -563,6 +566,10 @@ public:
 
     int64_t dispatch_message(const WinMsg64& msg) {
         if (msg.hwnd == 0) return 0;
+        // Rebuild stale non-client hit regions on the Guest thread, before the
+        // next message is dispatched to that window. InvalidateRect only marks
+        // dirty: Android input must never synchronously call Guest WndProc.
+        if (!nonclient_hit_cache_ready(msg.hwnd)) rebuild_nonclient_hit_cache(msg.hwnd);
         sync_pointer_button_key_state(msg.message);
         return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
     }
