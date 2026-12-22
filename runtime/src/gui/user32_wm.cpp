@@ -422,6 +422,9 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
             }
         }
     }
+    if (was_visible != now_visible) {
+        send_message(hwnd, 0x0018u /*WM_SHOWWINDOW*/, now_visible ? 1ULL : 0ULL, 0LL);
+    }
     if (relocate) {
         move_window(hwnd, target_x, target_y, target_w, target_h, true);
     }
@@ -901,6 +904,37 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     }
     const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
     if (refresh_frame) refresh_nonclient_metrics(hwnd);
+    if (proc != 0) {
+        // Win32 delivers WM_WINDOWPOSCHANGED for every SetWindowPos. SAI's
+        // floating-frame proc uses this notification to lay out the docked
+        // panel after SetParent moves it into the new frame.
+        struct WindowPos64 {
+            uint64_t hwnd;
+            uint64_t hwnd_insert_after;
+            int32_t x, y, cx, cy;
+            uint32_t flags;
+            uint32_t reserved;
+        };
+        static_assert(sizeof(WindowPos64) == 40);
+        auto* pos = static_cast<WindowPos64*>(recomp::mem::hle_calloc(1, sizeof(WindowPos64)));
+        if (pos) {
+            pos->hwnd = hwnd;
+            pos->x = nx;
+            pos->y = ny;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = windows_.find(hwnd);
+                if (it != windows_.end() && it->second) {
+                    pos->cx = it->second->w;
+                    pos->cy = it->second->h;
+                }
+            }
+            pos->flags = flags;
+            send_message(hwnd, 0x0047u /*WM_WINDOWPOSCHANGED*/, 0ULL,
+                         static_cast<int64_t>(reinterpret_cast<uintptr_t>(pos)));
+            recomp::mem::hle_free(pos);
+        }
+    }
     if (pos_changed && proc != 0) {
         WinRect client{};
         get_client_bounds(hwnd, &client);

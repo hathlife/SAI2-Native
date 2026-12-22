@@ -1835,7 +1835,7 @@ void u32_CreateWindowExW(CPUContext* c) {
         if (parent != 0 &&
             parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
             cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0 &&
-            sfl_default_position) {
+            !(w == 140 && h == 26) && sfl_default_position) {
             const auto centered = recomp::host::sai2_centered_default_rect(
                 wm.get_system_metrics(recomp::gui::kSmCxScreen),
                 wm.get_system_metrics(recomp::gui::kSmCyScreen), w, h);
@@ -2105,6 +2105,12 @@ void u32_MoveWindow(CPUContext* c) {
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
         static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)), a6(c) != 0) ? 1ULL : 0ULL;
 }
+struct FloatPanelDockSize {
+    int32_t width = 0;
+    int32_t height = 0;
+};
+static std::unordered_map<uint64_t, FloatPanelDockSize> g_float_panel_dock_sizes;
+
 void u32_SetWindowPos(CPUContext* c) {
     note_api(1, "user32!SetWindowPos");
     auto& wm = recomp::gui::WindowManager::instance();
@@ -2126,7 +2132,47 @@ void u32_SetWindowPos(CPUContext* c) {
             flags &= ~0x0002u /*SWP_NOMOVE*/;
         }
     }
-    c->gpr[0] = wm.set_window_pos(a1(c), x, y, cx, cy, flags) ? 1ULL : 0ULL;
+    if (cx == 0 && cy == 0 && (flags & 0x0001u /*SWP_NOSIZE*/) == 0 && a1(c) != 0) {
+        recomp::gui::WinRect before{};
+        if (wm.get_window_rect(a1(c), &before)) {
+            const int32_t before_w = before.right - before.left;
+            const int32_t before_h = before.bottom - before.top;
+            if (before_w > 0 && before_h > 0) {
+                g_float_panel_dock_sizes[a1(c)] = FloatPanelDockSize{before_w, before_h};
+            }
+        }
+    } else if (a1(c) != 0) {
+        g_float_panel_dock_sizes.erase(a1(c));
+    }
+    const uint64_t hwnd = a1(c);
+    const uint32_t window_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16));
+    const bool owned_floating_root =
+        window_style == 0x82048108u && hwnd != 0 &&
+        wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed);
+    bool centered_floating_root = false;
+    if (owned_floating_root && cx > 0 && cy > 0 && (flags & 0x0002u /*SWP_NOMOVE*/) != 0) {
+        recomp::gui::WinRect current{};
+        if (wm.get_window_rect_local(hwnd, &current) && current.left == 0 && current.top == 0) {
+            // Some SAI panels (Tool, Tool Parameters, Brush Size List) size
+            // their own native floating root after creation, from the default
+            // (0,0) origin. Re-center at the final self-reported size too.
+            const auto centered = recomp::host::sai2_centered_default_rect(
+                wm.get_system_metrics(recomp::gui::kSmCxScreen),
+                wm.get_system_metrics(recomp::gui::kSmCyScreen), cx, cy);
+            if (centered.width > 0 && centered.height > 0) {
+                x = centered.x;
+                y = centered.y;
+                flags &= ~0x0002u /*SWP_NOMOVE*/;
+                centered_floating_root = true;
+            }
+        }
+    }
+    c->gpr[0] = wm.set_window_pos(hwnd, x, y, cx, cy, flags) ? 1ULL : 0ULL;
+    if (centered_floating_root) {
+        for (const auto& visible : wm.get_visible_windows_in_z_order()) {
+            wm.invalidate_rect(visible.hwnd, nullptr);
+        }
+    }
 }
 void u32_BeginDeferWindowPos(CPUContext* c) { note_api(1, "user32!BeginDeferWindowPos"); c->gpr[0] = 0x33000100ULL; }
 void u32_DeferWindowPos(CPUContext* c) {
@@ -2159,7 +2205,59 @@ void u32_GetParent(CPUContext* c) {
 }
 void u32_SetParent(CPUContext* c) {
     note_api(1, "user32!SetParent");
-    c->gpr[0] = recomp::gui::WindowManager::instance().set_parent(a1(c), a2(c));
+    const uint64_t hwnd = a1(c);
+    const uint64_t new_parent = a2(c);
+    auto& wm = recomp::gui::WindowManager::instance();
+    const uint64_t old_parent_result = wm.set_parent(hwnd, new_parent);
+    if (old_parent_result != new_parent) {
+        // Native SetParent hides/reparents/repositions and sends
+        // WM_WINDOWPOSCHANGED. SAI's floating frame needs that notification
+        // to fit the reparented dock pane to its client area.
+        wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x17u /*NOMOVE|NOSIZE|NOZORDER|NOACTIVATE*/);
+        const auto saved = g_float_panel_dock_sizes.find(hwnd);
+        if (saved != g_float_panel_dock_sizes.end() && new_parent != 0 &&
+            new_parent != tel().primary_hwnd.load(std::memory_order_relaxed)) {
+            const auto root_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(new_parent, -16));
+            recomp::gui::WinRect root{};
+            wm.get_window_rect(new_parent, &root);
+            const int32_t root_w = root.right - root.left;
+            const int32_t root_h = root.bottom - root.top;
+            // SAI's panel separation creates a 140x26 sflRootWindow frame in
+            // WM_CREATE, shrinks the docked child to zero and reparents it.
+            // Native geometry fills the frame from the docked size; HLE's
+            // earlier reparent path left both at zero/title-only dimensions.
+            if ((root_style & 0x40000000u) == 0 && root_w == 140 && root_h == 26 &&
+                wm.get_parent(new_parent) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+                const auto centered = recomp::host::sai2_centered_default_rect(
+                    wm.get_system_metrics(recomp::gui::kSmCxScreen),
+                    wm.get_system_metrics(recomp::gui::kSmCyScreen),
+                    saved->second.width, saved->second.height);
+                if (centered.width > 0 && centered.height > 0) {
+                    wm.set_window_pos(new_parent, centered.x, centered.y,
+                                      centered.width, centered.height, 0x14u);
+                    recomp::gui::WinRect client{};
+                    if (wm.get_client_rect(new_parent, &client)) {
+                        const int32_t cw = client.right - client.left;
+                        const int32_t ch = client.bottom - client.top;
+                        if (cw > 0 && ch > 0) {
+                            wm.set_window_pos(hwnd, 0, 0, cw, ch, 0x14u);
+                        }
+                    }
+                }
+            }
+        }
+        g_float_panel_dock_sizes.erase(hwnd);
+    }
+    if (old_parent_result != new_parent) {
+        // Reparenting a dock pane tears down the old dock layout. SAI's status
+        // sync repaints the moved pane but leaves the document's old black
+        // backing until the next pointer event. Invalidate all visible windows
+        // now so the first idle paint restores the canvas immediately.
+        for (const auto& visible : wm.get_visible_windows_in_z_order()) {
+            wm.invalidate_rect(visible.hwnd, nullptr);
+        }
+    }
+    c->gpr[0] = old_parent_result;
 }
 void u32_IsChild(CPUContext* c) {
     note_api(1, "user32!IsChild");
@@ -4675,6 +4773,7 @@ Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry() {
 
 void reset_sai2_win32_telemetry() {
     auto& t = tel();
+    g_float_panel_dock_sizes.clear();
     sfl_glyph_refresh_timer().cancel();
     t.total_calls.store(0);
     t.k32_calls.store(0);
