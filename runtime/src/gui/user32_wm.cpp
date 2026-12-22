@@ -222,6 +222,7 @@ uint64_t WindowManager::get_menu_handle(uint64_t hwnd) const {
 
 bool WindowManager::destroy_window(uint64_t hwnd) {
     std::vector<uint64_t> kids;
+    std::vector<uint64_t> owned;
     uint64_t proc = 0;
     uint64_t parent_hwnd = 0;
     uint64_t child_id = 0;
@@ -233,6 +234,17 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
         if (it == windows_.end() || !it->second || it->second->destroyed) return false;
         it->second->destroyed = true;
         kids = it->second->children;
+        // Win32 destroys windows owned by the one being destroyed as well as
+        // WS_CHILD children. Owned popups are deliberately not in children,
+        // so collect them separately; otherwise an owned popup submenu leaks
+        // after its owning menu is torn down and stays painted over the app.
+        for (const auto& entry : windows_) {
+            const auto& candidate = entry.second;
+            if (candidate && !candidate->destroyed && candidate->parent_hwnd == hwnd &&
+                (candidate->style & 0x40000000u /*WS_CHILD*/) == 0) {
+                owned.push_back(entry.first);
+            }
+        }
         proc = it->second->wndproc_rip;
         parent_hwnd = it->second->parent_hwnd;
         child_id = it->second->hmenu;
@@ -266,6 +278,7 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
     // corrupts later Options dialogs.
     if (proc != 0) call_window_proc_w(proc, hwnd, kWmDestroy, 0ULL, 0LL);
     for (uint64_t child : kids) destroy_window(child);
+    for (uint64_t popup : owned) destroy_window(popup);
     if (proc != 0) call_window_proc_w(proc, hwnd, kWmNcDestroy, 0ULL, 0LL);
     // Window DCs and the cached window surface die with the HWND on Windows.
     // Leaving them in hwnd_surfaces_ leaks multi-megapixel DIBs on every

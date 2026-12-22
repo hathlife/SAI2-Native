@@ -1013,6 +1013,10 @@ bool test_owned_popup_window_semantics() {
     ok &= std::find(thread_windows.begin(), thread_windows.end(), child) == thread_windows.end();
     const auto visible = wm.get_visible_windows_in_z_order();
     ok &= std::count_if(visible.begin(), visible.end(), [popup](const auto& v) { return v.hwnd == popup; }) == 1;
+    WinRect destroyed_rect{};
+    ok &= wm.destroy_window(owner);
+    ok &= !wm.get_window_rect(child, &destroyed_rect);
+    ok &= !wm.get_window_rect(popup, &destroyed_rect);
     wm.reset_for_tests();
     std::printf("[OWNED-WINDOW] enum_thread_includes_owned_enum_child_excludes_popup=%s\n", ok ? "true" : "false");
     return ok;
