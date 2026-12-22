@@ -23,7 +23,7 @@
 #include "pe_runner.hpp"
 #include "private_profile_ini.hpp"
 #include "sai2_base_abi.hpp"
-#include "sai2_file_browser_policy.hpp"
+#include "sai2_owned_window_policy.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -1813,6 +1813,9 @@ void u32_CreateWindowExW(CPUContext* c) {
     const uint64_t parent = a9(c);
     const uint64_t hmenu = a10(c);
     const int64_t create_param = static_cast<int64_t>(a12(c));
+    const bool sfl_default_position =
+        x == recomp::gui::kCwUsedDefault || y == recomp::gui::kCwUsedDefault ||
+        (x == 0 && y == 0);
     auto& wm = recomp::gui::WindowManager::instance();
     if (x == recomp::gui::kCwUsedDefault) x = 0;
     if (y == recomp::gui::kCwUsedDefault) y = 0;
@@ -1829,6 +1832,19 @@ void u32_CreateWindowExW(CPUContext* c) {
         ex_style, cname.c_str(), title_w ? title_w : u"", style, x, y, w, h, parent, create_param, hmenu);
     const std::string t8 = recomp::io::utf16_to_utf8(title_w ? title_w : u"");
     if (hwnd) {
+        if (parent != 0 &&
+            parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
+            cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0 &&
+            sfl_default_position) {
+            const auto centered = recomp::host::sai2_centered_default_rect(
+                wm.get_system_metrics(recomp::gui::kSmCxScreen),
+                wm.get_system_metrics(recomp::gui::kSmCyScreen), w, h);
+            if (centered.width > 0 && centered.height > 0) {
+                // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE. Children created
+                // during WM_CREATE are parent-relative and move with the owner.
+                wm.set_window_pos(hwnd, centered.x, centered.y, centered.width, centered.height, 0x15u);
+            }
+        }
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);

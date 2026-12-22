@@ -19,7 +19,7 @@
 #include "guest_heap.hpp"
 #include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
-#include "sai2_file_browser_policy.hpp"
+#include "sai2_owned_window_policy.hpp"
 #include "user32_queue.hpp"
 
 #include <atomic>
@@ -445,6 +445,15 @@ bool test_queue_synchronized_pointer_button_state() {
     recomp::host::set_host_presentation_mode(saved_presentation);
     const auto file_rect = recomp::host::sai2_file_browser_default_rect(1696, 1087, 754, 261);
     ok &= file_rect.x == 471 && file_rect.y == 292 && file_rect.width == 754 && file_rect.height == 503;
+    const auto options_rect = recomp::host::sai2_centered_default_rect(1696, 1087, 800, 600);
+    ok &= options_rect.x == 448 && options_rect.y == 243 &&
+          options_rect.width == 800 && options_rect.height == 600;
+    const auto new_canvas_rect = recomp::host::sai2_centered_default_rect(1696, 1087, 500, 336);
+    ok &= new_canvas_rect.x == 598 && new_canvas_rect.y == 375;
+    const auto toolbar_rect = recomp::host::sai2_centered_default_rect(1696, 1087, 252, 1006);
+    ok &= toolbar_rect.x == 722 && toolbar_rect.y == 40 &&
+          toolbar_rect.width == 252 && toolbar_rect.height == 1006;
+    ok &= recomp::host::sai2_centered_default_rect(1696, 1087, 0, 100).width == 0;
     // A move does not change button state.
     ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
     ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);
