@@ -14,6 +14,17 @@ inline constexpr bool nc_mouse_uses_client_delivery(uint64_t capture_hwnd, bool 
     return capture_hwnd != 0 || nc_client_mode;
 }
 
+// SAI's iconic top-level window is a narrow title strip (160x24). Its
+// WM_NCHITTEST reports HTCAPTION for the whole strip, so recover the three
+// standard caption button zones from the right edge. Returns 0 outside them.
+inline constexpr int iconic_main_caption_hit(int x, int y, int width, int height) noexcept {
+    if (x < 0 || y < 0 || y >= height || width < 24) return 0;
+    if (x >= width - 60 && x < width - 44) return 8;  // HTMINBUTTON
+    if (x >= width - 41 && x < width - 25) return 9;  // HTMAXBUTTON (restore)
+    if (x >= width - 22 && x < width - 6) return 20;  // HTCLOSE
+    return 0;
+}
+
 struct GuestPointerDispatchResult {
     bool consumed = false;
     bool posted = false;

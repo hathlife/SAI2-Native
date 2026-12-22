@@ -268,6 +268,9 @@ public:
     bool destroy_window(uint64_t hwnd);
     bool show_window(uint64_t hwnd, int32_t cmd_show);
     bool invalidate_rect(uint64_t hwnd, const WinRect* rect);
+    // Invalidate the sampled WM_NCHITTEST grid after a Guest-thread placement
+    // transition that changes custom frame controls.
+    void invalidate_nonclient_hit_cache(uint64_t hwnd);
     bool validate_rect(uint64_t hwnd, const WinRect* rect);
     bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
     bool get_client_bounds(uint64_t hwnd, WinRect* out_rect) const;

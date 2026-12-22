@@ -646,6 +646,12 @@ void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
     GdiManager::instance().forget_window(hwnd);
 }
 
+void WindowManager::invalidate_nonclient_hit_cache(uint64_t hwnd) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it != windows_.end() && it->second) it->second->nc_hit_dirty = true;
+}
+
 void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {
     const auto vis = get_visible_windows_in_z_order();
     const VisibleWindowSnap* snap = nullptr;

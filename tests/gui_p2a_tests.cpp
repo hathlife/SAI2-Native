@@ -424,6 +424,12 @@ bool test_queue_synchronized_pointer_button_state() {
     ok &= nc_mouse_uses_client_delivery(hwnd + 4u, false);
     ok &= nc_mouse_uses_client_delivery(0, true);
     ok &= !nc_mouse_uses_client_delivery(0, false);
+    // SAI's 160x24 iconic top-level strip still exposes three caption zones.
+    ok &= iconic_main_caption_hit(108, 12, 160, 24) == 8;
+    ok &= iconic_main_caption_hit(127, 12, 160, 24) == 9;
+    ok &= iconic_main_caption_hit(146, 12, 160, 24) == 20;
+    ok &= iconic_main_caption_hit(90, 12, 160, 24) == 0;
+    ok &= iconic_main_caption_hit(127, 24, 160, 24) == 0;
     // A move does not change button state.
     ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
     ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);

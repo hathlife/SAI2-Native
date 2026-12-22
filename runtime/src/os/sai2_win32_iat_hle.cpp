@@ -1925,14 +1925,32 @@ static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bi
     if (next != current) sfl_write_virtual_style(hwnd, next);
 }
 
+// Initial ShowWindow runs before SAI's event loop is ready to update its
+// owner-drawn maximize glyph. Let startup settle, then drive the same native
+// minimize/restore command pair a user's taskbar round-trip produces.
+static void sfl_refresh_primary_maximize_glyph(uint64_t hwnd) {
+    std::thread([hwnd]() {
+        auto& wm = recomp::gui::WindowManager::instance();
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+        wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF020u /*SC_MINIMIZE*/, 0LL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF030u /*SC_MAXIMIZE*/, 0LL);
+    }).detach();
+}
+
 void u32_ShowWindow(CPUContext* c) {
     note_api(1, "user32!ShowWindow");
     int32_t cmd = static_cast<int32_t>(a2(c));
-    if (a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+    const bool sfl_primary = a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed);
+    bool notify_primary_maximize = false;
+    if (sfl_primary) {
         const bool startup_show = tel().primary_startup_maximize_pending.exchange(
             false, std::memory_order_acq_rel);
-        if (cmd == 1 /*SW_SHOWNORMAL*/ && startup_show) {
-            cmd = 3; // First show of SAI's primary window starts maximized.
+        if (startup_show && (cmd == 1 /*SW_SHOWNORMAL*/ || cmd == 3 /*SW_SHOWMAXIMIZED*/)) {
+            // Only mutating GWL_STYLE here gives the right geometry but leaves
+            // SAI's owner-drawn maximize glyph stale. Refresh it through a
+            // native minimize/restore cycle once startup has settled.
+            notify_primary_maximize = true;
         }
     }
     SAI2_LOGW("ShowWindow(hwnd=0x%llx, cmd=%d)\n", static_cast<unsigned long long>(a1(c)), cmd);
@@ -1940,7 +1958,7 @@ void u32_ShowWindow(CPUContext* c) {
     const uint32_t old_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16));
     const bool sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
                                      (old_style & 0x00049000u) == 0x00049000u;
-    if (sfl_decorated_child) {
+    if (sfl_decorated_child || sfl_primary) {
         uint32_t predicted = old_style;
         if (cmd == 3) predicted = (predicted | 0x01000000u) & ~0x20000000u;
         else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) predicted = (predicted | 0x20000000u) & ~0x01000000u;
@@ -1951,8 +1969,15 @@ void u32_ShowWindow(CPUContext* c) {
         sfl_set_virtual_placement_style(a1(c), predicted);
     }
     c->gpr[0] = recomp::gui::WindowManager::instance().show_window(a1(c), cmd) ? 1ULL : 0ULL;
-    if (sfl_decorated_child) {
+    if (sfl_decorated_child || sfl_primary) {
         sfl_set_virtual_placement_style(a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
+    }
+    if (sfl_primary) {
+        wm.invalidate_nonclient_hit_cache(a1(c));
+        wm.request_nonclient_paint(a1(c), false);
+        if (notify_primary_maximize) {
+            sfl_refresh_primary_maximize_glyph(a1(c));
+        }
     }
 }
 void u32_UpdateWindow(CPUContext* c) {
@@ -2135,20 +2160,27 @@ void u32_SetWindowLongPtrW(CPUContext* c) {
     note_api(1, "user32!SetWindowLongPtrW");
     uint64_t effective = static_cast<uint64_t>(static_cast<int64_t>(a3(c)));
     bool sfl_decorated_child = false;
+    bool sfl_primary = false;
     if (static_cast<int32_t>(a2(c)) == -16 /*GWL_STYLE*/) {
         const uint32_t old_style = static_cast<uint32_t>(
             recomp::gui::WindowManager::instance().get_window_long_ptr_w(a1(c), -16));
         sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
                               (old_style & kSflCaptionBits) == kSflCaptionBits;
+        sfl_primary = a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed);
     }
     c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().set_window_long_ptr_w(
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int64_t>(effective)));
-    if (sfl_decorated_child) {
+    if (sfl_decorated_child || sfl_primary) {
         // Keep WS_MAXIMIZE/WS_MINIMIZE coherent in both the OS style and
         // SFL's virtual style word used by layout/non-client rendering.
         // Caption visibility is intentionally left to SFL's native state:
         // maximizing a document enters its exclusive canvas view (no title bar).
         sfl_set_virtual_placement_style(a1(c), static_cast<uint32_t>(effective));
+        if (sfl_primary) {
+            auto& wm = recomp::gui::WindowManager::instance();
+            wm.invalidate_nonclient_hit_cache(a1(c));
+            wm.request_nonclient_paint(a1(c), false);
+        }
     }
 }
 void u32_GetMessageW(CPUContext* c) {
@@ -2211,8 +2243,20 @@ void u32_PostQuitMessage(CPUContext* c) {
 }
 void u32_DefWindowProcW(CPUContext* c) {
     note_api(1, "user32!DefWindowProcW");
-    c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().def_window_proc_w(
-        a1(c), static_cast<uint32_t>(a2(c)), a3(c), static_cast<int64_t>(a4(c))));
+    auto& wm = recomp::gui::WindowManager::instance();
+    const uint32_t msg = static_cast<uint32_t>(a2(c));
+    c->gpr[0] = static_cast<uint64_t>(wm.def_window_proc_w(
+        a1(c), msg, a3(c), static_cast<int64_t>(a4(c))));
+    if (msg == recomp::gui::kWmSysCommand &&
+        a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        const uint32_t sc = static_cast<uint32_t>(a3(c)) & 0xFFF0u;
+        if (sc == 0xF020u || sc == 0xF030u || sc == 0xF120u) {
+            sfl_set_virtual_placement_style(
+                a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
+            wm.invalidate_nonclient_hit_cache(a1(c));
+            wm.request_nonclient_paint(a1(c), false);
+        }
+    }
 }
 void u32_GetMessageExtraInfo(CPUContext* c) { note_api(1, "user32!GetMessageExtraInfo"); c->gpr[0] = recomp::gui::hle_GetMessageExtraInfo(); }
 void u32_BeginPaint(CPUContext* c) {

@@ -869,7 +869,18 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         }
         const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
-            const int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
+            const uint32_t target_style = static_cast<uint32_t>(
+                wm.get_window_long_ptr_w(nc_target, recomp::gui::kGwlStyle));
+            if ((target_style & 0x20000000u /*WS_MINIMIZE*/) != 0 &&
+                (target_style & 0x40000000u /*WS_CHILD*/) == 0) {
+                recomp::gui::WinRect wr{};
+                if (wm.get_window_rect_local(nc_target, &wr)) {
+                    const int iconic_hit = recomp::input::iconic_main_caption_hit(
+                        gx - wr.left, gy_frame - wr.top, wr.right - wr.left, wr.bottom - wr.top);
+                    if (iconic_hit != 0) hit_code = iconic_hit;
+                }
+            }
             if (act == InputAction::Down && (hit_code == 20 /*HTCLOSE*/ ||
                                              hit_code == 8 /*HTMINBUTTON*/ ||
                                              hit_code == 9 /*HTMAXBUTTON*/)) {
