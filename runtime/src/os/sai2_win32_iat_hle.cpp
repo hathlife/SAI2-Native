@@ -7,6 +7,7 @@
 #include "sai2_win32_iat_hle.hpp"
 
 #include "saf_lease_table.hpp"
+#include "draw_text_prefix.hpp"
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
 #include "guest_fls.hpp"
@@ -2797,6 +2798,13 @@ void u32_DrawTextW(CPUContext* c) {
     const uint32_t fmt = static_cast<uint32_t>(a5(c));
     if (!txt) { c->gpr[0] = 0; return; }
     if (cnt < 0) cnt = static_cast<int32_t>(u16_len(txt));
+    // DrawText prefix processing. Localized menus such as "窗口(&W)" keep
+    // the visible punctuation and underline the nearest ASCII letter.
+    auto prefix = recomp::gui::decode_draw_text_prefix(
+        txt, cnt, (fmt & 0x0800u /*DT_NOPREFIX*/) == 0u);
+    txt = prefix.text.data();
+    cnt = static_cast<int32_t>(prefix.text.size());
+    const auto& underline_mask = prefix.underline;
     auto& gdi = recomp::gui::GdiManager::instance();
     int32_t full_cx = 0, cy = 16;
     gdi.get_text_extent_point32_w(a1(c), txt, cnt, &full_cx, &cy);
@@ -2870,7 +2878,11 @@ void u32_DrawTextW(CPUContext* c) {
             int32_t x = r->left;
             if (halign == 1u) x = r->left + (avail_w - measure(txt + ln.first, static_cast<int32_t>(ln.second))) / 2;
             else if (halign == 2u) x = r->right - measure(txt + ln.first, static_cast<int32_t>(ln.second));
-            if (ln.second > 0) gdi.ext_text_out_w(a1(c), x, y, txt + ln.first, static_cast<int32_t>(ln.second), nullptr);
+            if (ln.second > 0) {
+                const uint8_t* mask = underline_mask.size() == static_cast<size_t>(cnt)
+                    ? underline_mask.data() + ln.first : nullptr;
+                gdi.ext_text_out_w(a1(c), x, y, txt + ln.first, static_cast<int32_t>(ln.second), nullptr, mask);
+            }
             y += cy;
         }
     }

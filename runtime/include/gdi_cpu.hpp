@@ -218,7 +218,8 @@ public:
 
     // Text metrics + SFNT raw table reader (delegates to FontRegistry)
     bool get_text_extent_point32_w(uint64_t hdc, const char16_t* text, int32_t count, int32_t* out_cx, int32_t* out_cy);
-    bool ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16_t* text, int32_t count, const int32_t* lp_dx);
+    bool ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16_t* text, int32_t count,
+                        const int32_t* lp_dx, const uint8_t* underline_mask = nullptr);
     uint32_t get_font_data(uint64_t hdc, uint32_t table_tag, uint32_t offset, void* out_buf, uint32_t buf_size);
 
     // Accessor for tests & compositor inspection

@@ -1023,7 +1023,7 @@ bool GdiManager::get_text_extent_point32_w(uint64_t hdc, const char16_t* text, i
 }
 
 bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16_t* text, int32_t count,
-                                const int32_t* lp_dx) {
+                                const int32_t* lp_dx, const uint8_t* underline_mask) {
     std::string family = "Tahoma";
     int32_t h = 16, w = 400;
     bool italic = false;
@@ -1170,6 +1170,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         const int32_t sb = static_cast<int32_t>(target & 0xFFu);
         const int32_t baseline = y + oy + std::max<int32_t>(1, h - std::max<int32_t>(1, h / 8));
         int32_t pen_x = x + ox;
+        int32_t text_unit = 0;
         for (const auto& glyph : raster_glyphs) {
             for (const auto& layer : glyph.layers) {
                 if (layer.width <= 0 || layer.height <= 0 || layer.coverage.empty()) continue;
@@ -1198,7 +1199,26 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                     }
                 }
             }
+            if (underline_mask && text_unit < count && underline_mask[text_unit] != 0) {
+                const int32_t underline_y = baseline + std::max<int32_t>(1, h / 16);
+                const int32_t underline_thickness = std::max<int32_t>(1, h / 16);
+                const int32_t underline_width = std::max<int32_t>(1, glyph.advance_px - 1);
+                for (int32_t row = 0; row < underline_thickness; ++row) {
+                    const int32_t py = underline_y + row;
+                    if (py < 0 || py >= bmp->height) continue;
+                    for (int32_t col = 0; col < underline_width; ++col) {
+                        const int32_t px = pen_x + col;
+                        if (px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
+                        uint8_t* base = bmp->topdown_pixels();
+                        if (!base) continue;
+                        auto* dst = reinterpret_cast<uint32_t*>(
+                            base + static_cast<size_t>(py) * static_cast<size_t>(bmp->stride_bytes)) + px;
+                        *dst = target;
+                    }
+                }
+            }
             pen_x += glyph.advance_px;
+            text_unit += glyph.utf16_units;
         }
         bmp->has_pixels = true;
         if (!bmp->top_down) bmp->sync_compositor_to_guest();
@@ -1208,6 +1228,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         int32_t pen_x = x + ox;
         const int32_t base_y = y + oy + std::max<int32_t>(1, (cy - 10) / 2);
         const int32_t scale = std::clamp(cy / 10, 1, 3);
+        int32_t text_unit = 0;
         for (const auto& ga : advances) {
             if (ga.codepoint >= 0x20u && ga.codepoint <= 0x7Eu) {
                 const uint8_t* rows = kFont5x7[ga.codepoint - 0x20u];
@@ -1237,7 +1258,15 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                     put_pixel_topdown(*bmp, pen_x + gw, py, bgra, kR2CopyPen, clip);
                 }
             }
+            if (underline_mask && text_unit < count && underline_mask[text_unit] != 0) {
+                const int32_t underline_y = base_y + 7 * scale + 1;
+                const int32_t underline_width = std::max<int32_t>(1, ga.advance_px - 1);
+                for (int32_t col = 0; col < underline_width; ++col) {
+                    put_pixel_topdown(*bmp, pen_x + col, underline_y, bgra, kR2CopyPen, clip);
+                }
+            }
             pen_x += ga.advance_px;
+            text_unit += ga.codepoint > 0xFFFFu ? 2 : 1;
         }
         bmp->has_pixels = true;
         if (!bmp->top_down) bmp->sync_compositor_to_guest();

@@ -14,6 +14,7 @@
 //            scaling, 256B keyboard state, mouse wheel/dblclick, and dual-mode touch routing.
 
 #include "font_registry.hpp"
+#include "draw_text_prefix.hpp"
 #include "gdi_cpu.hpp"
 #include "guest_pointer_dispatch.hpp"
 #include "guest_heap.hpp"
@@ -1172,6 +1173,14 @@ bool test_gdi_dc_clip_all_primitives() {
         text_correct &= (drawn == (inside_clip(x, y) && expected[static_cast<size_t>(y) * kW + x] != 0));
     }
     ok &= text_correct && text_saw_draw;
+    // DrawText supplies per-code-unit underline marks after prefix decoding.
+    // A marked Latin glyph must paint a real underline in its text color.
+    reset_bg();
+    const std::vector<uint8_t> underline_mask = {0u, 1u, 0u, 0u};
+    ok &= gdi.ext_text_out_w(hdc_win, 4, 0, u"WWWW", 4, nullptr, underline_mask.data());
+    int32_t underline_pixels = 0;
+    for (int32_t x = 0; x < kW; ++x) underline_pixels += (px(x, 15) != bg) ? 1 : 0;
+    ok &= underline_pixels >= 8;
     stage(6);
 
     // Guest-selected rectangular clip regions are intersected with the base
@@ -1565,6 +1574,31 @@ bool test_wp23_fonts() {
                                     narrow_cx > 0 && wide_cx > narrow_cx;
     ok &= proportional_shape;
 
+    // Localized SAI menus write "窗口(&W)" / "其他(&O)": punctuation stays
+    // visible, & is removed, and the nearest English letter to the right gets
+    // the mnemonic underline. Doubled && is a literal ampersand.
+    const auto menu_prefix = decode_draw_text_prefix(u"窗口(&W) 其他(&O)", 13, true);
+    const bool menu_text_exact = menu_prefix.text == u"窗口(W) 其他(O)" &&
+                                 menu_prefix.text.find(u'&') == std::u16string::npos;
+    size_t underline_count = 0;
+    size_t marked_w = menu_prefix.text.size(), marked_o = menu_prefix.text.size();
+    for (size_t i = 0; i < menu_prefix.underline.size(); ++i) {
+        if (menu_prefix.underline[i]) {
+            ++underline_count;
+            if (menu_prefix.text[i] == u'W') marked_w = i;
+            if (menu_prefix.text[i] == u'O') marked_o = i;
+        }
+    }
+    const bool menu_marks = underline_count == 2 && marked_w < menu_prefix.text.size() &&
+                            marked_o < menu_prefix.text.size();
+    const auto literal_amp = decode_draw_text_prefix(u"R&&D &&", 7, true);
+    const bool literal_amp_ok = literal_amp.text == u"R&D &" &&
+                                std::find(literal_amp.underline.begin(), literal_amp.underline.end(), 1u) ==
+                                    literal_amp.underline.end();
+    const auto no_prefix = decode_draw_text_prefix(u"&File", 5, false);
+    const bool no_prefix_ok = no_prefix.text == u"&File" && no_prefix.underline.empty();
+    ok &= menu_text_exact && menu_marks && literal_amp_ok && no_prefix_ok;
+
     const int32_t custom_dx[4] = {10, 12, 14, 16};
     int32_t dx_cx = 0, dx_cy = 0;
     ok &= fr.measure_utf16("Tahoma", 16, 400, false, u"ABCD", 4, custom_dx, &dx_cx, &dx_cy);
@@ -1579,6 +1613,9 @@ bool test_wp23_fonts() {
     std::printf("[WP2.3-SHAPE] freetype_harfbuzz=%s iiii=%d WWWW=%d cells=%zu ok=%s\n",
                 proportional_shape ? "PROPORTIONAL" : "FALLBACK", narrow_cx, wide_cx,
                 shaped_advances.size(), proportional_shape ? "true" : "false");
+    std::printf("[WP2.3-PREFIX] menu=&W:&O literal_amp=%s ok=%s\n",
+                literal_amp_ok ? "true" : "false",
+                (menu_text_exact && menu_marks && literal_amp_ok && no_prefix_ok) ? "true" : "false");
     return ok;
 }
 
