@@ -315,6 +315,13 @@ public:
         return snapshot_for(pointer_id, out);
     }
 
+    // Internal lookup for DefWindowProcW promotion without flipping
+    // guest_pointer_api_used_ (otherwise unhandled WM_POINTER* in WinTab mode
+    // would falsely disable the legacy mouse stream).
+    bool peek_pen_info(uint32_t pointer_id, PointerPenInfoData& out) const {
+        return snapshot_for(pointer_id, out);
+    }
+
     bool guest_pointer_api_used() const noexcept {
         return guest_pointer_api_used_.load(std::memory_order_acquire);
     }
@@ -366,13 +373,12 @@ private:
 
     bool snapshot_for(uint32_t pointer_id, PointerPenInfoData& out) const {
         std::lock_guard<std::mutex> lk(mu_);
-        // Exact match: fetch_message stored the synthetic message time in TLS.
-        // It is unique for 4096 queued pointer messages despite the low-byte
-        // MI_WP_SIGNATURE limit on the public extra-info word.
-        const uint32_t queued_time = recomp::gui::t_current_queued_message_time;
-        if (queued_time != 0) {
-            const auto& s = snapshots_[queued_time & (kSnapshotSlots - 1u)];
-            if (s.generation == queued_time && s.pen.pointerInfo.pointerId == pointer_id) {
+        // Exact match: fetch_message stored the queued message's snapshot
+        // generation in TLS independently of WinMsg64.time.
+        const uint32_t generation_key = recomp::gui::t_current_pointer_generation;
+        if (generation_key != 0) {
+            const auto& s = snapshots_[generation_key & (kSnapshotSlots - 1u)];
+            if (s.generation == generation_key && s.pen.pointerInfo.pointerId == pointer_id) {
                 out = s.pen;
                 return true;
             }
@@ -459,17 +465,14 @@ private:
                                                const PointerPenInfoData& pen) {
         PointerDispatchResult result{};
         if (target == 0 || message == 0) return result;
+        auto& wm = recomp::gui::WindowManager::instance();
+        const uint32_t tid = wm.get_window_owner_tid(target);
+        if (tid == 0) return result;
         uint32_t generation = next_generation_++;
         if (generation == 0) generation = next_generation_++;
         const uint32_t slot = generation & (kSnapshotSlots - 1u);
         snapshots_[slot] = PointerSnapshot{generation, pen};
         latest_generation_ = generation;
-        auto& wm = recomp::gui::WindowManager::instance();
-        const uint32_t tid = wm.get_window_owner_tid(target);
-        if (tid == 0) {
-            snapshots_[slot].generation = 0;
-            return result;
-        }
         recomp::gui::WinMsg64 msg{};
         msg.hwnd = target;
         msg.message = message;
@@ -477,8 +480,9 @@ private:
         msg.lParam = static_cast<int64_t>(
             (static_cast<uint32_t>(pen.pointerInfo.ptPixelLocation.y & 0xFFFF) << 16) |
             static_cast<uint32_t>(pen.pointerInfo.ptPixelLocation.x & 0xFFFF));
-        msg.time = generation;
-        wm.post_message(tid, msg, static_cast<uint64_t>(kMiWpSignature) | (generation & 0xFFu));
+        msg.time = static_cast<uint32_t>(time_ms);
+        wm.post_message(tid, msg, static_cast<uint64_t>(kMiWpSignature) | (generation & 0xFFu),
+                        generation);
         result.posted = true;
         result.hwnd = target;
         result.message = message;

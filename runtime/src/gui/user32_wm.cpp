@@ -1,6 +1,7 @@
 #include "guest_heap.hpp"
 #include "gdi_cpu.hpp"
 #include "ime_bridge.hpp"
+#include "pointer_hle.hpp"
 #include "user32_queue.hpp"
 
 #include <algorithm>
@@ -1445,6 +1446,54 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
                                                          static_cast<uint32_t>(client_w & 0xFFFF));
             call_window_proc_w(proc, hwnd, kWmSize, size_state, size_lp);
         }
+        return 0;
+    }
+    case kWmPointerDown:
+    case kWmPointerUpdate:
+    case kWmPointerUp: {
+        // Windows Ink fallback promotion: once Guest consumes GetPointerPenInfo,
+        // GuestPointerDispatcher stops emitting legacy mouse messages for pens.
+        // Controls that do not handle WM_POINTER* (menus, dialogs, buttons,
+        // tool panes) forward the message to DefWindowProcW, which promotes the
+        // primary pointer to ordinary mouse semantics (extra_info = 0).
+        auto& pm = recomp::input::PointerInputManager::instance();
+        if (!pm.guest_pointer_api_used()) return 0;
+        const uint32_t pointer_id = static_cast<uint32_t>(wp & 0xFFFFu);
+        recomp::input::PointerPenInfoData pen{};
+        if (!pm.peek_pen_info(pointer_id, pen)) return 0;
+        const uint32_t flags = pen.pointerInfo.pointerFlags;
+        if ((flags & recomp::input::kPointerFlagPrimary) == 0u) return 0;
+        const int32_t sx = static_cast<int16_t>(static_cast<uint16_t>(lp & 0xFFFF));
+        const int32_t sy = static_cast<int16_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
+        int32_t lx = sx;
+        int32_t ly = sy;
+        if (!screen_to_client_coords(hwnd, sx, sy, &lx, &ly)) return 0;
+        const int64_t client_lp = static_cast<int64_t>(
+            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+        const uint64_t saved_extra = t_last_msg_extra_info;
+        const uint32_t saved_gen = t_current_pointer_generation;
+        t_last_msg_extra_info = 0;
+        t_current_pointer_generation = 0;
+        auto send_promoted = [&](uint32_t m, uint64_t w) {
+            sync_pointer_button_key_state(m);
+            send_message(hwnd, m, w, client_lp);
+        };
+        if (msg == kWmPointerDown) {
+            set_cursor_pos(sx, sy);
+            send_promoted(kWmMouseMove, 0ULL);
+            send_promoted(kWmLButtonDown, 0x0001ULL /*MK_LBUTTON*/);
+        } else if (msg == kWmPointerUpdate) {
+            set_cursor_pos(sx, sy);
+            const uint64_t mk = (flags & recomp::input::kPointerFlagInContact) != 0u
+                                    ? 0x0001ULL /*MK_LBUTTON*/
+                                    : 0ULL;
+            send_promoted(kWmMouseMove, mk);
+        } else {
+            set_cursor_pos(sx, sy);
+            send_promoted(kWmLButtonUp, 0ULL);
+        }
+        t_last_msg_extra_info = saved_extra;
+        t_current_pointer_generation = saved_gen;
         return 0;
     }
     case kWmNcHitTest:

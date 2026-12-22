@@ -1193,6 +1193,119 @@ bool test_windows_ink_pointer_snapshot_generations() {
     return true;
 }
 
+bool test_pointer_defwndproc_promotion_and_msg_time() {
+    auto& wm = WindowManager::instance();
+    auto& pointer = PointerInputManager::instance();
+    wm.reset_for_tests();
+    pointer.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+
+    static std::vector<uint32_t> s_msgs;
+    static std::vector<uint64_t> s_extras;
+    static std::vector<uint64_t> s_wparams;
+    s_msgs.clear();
+    s_extras.clear();
+    s_wparams.clear();
+    auto wndproc = [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+        if (msg == kWmMouseMove || msg == kWmLButtonDown || msg == kWmLButtonUp) {
+            s_msgs.push_back(msg);
+            s_extras.push_back(hle_GetMessageExtraInfo());
+            s_wparams.push_back(wp);
+        }
+        return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+    };
+    const uint64_t proc = wm.register_native_wndproc(wndproc);
+    wm.register_class_w(u"SaiInkDefWnd", proc);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiInkDefWnd", u"Ink DefWnd", 0x10000000u,
+                                                 10, 20, 800, 600, 0);
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+
+    NormalizedMotionPacket pkt{};
+    pkt.tool = InputToolType::Stylus;
+    pkt.device_id = 3;
+    pkt.pointer_id = 9;
+    pkt.action = InputAction::Down;
+    pkt.phys_x = 120.0f;
+    pkt.phys_y = 220.0f;
+    pkt.pressure = 0.5f;
+    pkt.time_ms = 12345;
+    if (!pointer.dispatch(pkt, 120, 220, 1).posted) return false;
+    pkt.action = InputAction::Move;
+    pkt.phys_x = 130.0f;
+    pkt.phys_y = 230.0f;
+    pkt.time_ms = 12355;
+    if (!pointer.dispatch(pkt, 130, 230, 1).posted) return false;
+    pkt.action = InputAction::Up;
+    pkt.pressure = 0.0f;
+    pkt.time_ms = 12365;
+    if (!pointer.dispatch(pkt, 130, 230, 1).posted) return false;
+
+    // 1) Drain ENTER + DOWN, verify real MSG.time and PM_NOREMOVE TLS isolation.
+    if (!wm.fetch_message(&msg, 0, 0, 0, false, true) || msg.message != kWmPointerEnter) return false;
+    if (!wm.fetch_message(&msg, 0, 0, 0, false, true) || msg.message != kWmPointerDown) return false;
+    if (msg.time != 12345u) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: MSG.time=%u expected 12345\n", msg.time);
+        return false;
+    }
+    const uint64_t saved_extra = hle_GetMessageExtraInfo();
+    const uint32_t saved_gen = t_current_pointer_generation;
+    WinMsg64 peeked{};
+    if (!wm.fetch_message(&peeked, 0, 0, 0, false, false) || peeked.message != kWmPointerUpdate) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: PM_NOREMOVE peek did not see UPDATE\n");
+        return false;
+    }
+    if (hle_GetMessageExtraInfo() != saved_extra || t_current_pointer_generation != saved_gen) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: PM_NOREMOVE clobbered TLS metadata\n");
+        return false;
+    }
+
+    // 2) Before GetPointerPenInfo is called, DefWindowProcW must NOT promote.
+    wm.dispatch_message(msg);
+    if (!s_msgs.empty()) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: promoted WM_POINTERDOWN before Ink API opt-in\n");
+        return false;
+    }
+
+    // 3) Once GetPointerPenInfo is called, DefWindowProcW promotes unhandled
+    // WM_POINTERDOWN/UPDATE/UP to ordinary mouse messages (extra_info = 0).
+    recomp::input::PointerPenInfoData pen{};
+    if (!pointer.pen_info(9, pen) || pen.pointerInfo.dwTime != 12345u) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: GetPointerPenInfo failed on DOWN\n");
+        return false;
+    }
+    wm.dispatch_message(msg);
+    if (!wm.fetch_message(&msg, 0, 0, 0, false, true) || msg.message != kWmPointerUpdate ||
+        msg.time != 12355u) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: expected UPDATE with time 12355\n");
+        return false;
+    }
+    wm.dispatch_message(msg);
+    if (!wm.fetch_message(&msg, 0, 0, 0, false, true) || msg.message != kWmPointerUp ||
+        msg.time != 12365u) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: expected UP with time 12365\n");
+        return false;
+    }
+    wm.dispatch_message(msg);
+    if (s_msgs.size() != 4 ||
+        s_msgs[0] != kWmMouseMove || s_wparams[0] != 0ULL ||
+        s_msgs[1] != kWmLButtonDown || s_wparams[1] != 1ULL ||
+        s_msgs[2] != kWmMouseMove || s_wparams[2] != 1ULL ||
+        s_msgs[3] != kWmLButtonUp || s_wparams[3] != 0ULL) {
+        std::fprintf(stderr, "[WP2.6-J] FAIL: unexpected promoted mouse sequence (count=%zu)\n",
+                     s_msgs.size());
+        return false;
+    }
+    for (uint64_t ex : s_extras) {
+        if (ex != 0ULL) {
+            std::fprintf(stderr, "[WP2.6-J] FAIL: promoted mouse carried extra=0x%llx\n",
+                         static_cast<unsigned long long>(ex));
+            return false;
+        }
+    }
+    return hwnd != 0;
+}
+
 } // namespace
 
 int main() {
@@ -1206,7 +1319,8 @@ int main() {
     if (!test_windows_ink_default_pointer_pen_channel()) fail_mask |= (1u << 6);
     if (!test_palm_grip_touch_rollback_before_pen()) fail_mask |= (1u << 7);
     if (!test_windows_ink_pointer_snapshot_generations()) fail_mask |= (1u << 8);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s)\n",
+    if (!test_pointer_defwndproc_promotion_and_msg_time()) fail_mask |= (1u << 9);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
@@ -1216,6 +1330,7 @@ int main() {
                 (fail_mask & 32u) ? "FAIL" : "PASS",
                 (fail_mask & 64u) ? "FAIL" : "PASS",
                 (fail_mask & 128u) ? "FAIL" : "PASS",
-                (fail_mask & 256u) ? "FAIL" : "PASS");
+                (fail_mask & 256u) ? "FAIL" : "PASS",
+                (fail_mask & 512u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }
