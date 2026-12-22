@@ -1051,9 +1051,16 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         }
     }
     std::vector<TextGlyphAdvance> advances;
+    std::vector<RasterizedGlyph> raster_glyphs;
     int32_t cx = 0, cy = 0;
-    if (!FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, lp_dx, &cx, &cy, &advances)) {
-        return false;
+    const bool native_shaped = (lp_dx == nullptr) &&
+        FontRegistry::instance().rasterize_utf16(family, h, w, italic, text, count, &cx, &cy,
+                                                 &raster_glyphs);
+    if (!native_shaped) {
+        if (!FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, lp_dx, &cx, &cy,
+                                                    &advances)) {
+            return false;
+        }
     }
     // Built-in crisp 5x7 ASCII bitmap font (0x20..0x7E) for clean-room CPU text rendering
     // (upgraded to FreeType/Skia glyph bitmaps when third_party/skia prebuilts are linked).
@@ -1155,7 +1162,47 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         {0x00,0x00,0x08,0x15,0x02,0x00,0x00}, // '~'
     };
 
-    if (bmp && !advances.empty()) {
+    if (bmp && native_shaped && !raster_glyphs.empty()) {
+        if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+        const uint32_t target = colorref_to_bgra(text_color);
+        const int32_t sr = static_cast<int32_t>((target >> 16) & 0xFFu);
+        const int32_t sg = static_cast<int32_t>((target >> 8) & 0xFFu);
+        const int32_t sb = static_cast<int32_t>(target & 0xFFu);
+        const int32_t baseline = y + oy + std::max<int32_t>(1, h - std::max<int32_t>(1, h / 8));
+        int32_t pen_x = x + ox;
+        for (const auto& glyph : raster_glyphs) {
+            for (const auto& layer : glyph.layers) {
+                if (layer.width <= 0 || layer.height <= 0 || layer.coverage.empty()) continue;
+                for (int32_t row = 0; row < layer.height; ++row) {
+                    const int32_t py = baseline - layer.top + row;
+                    if (py < 0 || py >= bmp->height) continue;
+                    const uint8_t* coverage =
+                        layer.coverage.data() + static_cast<size_t>(row) * static_cast<size_t>(layer.width);
+                    for (int32_t col = 0; col < layer.width; ++col) {
+                        const int32_t px = pen_x + layer.left + col;
+                        const uint8_t alpha = coverage[col];
+                        if (alpha == 0 || px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
+                        uint8_t* base = bmp->topdown_pixels();
+                        if (!base) continue;
+                        auto* dst = reinterpret_cast<uint32_t*>(
+                            base + static_cast<size_t>(py) * static_cast<size_t>(bmp->stride_bytes)) + px;
+                        const int32_t inv = 255 - static_cast<int32_t>(alpha);
+                        const int32_t dr = static_cast<int32_t>((*dst >> 16) & 0xFFu);
+                        const int32_t dg = static_cast<int32_t>((*dst >> 8) & 0xFFu);
+                        const int32_t db = static_cast<int32_t>(*dst & 0xFFu);
+                        const int32_t rr = (sr * alpha + dr * inv + 127) / 255;
+                        const int32_t gg = (sg * alpha + dg * inv + 127) / 255;
+                        const int32_t bb = (sb * alpha + db * inv + 127) / 255;
+                        *dst = 0xFF000000u | (static_cast<uint32_t>(rr) << 16) |
+                               (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(bb);
+                    }
+                }
+            }
+            pen_x += glyph.advance_px;
+        }
+        bmp->has_pixels = true;
+        if (!bmp->top_down) bmp->sync_compositor_to_guest();
+    } else if (bmp && !advances.empty()) {
         if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
         const uint32_t bgra = colorref_to_bgra(text_color);
         int32_t pen_x = x + ox;

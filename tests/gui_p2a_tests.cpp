@@ -1552,6 +1552,19 @@ bool test_wp23_fonts() {
     ok &= gdi.get_text_extent_point32_w(dc, sample, sample_len, &cx, &cy);
     ok &= (cx > 100 && cy == 16);
 
+    // The bundled FreeType + HarfBuzz path produces proportional real-font
+    // advances. The old fixed 9px ASCII heuristic made these two widths equal.
+    int32_t narrow_cx = 0, wide_cx = 0, shape_cy = 0;
+    std::vector<TextGlyphAdvance> shaped_advances;
+    const bool shaped_narrow = fr.measure_utf16("Tahoma", 16, 400, false, u"iiii", 4, nullptr,
+                                                &narrow_cx, &shape_cy, &shaped_advances);
+    const bool narrow_has_four_cells = shaped_advances.size() == 4;
+    const bool shaped_wide = fr.measure_utf16("Tahoma", 16, 400, false, u"WWWW", 4, nullptr,
+                                              &wide_cx, &shape_cy);
+    const bool proportional_shape = shaped_narrow && narrow_has_four_cells && shaped_wide &&
+                                    narrow_cx > 0 && wide_cx > narrow_cx;
+    ok &= proportional_shape;
+
     const int32_t custom_dx[4] = {10, 12, 14, 16};
     int32_t dx_cx = 0, dx_cy = 0;
     ok &= fr.measure_utf16("Tahoma", 16, 400, false, u"ABCD", 4, custom_dx, &dx_cx, &dx_cy);
@@ -1563,6 +1576,9 @@ bool test_wp23_fonts() {
                 tahoma_tw.faces[0].file_name.c_str(), tahoma_tw.faces[0].collection_index,
                 tahoma_ja.faces[0].file_name.c_str(), tahoma_ja.faces[0].collection_index,
                 sfnt_magic, cmap_sz, ok ? "true" : "false");
+    std::printf("[WP2.3-SHAPE] freetype_harfbuzz=%s iiii=%d WWWW=%d cells=%zu ok=%s\n",
+                proportional_shape ? "PROPORTIONAL" : "FALLBACK", narrow_cx, wide_cx,
+                shaped_advances.size(), proportional_shape ? "true" : "false");
     return ok;
 }
 

@@ -32,6 +32,7 @@ All P0 local checks go through `scripts/p0-workflow.ps1` (backed by `scripts/too
 - `runtime/include/` & `runtime/src/{core,mem,os,gui,input,dialog,gfx}/`: Core P0 C++20 headers (`recomp_trace`, `recomp_helpers`, `recomp_neon_fixed`, `guest_vma`, `guest_heap`, `guest_path`, `guest_io`, `guest_sync`, `guest_fls`, `guest_unwind`, `module_manager`, `user32_queue`, `wintab_hle`, `sai2_base_abi`), modular runtime skeletons, and WP0.2 constraints probe.
 - `tools/`: `pe_version.py`, `lifter_x64.py`, `reg_promote_pass.py`, `diff_oracle.py`, `diff_compare.py`, `symbolize_crash.py`.
 - `tests/`: `tier1_semantics.c`, `bench_sai2_blend.c`, `eh_tests.cpp`, `regressions/`, and `x64/README.md`.
+- `third_party/{freetype,harfbuzz}/`: Shallow Git submodules pinned to FreeType `VER-2-15-0` / HarfBuzz `15.2.0`; static, feature-pruned WP2.3 text-shaping dependencies.
 - `third_party/{mimalloc,skia,gfx}/`: Integration guides and conditional CMake hooks.
 
 ## 4. P0 Entry Checklist (Next Steps)

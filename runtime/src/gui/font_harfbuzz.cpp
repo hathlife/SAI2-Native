@@ -2,8 +2,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <hb.h>
+#include <hb-ft.h>
+#endif
 
 #if defined(__ANDROID__) && __ANDROID_API__ >= 29
 #include <android/font.h>
@@ -55,6 +63,213 @@ std::string locale_prefix_for(UiLocale loc) {
     default: return "zh-hans"; // Default CJK fallback for English UI
     }
 }
+
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+struct Utf32Unit {
+    uint32_t cp = 0;
+    int32_t advance_px = 0;
+    int32_t utf16_units = 1;
+    std::vector<RasterizedGlyphLayer> layers;
+};
+
+// Shape the UTF-16 input with HarfBuzz over real FreeType faces. The face
+// fallback order is the FontRegistry locale chain; a codepoint is assigned to
+// the first face whose cmap actually contains it. The output remains one
+// advance per input codepoint so ExtTextOutW(lpDx) and measurement share the
+// exact same cell sequence.
+bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px,
+                         const char16_t* text, int32_t count, std::vector<TextGlyphAdvance>* out_advances,
+                         int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr) {
+    if (chain.empty() || !text || count <= 0) return false;
+    FT_Library library = nullptr;
+    if (FT_Init_FreeType(&library) != 0 || !library) return false;
+
+    struct OwnedFace {
+        FT_Face face = nullptr;
+        hb_font_t* hb_font = nullptr;
+        std::vector<uint32_t> glyph_advances;
+    };
+    std::vector<OwnedFace> faces(std::min<size_t>(chain.size(), 16));
+    auto cleanup = [&]() {
+        for (auto& f : faces) {
+            if (f.hb_font) hb_font_destroy(f.hb_font);
+            if (f.face) FT_Done_Face(f.face);
+        }
+        FT_Done_FreeType(library);
+    };
+
+    size_t opened = 0;
+    for (size_t i = 0; i < chain.size() && i < faces.size(); ++i) {
+        if (chain[i].file_path.empty()) continue;
+        FT_Face face = nullptr;
+        if (FT_New_Face(library, chain[i].file_path.c_str(),
+                        static_cast<FT_Long>(chain[i].collection_index), &face) != 0 || !face) {
+            continue;
+        }
+        if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(height_px)) != 0) {
+            FT_Done_Face(face);
+            continue;
+        }
+        hb_font_t* hb_font = hb_ft_font_create_referenced(face);
+        if (!hb_font) {
+            FT_Done_Face(face);
+            continue;
+        }
+        faces[opened].face = face;
+        faces[opened].hb_font = hb_font;
+        opened++;
+    }
+    faces.resize(opened);
+    if (faces.empty()) {
+        cleanup();
+        return false;
+    }
+
+    std::vector<Utf32Unit> units;
+    units.reserve(static_cast<size_t>(std::max(0, count)));
+    for (int32_t i = 0; i < count;) {
+        const int32_t start = i;
+        uint32_t cp = text[i++];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i < count &&
+            static_cast<uint32_t>(text[i]) >= 0xDC00u && static_cast<uint32_t>(text[i]) <= 0xDFFFu) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (static_cast<uint32_t>(text[i]) - 0xDC00u));
+            ++i;
+        }
+        Utf32Unit unit{};
+        unit.cp = cp;
+        unit.utf16_units = i - start;
+        units.push_back(std::move(unit));
+    }
+    if (units.empty()) {
+        cleanup();
+        return false;
+    }
+
+    // Assign each codepoint to a real face. Variation selectors, ZWJ and
+    // combining marks stay on the preceding base so emoji sequences and
+    // combining glyphs are not split across fallback faces.
+    std::vector<size_t> face_for(units.size(), 0);
+    for (size_t u = 0; u < units.size(); ++u) {
+        const uint32_t cp = units[u].cp;
+        const bool extend_previous =
+            (u > 0) && (cp == 0x200Du || (cp >= 0xFE00u && cp <= 0xFE0Fu) ||
+                        (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+                        (cp >= 0x20D0u && cp <= 0x20FFu));
+        if (extend_previous) {
+            face_for[u] = face_for[u - 1];
+            continue;
+        }
+        size_t selected = 0;
+        for (size_t f = 0; f < faces.size(); ++f) {
+            if (FT_Get_Char_Index(faces[f].face, cp) != 0) {
+                selected = f;
+                break;
+            }
+        }
+        face_for[u] = selected;
+    }
+
+    for (size_t run_begin = 0; run_begin < units.size();) {
+        const size_t face_index = face_for[run_begin];
+        size_t run_end = run_begin + 1;
+        while (run_end < units.size() && face_for[run_end] == face_index) ++run_end;
+        const size_t run_len = run_end - run_begin;
+        auto& owned = faces[face_index];
+
+        hb_buffer_t* buffer = hb_buffer_create();
+        if (!hb_buffer_allocation_successful(buffer)) {
+            hb_buffer_destroy(buffer);
+            cleanup();
+            return false;
+        }
+        hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
+        std::vector<hb_codepoint_t> run_cps(run_len);
+        for (size_t i = 0; i < run_len; ++i) run_cps[i] = units[run_begin + i].cp;
+        hb_buffer_add_utf32(buffer, run_cps.data(), static_cast<int>(run_len), 0,
+                            static_cast<int>(run_len));
+        hb_buffer_guess_segment_properties(buffer);
+        hb_shape(owned.hb_font, buffer, nullptr, 0);
+        unsigned int glyph_count = 0;
+        const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer, &glyph_count);
+        unsigned int info_count = 0;
+        const hb_glyph_info_t* glyph_infos = hb_buffer_get_glyph_infos(buffer, &info_count);
+        std::vector<int64_t> fixed_advances(run_len, 0);
+        for (unsigned int g = 0; g < glyph_count && g < info_count; ++g) {
+            const uint32_t cluster = glyph_infos[g].cluster;
+            if (cluster < run_len) {
+                fixed_advances[cluster] += positions[g].x_advance;
+            }
+        }
+        std::vector<int32_t> cluster_origin(run_len, 0);
+        int32_t accumulating_width = 0;
+        for (size_t i = 0; i < run_len; ++i) {
+            cluster_origin[i] = accumulating_width;
+            const int32_t advance = static_cast<int32_t>(std::llround(fixed_advances[i] / 64.0));
+            units[run_begin + i].advance_px = advance;
+            accumulating_width += advance;
+        }
+        if (out_glyphs) {
+            int64_t pen_fixed = 0;
+            for (unsigned int g = 0; g < glyph_count && g < info_count; ++g) {
+                const uint32_t cluster = glyph_infos[g].cluster;
+                if (cluster < run_len &&
+                    FT_Load_Glyph(owned.face, glyph_infos[g].codepoint,
+                                  FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) == 0) {
+                    const FT_GlyphSlot slot = owned.face->glyph;
+                    const FT_Bitmap& bitmap = slot->bitmap;
+                    if (bitmap.width > 0 && bitmap.rows > 0 && bitmap.buffer &&
+                        bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                        RasterizedGlyphLayer layer{};
+                        const int32_t glyph_origin = static_cast<int32_t>(
+                            std::llround((pen_fixed + positions[g].x_offset) / 64.0));
+                        layer.left = glyph_origin - cluster_origin[cluster] + slot->bitmap_left;
+                        layer.top = slot->bitmap_top;
+                        layer.width = static_cast<int32_t>(bitmap.width);
+                        layer.height = static_cast<int32_t>(bitmap.rows);
+                        layer.coverage.resize(static_cast<size_t>(layer.width) *
+                                              static_cast<size_t>(layer.height));
+                        const int32_t pitch = bitmap.pitch;
+                        for (int32_t row = 0; row < layer.height; ++row) {
+                            const uint8_t* src = pitch >= 0
+                                ? bitmap.buffer + row * pitch
+                                : bitmap.buffer + (layer.height - 1 - row) * (-pitch);
+                            std::memcpy(layer.coverage.data() +
+                                            static_cast<size_t>(row) * static_cast<size_t>(layer.width),
+                                        src, static_cast<size_t>(layer.width));
+                        }
+                        units[run_begin + cluster].layers.push_back(std::move(layer));
+                    }
+                }
+                pen_fixed += positions[g].x_advance;
+            }
+        }
+        hb_buffer_destroy(buffer);
+        run_begin = run_end;
+    }
+
+    int32_t total = 0;
+    if (out_advances) out_advances->clear();
+    for (const auto& u : units) {
+        total += u.advance_px;
+        if (out_advances) out_advances->push_back(TextGlyphAdvance{u.cp, u.advance_px});
+    }
+    if (out_cx) *out_cx = total;
+    if (out_glyphs) {
+        out_glyphs->clear();
+        out_glyphs->reserve(units.size());
+        for (auto& unit : units) {
+            RasterizedGlyph glyph{};
+            glyph.codepoint = unit.cp;
+            glyph.advance_px = unit.advance_px;
+            glyph.utf16_units = unit.utf16_units;
+            glyph.layers = std::move(unit.layers);
+            out_glyphs->push_back(std::move(glyph));
+        }
+    }
+    cleanup();
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -333,11 +548,22 @@ uint32_t FontRegistry::read_sfnt_table(const SystemFontEntry& face, uint32_t gdi
     return 0xFFFFFFFFu;
 }
 
-bool FontRegistry::measure_utf16(const std::string& /*win_family*/, int32_t height_px, int32_t /*weight*/,
-                                 bool /*italic*/, const char16_t* text, int32_t count, const int32_t* lp_dx,
+bool FontRegistry::measure_utf16(const std::string& win_family, int32_t height_px, int32_t weight,
+                                 bool italic, const char16_t* text, int32_t count, const int32_t* lp_dx,
                                  int32_t* out_cx, int32_t* out_cy,
                                  std::vector<TextGlyphAdvance>* out_advances) const {
     const int32_t h = (height_px > 0) ? height_px : 16;
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    if (!lp_dx && text && count > 0) {
+        const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
+        int32_t shaped_width = 0;
+        if (shape_with_freetype(chain.faces, h, text, count, out_advances, &shaped_width)) {
+            if (out_cx) *out_cx = shaped_width;
+            if (out_cy) *out_cy = h;
+            return true;
+        }
+    }
+#endif
     const int32_t ascii_adv = std::max<int32_t>(4, (h * 9 + 8) / 16);
     const int32_t wide_adv = h;
 
@@ -369,6 +595,34 @@ bool FontRegistry::measure_utf16(const std::string& /*win_family*/, int32_t heig
     if (out_cx) *out_cx = total_w;
     if (out_cy) *out_cy = h;
     return true;
+}
+
+bool FontRegistry::rasterize_utf16(const std::string& win_family, int32_t height_px, int32_t weight,
+                                   bool italic, const char16_t* text, int32_t count, int32_t* out_cx,
+                                   int32_t* out_cy, std::vector<RasterizedGlyph>* out_glyphs) const {
+    if (!out_glyphs) return false;
+    out_glyphs->clear();
+    const int32_t h = (height_px > 0) ? height_px : 16;
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    if (text && count > 0) {
+        const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
+        int32_t shaped_width = 0;
+        if (shape_with_freetype(chain.faces, h, text, count, nullptr, &shaped_width, out_glyphs)) {
+            if (out_cx) *out_cx = shaped_width;
+            if (out_cy) *out_cy = h;
+            return true;
+        }
+    }
+#else
+    (void)win_family;
+    (void)weight;
+    (void)italic;
+    (void)text;
+    (void)count;
+    (void)out_cx;
+    (void)out_cy;
+#endif
+    return false;
 }
 
 } // namespace recomp::gui

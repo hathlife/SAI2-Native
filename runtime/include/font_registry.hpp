@@ -39,6 +39,21 @@ struct TextGlyphAdvance {
     int32_t advance_px = 0;
 };
 
+struct RasterizedGlyphLayer {
+    int32_t left = 0;       // from the shaped pen origin
+    int32_t top = 0;        // FreeType bitmap_top: pixels above baseline
+    int32_t width = 0;
+    int32_t height = 0;
+    std::vector<uint8_t> coverage; // width * height, 8-bit coverage
+};
+
+struct RasterizedGlyph {
+    uint32_t codepoint = 0;
+    int32_t advance_px = 0;
+    int32_t utf16_units = 1;
+    std::vector<RasterizedGlyphLayer> layers; // combining marks share a cell
+};
+
 struct ResolvedFontChain {
     std::string requested_family;
     UiLocale locale = UiLocale::En;
@@ -75,6 +90,13 @@ public:
                        const char16_t* text, int32_t count, const int32_t* lp_dx,
                        int32_t* out_cx, int32_t* out_cy,
                        std::vector<TextGlyphAdvance>* out_advances = nullptr) const;
+
+    // HarfBuzz-shaped, FreeType-rasterized glyph cells for ExtTextOutW. Each
+    // entry represents one Unicode codepoint; combining marks/ligature layers
+    // remain attached to their HarfBuzz cluster.
+    bool rasterize_utf16(const std::string& win_family, int32_t height_px, int32_t weight, bool italic,
+                         const char16_t* text, int32_t count, int32_t* out_cx, int32_t* out_cy,
+                         std::vector<RasterizedGlyph>* out_glyphs) const;
 
     size_t discovered_font_count() const;
     std::vector<VirtualRegFontEntry> snapshot_virtual_registry_fonts() const;

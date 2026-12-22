@@ -1,7 +1,7 @@
 # Software Bill of Materials (SBOM) & License Compliance Matrix
 
 - **Project**: `SAI2-Native` (`feature/x64-base`)
-- **Last Updated**: 2026-12-20 (WP4.6 P4 Productization Closure)
+- **Last Updated**: 2026-12-23 (WP2.3 FreeType/HarfBuzz submodules)
 - **Related ADRs**: `docs/adr/WP0.3-decisions.md`, `docs/adr/WP4.6-p4-decisions-and-release-checklist.md`
 
 ---
@@ -14,7 +14,9 @@
 | **Wine Pure-PE System DLLs** (`ucrtbase`, `shlwapi`, `shcore`, `comctl32`, `usp10`, `shell32`, `ole32`, `combase`, `oleaut32`, `rpcrt4`; optional `uxtheme`, `version`, `propsys`, `msvcrt`, `vcruntime140`) | Tag `wine-12.0-rc3` / Commit `c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32` (`https://github.com/wine-mirror/wine.git`) | **LGPL-2.1-or-later** | Yes (independent `.so`) | 1) Compiled from pinned Wine source via reproducible controlled-LLVM scripts (`tools/build_wine_pe.py` + `Corresponding Source` archive).<br>2) Strictly isolated as independent `-fvisibility=hidden` `librecomp_<name>.so` modules loaded via `dlopen` so users can relink/replace LGPL modules without modifying host code.<br>3) Zero `unixlib` dependencies verified across all 15 DLL directories in `wine-12.0-rc3`. |
 | **Android System Native Libraries** (`libvulkan.so`, `libEGL.so`, `libGLESv3.so`, `libandroid.so`, `liblog.so`) | Android API 29+ (`D-02`, verified API 36) | Android Platform System Library (OS-provided) | **No** (dynamically loaded via `dlopen` / NDK stubs) | Dynamically opened on demand by WP4.1–WP4.3 HLE proxies; zero static link overhead for CPU GDI apps such as SAI 2. |
 | **mimalloc** | v2.x (optional `third_party/mimalloc`) | **MIT** | Optional | Include MIT copyright notice in APK `NOTICE` when enabled; forced `mi_option_disallow_os_alloc=1` bound to low-39-bit Guest VMA. |
-| **Skia / FreeType / HarfBuzz** | Optional prebuilt CPU Raster (`third_party/skia`) | **BSD-3-Clause** / **FTL** / **MIT** | Optional | Elect **FreeType License (FTL)** (never GPLv2) and include BSD-3/FTL/MIT notices in APK `NOTICE` when prebuilts are linked. |
+| **FreeType** | `VER-2-15-0` / commit `37515cf56ba3349656049edbed89ffc6f6466f2d` (`third_party/freetype`, shallow submodule) | **FreeType License (FTL)** option (not GPLv2) | Yes (static in `librecomp_runtime_core.so`) | Pure C, static, self-contained. Provides face/TTC metrics and antialiased glyph masks. Disable system zlib/bzip2/PNG/HarfBuzz integrations/Brotli; FreeType's own internal gzip remains. Include FTL notice and source provenance in `NOTICE`. |
+| **HarfBuzz** | `15.2.0` / commit `ed51d202cfd0c29372d3ee056eb0dc715688a410` (`third_party/harfbuzz`, shallow submodule) | **MIT** | Yes (static in `librecomp_runtime_core.so`) | Static shaping with FreeType interop only; subset, tests, utils, raster, vector and GPU helpers disabled. Include MIT notice and source provenance in `NOTICE`. |
+| **Skia** | Optional prebuilt CPU Raster (`third_party/skia`) | **BSD-3-Clause** and bundled third-party notices | Optional | Include BSD-3/FTL/MIT notices for the Skia artifact actually linked. FreeType/HarfBuzz text shaping no longer depends on this optional prebuilt directory. |
 | **Android Game Development Kit (`GameActivity`)** | AndroidX Prefab AAR (`D-01` Route B) | **Apache-2.0** | Yes | Retain Apache-2.0 `NOTICE`; keep subclass overrides bounded and regression-tested. |
 | **Localization Dictionaries (`.lpk`)** | Build-time extracted from local `userenv.dll` (**internal testing only**) | **NOT cleared for public redistribution** | Internal dev/test only | **Mandatory Release Gate (R-17)**: Never commit `userenv.dll` or extracted `.lpk` payloads to Git; replace with clean-room authored or explicitly licensed translation packs (or omit third-party dictionaries, falling back to native `en`/`ja`) prior to any public release. |
 

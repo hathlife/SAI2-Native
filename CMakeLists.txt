@@ -115,6 +115,43 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/mimalloc/CMakeLists.txt")
     target_compile_definitions(recomp_runtime_core PRIVATE RECOMP_USE_MIMALLOC=1)
 endif()
 
+# Bundled WP2.3 text stack. Both dependencies are static, self-contained
+# submodules; FreeType owns its internal gzip implementation and is not allowed
+# to discover system compression, PNG, Brotli, or HarfBuzz dependencies.
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/freetype/CMakeLists.txt" AND
+   EXISTS "${CMAKE_SOURCE_DIR}/third_party/harfbuzz/CMakeLists.txt")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+    set(FT_DISABLE_ZLIB ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_PNG ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+    set(FT_DISABLE_BROTLI ON CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/freetype EXCLUDE_FROM_ALL)
+
+    set(HB_HAVE_FREETYPE ON CACHE BOOL "" FORCE)
+    set(HB_BUILD_SUBSET OFF CACHE BOOL "" FORCE)
+    set(HB_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(HB_BUILD_UTILS OFF CACHE BOOL "" FORCE)
+    # HarfBuzz 15.x also defaults raster/vector/GPU helpers to ON. The runtime
+    # only needs shaping + FreeType interop, so keep those optional targets out.
+    set(HB_BUILD_RASTER OFF CACHE BOOL "" FORCE)
+    set(HB_BUILD_VECTOR OFF CACHE BOOL "" FORCE)
+    set(HB_BUILD_GPU OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/harfbuzz EXCLUDE_FROM_ALL)
+
+    set_target_properties(freetype harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(recomp_runtime_core PRIVATE freetype harfbuzz)
+    target_compile_definitions(recomp_runtime_core PRIVATE
+        RECOMP_HAS_FREETYPE=1
+        RECOMP_HAS_HARFBUZZ=1
+    )
+else()
+    message(FATAL_ERROR
+        "WP2.3 requires bundled third_party/freetype and third_party/harfbuzz. "
+        "Run: git submodule update --init --depth 1")
+endif()
+
 # ============================================================================
 # CLI mode targets (P0 probes + headless CLI runner)
 # ============================================================================
