@@ -430,6 +430,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     std::lock_guard<std::mutex> lk(s.mu);
     s.caption_drag = false;
     s.caption_pointer_id = -1;
+    s.primary_chrome_suppressed = false;
+    s.primary_chrome_pointer_id = -1;
     s.close_armed = false;
     s.close_pointer_id = -1;
     s.nc_mouse_active = false;

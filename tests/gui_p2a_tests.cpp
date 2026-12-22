@@ -19,6 +19,7 @@
 #include "guest_heap.hpp"
 #include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
+#include "sai2_file_browser_policy.hpp"
 #include "user32_queue.hpp"
 
 #include <atomic>
@@ -442,6 +443,8 @@ bool test_queue_synchronized_pointer_button_state() {
     recomp::host::set_host_presentation_mode(HostPresentationMode::AndroidFullscreenHud);
     ok &= recomp::host::host_presentation_mode() == HostPresentationMode::AndroidFullscreenHud;
     recomp::host::set_host_presentation_mode(saved_presentation);
+    const auto file_rect = recomp::host::sai2_file_browser_default_rect(1696, 1087, 754, 261);
+    ok &= file_rect.x == 471 && file_rect.y == 292 && file_rect.width == 754 && file_rect.height == 503;
     // A move does not change button state.
     ok &= wm.post_message_hwnd(hwnd, kWmLButtonDown, 1ULL, 0LL);
     ok &= wm.fetch_message(&msg, 0, 0, 0, false, true) && down(0x01u);
@@ -980,6 +983,32 @@ bool test_hit_testing_and_screen_rect_contracts() {
     return ok;
 }
 
+bool test_owned_popup_window_semantics() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+    const uint64_t owner = wm.create_window_ex_w(
+        0, u"OwnedSemanticsRoot", u"Main", 0x90000000u, 10, 10, 500, 400, 0);
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"OwnedSemanticsRoot", u"Child", 0x50000000u, 4, 4, 100, 80, owner);
+    const uint64_t popup = wm.create_window_ex_w(
+        0, u"OwnedSemanticsRoot", u"FileViewer", 0x90000000u, 20, 30, 200, 150, owner);
+    bool ok = owner != 0 && child != 0 && popup != 0;
+    const auto children = wm.get_child_windows(owner);
+    ok &= std::find(children.begin(), children.end(), child) != children.end();
+    ok &= std::find(children.begin(), children.end(), popup) == children.end();
+    const uint32_t tid = wm.get_window_owner_tid(owner);
+    const auto thread_windows = wm.get_thread_windows(tid);
+    ok &= std::find(thread_windows.begin(), thread_windows.end(), owner) != thread_windows.end();
+    ok &= std::find(thread_windows.begin(), thread_windows.end(), popup) != thread_windows.end();
+    ok &= std::find(thread_windows.begin(), thread_windows.end(), child) == thread_windows.end();
+    const auto visible = wm.get_visible_windows_in_z_order();
+    ok &= std::count_if(visible.begin(), visible.end(), [popup](const auto& v) { return v.hwnd == popup; }) == 1;
+    wm.reset_for_tests();
+    std::printf("[OWNED-WINDOW] enum_thread_includes_owned_enum_child_excludes_popup=%s\n", ok ? "true" : "false");
+    return ok;
+}
+
 bool test_gdi_dc_clip_all_primitives() {
     if (!recomp::mem::init_guest_heap()) return false;
     auto& wm = WindowManager::instance();
@@ -1254,6 +1283,14 @@ bool test_gdi_dc_clip_all_primitives() {
                                   &translate, &parsed_region);
     ok &= region_contains(parsed_region, 16, 18) && region_contains(parsed_region, 50, 8) &&
           !region_contains(parsed_region, 11, 18) && !region_contains(parsed_region, 50, 20);
+    // ExtCreateRegion(NULL, ...) keeps each RGNDATA rectangle unchanged.
+    GdiRegionRects identity_region;
+    ok &= gdi_region_from_rgndata(rgndata.data(), static_cast<uint32_t>(rgndata.size()),
+                                  nullptr, &identity_region);
+    ok &= gdi_region_type(identity_region) == kRgnComplex &&
+          region_contains(identity_region, 11, 21) && region_contains(identity_region, 29, 39) &&
+          region_contains(identity_region, 41, 11) && region_contains(identity_region, 49, 19) &&
+          !region_contains(identity_region, 9, 20) && !region_contains(identity_region, 30, 20);
     auto truncated = rgndata;
     truncated.resize(truncated.size() - 1u);
     ok &= !gdi_region_from_rgndata(truncated.data(), static_cast<uint32_t>(truncated.size()),
@@ -1635,6 +1672,7 @@ int main() {
     if (!test_queue_synchronized_pointer_button_state()) fail_mask |= (1u << 6);
     if (!test_cancel_mode_and_syscommand_defaults()) fail_mask |= (1u << 10);
     if (!test_window_placement_state()) fail_mask |= (1u << 11);
+    if (!test_owned_popup_window_semantics()) fail_mask |= (1u << 12);
     if (!test_zero_size_window_contracts()) fail_mask |= (1u << 7);
     if (!test_hit_testing_and_screen_rect_contracts()) fail_mask |= (1u << 8);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);

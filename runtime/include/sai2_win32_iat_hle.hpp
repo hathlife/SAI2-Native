@@ -33,6 +33,9 @@ Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry();
 // Resets live call counters before a fresh sai2.exe boot attempt.
 void reset_sai2_win32_telemetry();
 
+// Completes an OVERLAPPED I/O event owned by the kernel32 HLE sync manager.
+bool signal_sai2_completion_event(uint64_t event_handle);
+
 // Populates a Guest thread's TEB+0x58 (ThreadLocalStoragePointer) from the loaded main EXE's PE32+
 // .tls directory (Data Directory #9) and initializes *_tls_index = 0.
 bool init_guest_thread_tls_from_pe(uint64_t exe_image_va, uint64_t teb_va, uint64_t* out_tls_alloc_va);

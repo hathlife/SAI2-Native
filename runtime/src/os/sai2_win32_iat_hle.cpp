@@ -23,6 +23,7 @@
 #include "pe_runner.hpp"
 #include "private_profile_ini.hpp"
 #include "sai2_base_abi.hpp"
+#include "sai2_file_browser_policy.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -144,6 +145,8 @@ struct TelemetryState {
     std::atomic<uint64_t> threads_spawned{0};
     std::atomic<uint64_t> primary_hwnd{0};
     std::atomic<bool> primary_startup_maximize_pending{false};
+    std::atomic<uint64_t> file_browser_hwnd{0};
+    std::atomic<bool> file_browser_default_rect_applied{false};
     std::atomic<bool> trace_log{true};
 
     std::mutex mu;
@@ -1832,6 +1835,11 @@ void u32_CreateWindowExW(CPUContext* c) {
             tel().primary_startup_maximize_pending.store(true, std::memory_order_release);
             wm.set_host_primary_window(hwnd);
         }
+        if (parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
+            cname == u"sflRootWindow" && style == 0x820d81a8u && w == 140 && h == 26) {
+            tel().file_browser_hwnd.store(hwnd, std::memory_order_release);
+            tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
+        }
         if (!t8.empty()) {
             std::lock_guard<std::mutex> lk(tel().mu);
             tel().last_window_title = t8;
@@ -1852,6 +1860,10 @@ void u32_DestroyWindow(CPUContext* c) {
     SAI2_LOGW("DestroyWindow(hwnd=0x%llx)\n", static_cast<unsigned long long>(a1(c)));
     const uint64_t hwnd = a1(c);
     c->gpr[0] = recomp::gui::WindowManager::instance().destroy_window(hwnd) ? 1ULL : 0ULL;
+    if (hwnd != 0 && hwnd == tel().file_browser_hwnd.load(std::memory_order_relaxed)) {
+        tel().file_browser_hwnd.store(0, std::memory_order_release);
+        tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
+    }
 }
 // SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO+0xc0.
 // That layout is private to the pinned sai2.exe build: every access below is
@@ -1899,8 +1911,9 @@ static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
     auto hit = u32_aux().hwnd_props.find(hwnd);
     if (hit == u32_aux().hwnd_props.end()) return false;
     auto pit = hit->second.find("SYSTEMAX-WININFO");
+    constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
     if (pit == hit->second.end() || pit->second == 0 ||
-        (pit->second >> sai2::x64::kGuestVaBits) != 0) return false;
+        !sai2::x64::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
     std::memcpy(out_style, ptr_of<const uint8_t>(pit->second) + kSflWinInfoStyleOffset,
                 sizeof(*out_style));
     return true;
@@ -1937,16 +1950,72 @@ static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bi
 }
 
 // Initial ShowWindow runs before SAI's event loop is ready to update its
-// owner-drawn maximize glyph. Let startup settle, then drive the same native
-// minimize/restore command pair a user's taskbar round-trip produces.
-static void sfl_refresh_primary_maximize_glyph(uint64_t hwnd) {
-    std::thread([hwnd]() {
-        auto& wm = recomp::gui::WindowManager::instance();
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
-        wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF020u /*SC_MINIMIZE*/, 0LL);
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
-        wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF030u /*SC_MAXIMIZE*/, 0LL);
-    }).detach();
+// owner-drawn maximize glyph. A managed, cancellable timer lets startup settle
+// and then posts the native minimize/restore pair together. Telemetry reset
+// cancels a pending refresh, and the worker is always joined at shutdown.
+class SflGlyphRefreshTimer {
+public:
+    void schedule(uint64_t hwnd) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            target_ = hwnd;
+            generation_++;
+            if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+        }
+        cv_.notify_all();
+    }
+    void cancel() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            target_ = 0;
+            generation_++;
+        }
+        cv_.notify_all();
+    }
+    ~SflGlyphRefreshTimer() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+            target_ = 0;
+            generation_++;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mu_);
+        for (;;) {
+            cv_.wait(lock, [this] { return stopping_ || target_ != 0; });
+            if (stopping_) return;
+            const uint64_t hwnd = target_;
+            const uint64_t generation = generation_;
+            const bool changed = cv_.wait_for(lock, std::chrono::milliseconds(800), [&] {
+                return stopping_ || generation_ != generation || target_ != hwnd;
+            });
+            if (stopping_) return;
+            if (changed) continue;
+            target_ = 0;
+            lock.unlock();
+            auto& wm = recomp::gui::WindowManager::instance();
+            // FIFO on the Guest queue: no sleep between the paired commands,
+            // and no detached thread can outlive a runtime reset.
+            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF020u /*SC_MINIMIZE*/, 0LL);
+            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF030u /*SC_MAXIMIZE*/, 0LL);
+            lock.lock();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    uint64_t target_ = 0;
+    uint64_t generation_ = 0;
+    bool stopping_ = false;
+};
+
+static SflGlyphRefreshTimer& sfl_glyph_refresh_timer() {
+    static SflGlyphRefreshTimer timer;
+    return timer;
 }
 
 void u32_ShowWindow(CPUContext* c) {
@@ -1988,7 +2057,7 @@ void u32_ShowWindow(CPUContext* c) {
         wm.invalidate_nonclient_hit_cache(a1(c));
         wm.request_nonclient_paint(a1(c), false);
         if (notify_primary_maximize) {
-            sfl_refresh_primary_maximize_glyph(a1(c));
+            sfl_glyph_refresh_timer().schedule(a1(c));
         }
     }
 }
@@ -2022,9 +2091,26 @@ void u32_MoveWindow(CPUContext* c) {
 }
 void u32_SetWindowPos(CPUContext* c) {
     note_api(1, "user32!SetWindowPos");
-    c->gpr[0] = recomp::gui::WindowManager::instance().set_window_pos(
-        a1(c), static_cast<int32_t>(a3(c)), static_cast<int32_t>(a4(c)),
-        static_cast<int32_t>(a5(c)), static_cast<int32_t>(a6(c)), static_cast<uint32_t>(a7(c))) ? 1ULL : 0ULL;
+    auto& wm = recomp::gui::WindowManager::instance();
+    int32_t x = static_cast<int32_t>(a3(c));
+    int32_t y = static_cast<int32_t>(a4(c));
+    int32_t cx = static_cast<int32_t>(a5(c));
+    int32_t cy = static_cast<int32_t>(a6(c));
+    uint32_t flags = static_cast<uint32_t>(a7(c));
+    if (a1(c) == tel().file_browser_hwnd.load(std::memory_order_acquire) && flags == 0x16u &&
+        !tel().file_browser_default_rect_applied.exchange(true, std::memory_order_acq_rel)) {
+        const auto rect = recomp::host::sai2_file_browser_default_rect(
+            wm.get_system_metrics(recomp::gui::kSmCxScreen),
+            wm.get_system_metrics(recomp::gui::kSmCyScreen), cx, cy);
+        if (rect.width > 0 && rect.height > 0) {
+            x = rect.x;
+            y = rect.y;
+            cx = rect.width;
+            cy = rect.height;
+            flags &= ~0x0002u /*SWP_NOMOVE*/;
+        }
+    }
+    c->gpr[0] = wm.set_window_pos(a1(c), x, y, cx, cy, flags) ? 1ULL : 0ULL;
 }
 void u32_BeginDeferWindowPos(CPUContext* c) { note_api(1, "user32!BeginDeferWindowPos"); c->gpr[0] = 0x33000100ULL; }
 void u32_DeferWindowPos(CPUContext* c) {
@@ -4534,6 +4620,17 @@ bool init_guest_thread_tls_from_pe(uint64_t exe_image_va, uint64_t teb_va, uint6
     return true;
 }
 
+bool signal_sai2_completion_event(uint64_t event_handle) {
+    auto event = sync_mgr().find(event_handle);
+    if (!event || event->kind != SyncKind::Event) return false;
+    {
+        std::lock_guard<std::mutex> lk(event->mu);
+        event->signaled = true;
+    }
+    event->cv.notify_all();
+    return true;
+}
+
 Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry() {
     auto& t = tel();
     Sai2Win32TelemetrySnapshot out{};
@@ -4562,6 +4659,7 @@ Sai2Win32TelemetrySnapshot get_sai2_win32_telemetry() {
 
 void reset_sai2_win32_telemetry() {
     auto& t = tel();
+    sfl_glyph_refresh_timer().cancel();
     t.total_calls.store(0);
     t.k32_calls.store(0);
     t.u32_calls.store(0);
@@ -4573,6 +4671,8 @@ void reset_sai2_win32_telemetry() {
     t.threads_spawned.store(0);
     t.primary_hwnd.store(0);
     t.primary_startup_maximize_pending.store(false);
+    t.file_browser_hwnd.store(0);
+    t.file_browser_default_rect_applied.store(false);
     std::lock_guard<std::mutex> lk(t.mu);
     t.last_api.clear();
     t.last_window_title.clear();

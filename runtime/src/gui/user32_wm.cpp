@@ -97,7 +97,11 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         }
         windows_[hwnd] = obj;
         z_order_.push_back(hwnd);
-        if (parent_hwnd != 0) {
+        // In Win32 only a WS_CHILD window is inserted into its Parent's child
+        // list. For an owned popup/top-level, hwndParent stores the owner;
+        // treating it as a child duplicates it in the z-order compositor and
+        // makes EnumChildWindows descend into independent owned windows.
+        if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0) {
             auto pit = windows_.find(parent_hwnd);
             if (pit != windows_.end() && pit->second) {
                 auto& siblings = pit->second->children;
@@ -1083,7 +1087,9 @@ std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
     std::vector<uint64_t> out;
     for (uint64_t h : z_order_) {
         auto it = windows_.find(h);
-        if (it != windows_.end() && it->second && it->second->owner_tid == tid && it->second->parent_hwnd == 0) {
+        if (it != windows_.end() && it->second && !it->second->destroyed &&
+            it->second->owner_tid == tid &&
+            (it->second->style & 0x40000000u /*WS_CHILD*/) == 0) {
             out.push_back(h);
         }
     }

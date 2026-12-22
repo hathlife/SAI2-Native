@@ -218,7 +218,9 @@ bool gdi_region_from_rgndata(const uint8_t* data, uint32_t byte_count,
     for (uint32_t i = 0; i < rect_count; ++i) {
         int32_t src[4]{};
         std::memcpy(src, data + header_size + static_cast<size_t>(i) * 16u, 16u);
-        double min_x = src[0], max_x = src[0], min_y = src[1], max_y = src[1];
+        // With no world transform the source rectangle itself is the region.
+        // Initializing max from the left/top collapsed every rectangle to 0x0.
+        double min_x = src[0], max_x = src[2], min_y = src[1], max_y = src[3];
         if (transform) {
             double xs[4], ys[4];
             const double corners[4][2] = {{static_cast<double>(src[0]), static_cast<double>(src[1])},
