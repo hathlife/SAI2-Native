@@ -2,6 +2,8 @@
 
 #include "wintab_hle.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace recomp::input {
@@ -44,6 +46,7 @@ public:
     void reset_for_tests() noexcept;
     bool pen_mouse_messages_allowed() const noexcept;
     bool has_pressed_pointer() const noexcept { return pressed_button_ != 0; }
+    bool finger_gesture_active() const noexcept { return finger_gesture_; }
     // Emergency closure for a cancelled or superseded host pointer gesture.
     // Posts the missing capture-relative button-up and releases any stale
     // User32 capture so a lost Android UP/CANCEL cannot lock the UI.
@@ -65,6 +68,15 @@ private:
     int32_t pressed_x_ = 0;
     int32_t pressed_y_ = 0;
     uint64_t hover_hwnd_ = 0;
+    struct FingerKey {
+        int32_t device_id = 0;
+        int32_t pointer_id = 0;
+    };
+    std::array<FingerKey, 16> active_fingers_{};
+    size_t active_finger_count_ = 0;
+    bool finger_gesture_ = false;
+    bool pressed_is_finger_ = false;
+    FingerKey pressed_finger_{};
     bool has_last_left_down_ = false;
     uint64_t last_left_down_hwnd_ = 0;
     uint32_t last_left_down_ms_ = 0;

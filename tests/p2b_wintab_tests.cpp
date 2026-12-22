@@ -964,6 +964,187 @@ bool test_windows_ink_default_pointer_pen_channel() {
     return true;
 }
 
+bool test_palm_grip_touch_rollback_before_pen() {
+    auto& wm = WindowManager::instance();
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    auto& pointer = PointerInputManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    auto reset = [&]() {
+        wm.reset_for_tests();
+        dispatcher.reset_for_tests();
+        pointer.reset_for_tests();
+        wt.reset_for_tests();
+        router.reset_for_tests();
+        wm.set_desktop_metrics(1920, 1080, 1.0f);
+        router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+        wm.register_class_w(u"SaiPalmCanvas", kHleDefWindowProcRip);
+        return wm.create_window_ex_w(
+            0, u"SaiPalmCanvas", u"Palm Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    };
+    auto finger_pkt = [](int32_t device, int32_t pointer_id, InputAction action,
+                         float x, float y, uint64_t time_ms) {
+        NormalizedMotionPacket p{};
+        p.tool = InputToolType::Finger;
+        p.action = action;
+        p.device_id = device;
+        p.pointer_id = pointer_id;
+        p.phys_x = x;
+        p.phys_y = y;
+        p.time_ms = time_ms;
+        return p;
+    };
+    WinMsg64 msg{};
+    auto next_nonpointer = [&]() -> bool {
+        while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+            if (msg.message < 0x0245u || msg.message > 0x024Fu) return true;
+        }
+        return false;
+    };
+
+    // A cold-start single palm contact starts a finger stroke. The first pen
+    // proximity report (including an OEM plain MOVE hover) must release its
+    // held mouse button before publishing the pen position, not extend it.
+    uint64_t hwnd = reset();
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    auto palm = finger_pkt(4, 1, InputAction::Down, 100.0f, 100.0f, 1000);
+    if (!dispatcher.dispatch(palm).posted || !dispatcher.has_pressed_pointer() ||
+        !next_nonpointer() || msg.message != kWmMouseMove || !next_nonpointer() ||
+        msg.message != kWmLButtonDown || msg.wParam != 1ULL) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: cold palm did not start normal emulated touch\n");
+        return false;
+    }
+    wm.set_capture(hwnd); // Guest handling the touch DOWN claimed capture.
+    palm.action = InputAction::Move;
+    palm.phys_x = 120.0f;
+    palm.phys_y = 110.0f;
+    palm.time_ms = 1010;
+    dispatcher.dispatch(palm);
+    if (!next_nonpointer() || msg.message != kWmMouseMove || msg.wParam != 1ULL) return false;
+
+    NormalizedMotionPacket pen_hover{};
+    pen_hover.tool = InputToolType::Stylus;
+    pen_hover.action = InputAction::HoverEnter;
+    pen_hover.device_id = 9;
+    pen_hover.pointer_id = 1;
+    pen_hover.phys_x = 300.0f;
+    pen_hover.phys_y = 300.0f;
+    pen_hover.time_ms = 1020;
+    if (!router.process_packet(pen_hover)) return false;
+    dispatcher.dispatch(pen_hover);
+    bool got_palm_up = false;
+    bool got_capture_changed = false;
+    while (next_nonpointer()) {
+        if (msg.message == kWmLButtonUp && msg.wParam == 0ULL &&
+            msg.lParam == ((110LL << 16) | 120LL)) got_palm_up = true;
+        if (msg.message == 0x0215u) got_capture_changed = true;
+        if (msg.message == kWmLButtonDown) {
+            std::fprintf(stderr, "[WP2.6-H] FAIL: pen hover emitted a held mouse DOWN over palm\n");
+            return false;
+        }
+    }
+    if (!got_palm_up || !got_capture_changed || wm.get_capture() != 0 ||
+        dispatcher.has_pressed_pointer() || !dispatcher.finger_gesture_active()) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: pen proximity did not cancel held palm stroke\n");
+        return false;
+    }
+    palm.time_ms = 1030;
+    if (router.process_packet(palm)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: palm MOVE accepted while pen is in proximity\n");
+        return false;
+    }
+    palm.action = InputAction::Up;
+    palm.time_ms = 1040;
+    if (!router.process_packet(palm)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: palm UP swallowed during pen proximity\n");
+        return false;
+    }
+    dispatcher.dispatch(palm);
+    if (dispatcher.has_pressed_pointer() || dispatcher.finger_gesture_active() ||
+        next_nonpointer()) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: palm UP left gesture or duplicate mouse release\n");
+        return false;
+    }
+
+    // OEM firmware may send proximity as a plain stylus MOVE with no HOVER_*.
+    hwnd = reset();
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    palm = finger_pkt(4, 1, InputAction::Down, 140.0f, 140.0f, 2000);
+    dispatcher.dispatch(palm);
+    if (!dispatcher.has_pressed_pointer()) return false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    NormalizedMotionPacket plain_hover{};
+    plain_hover.tool = InputToolType::Stylus;
+    plain_hover.action = InputAction::Move;
+    plain_hover.device_id = 9;
+    plain_hover.pointer_id = 1;
+    plain_hover.phys_x = 310.0f;
+    plain_hover.phys_y = 310.0f;
+    plain_hover.time_ms = 2010;
+    if (!router.process_packet(plain_hover)) return false;
+    dispatcher.dispatch(plain_hover);
+    if (dispatcher.has_pressed_pointer() || !dispatcher.finger_gesture_active() ||
+        !next_nonpointer() || msg.message != kWmLButtonUp) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: OEM plain-MOVE hover did not roll back palm stroke\n");
+        return false;
+    }
+    auto new_palm_down = finger_pkt(4, 2, InputAction::Down, 180.0f, 160.0f, 2015);
+    if (router.process_packet(new_palm_down)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: new palm DOWN accepted after plain-MOVE proximity\n");
+        return false;
+    }
+
+    // Two gripping fingers can land before the pen approaches. The second
+    // DOWN starts a gesture, rolls back the first finger's held stroke once,
+    // and blocks all its moves instead of chaining a straight stroke.
+    hwnd = reset();
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    auto f1 = finger_pkt(4, 1, InputAction::Down, 100.0f, 100.0f, 3000);
+    if (!dispatcher.dispatch(f1).posted) return false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    f1.action = InputAction::Move;
+    f1.phys_x = 120.0f;
+    f1.phys_y = 110.0f;
+    f1.time_ms = 3010;
+    dispatcher.dispatch(f1);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    auto f2 = finger_pkt(5, 1, InputAction::Down, 180.0f, 160.0f, 3020); // same ptrId, other device
+    dispatcher.dispatch(f2);
+    if (dispatcher.has_pressed_pointer() || !dispatcher.finger_gesture_active() ||
+        !next_nonpointer() || msg.message != kWmLButtonUp || msg.wParam != 0ULL ||
+        msg.lParam != ((110LL << 16) | 120LL)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: second gripping finger did not roll back first stroke\n");
+        return false;
+    }
+    if (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: second finger DOWN started another stroke\n");
+        return false;
+    }
+    f2.action = InputAction::Move;
+    f2.phys_x = 190.0f;
+    f2.phys_y = 170.0f;
+    f2.time_ms = 3030;
+    dispatcher.dispatch(f2);
+    f1.action = InputAction::Up;
+    f1.time_ms = 3040;
+    dispatcher.dispatch(f1);
+    if (!dispatcher.finger_gesture_active() || dispatcher.has_pressed_pointer() ||
+        wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: gesture emitted moves/release before all fingers lifted\n");
+        return false;
+    }
+    f2.action = InputAction::Up;
+    f2.time_ms = 3050;
+    dispatcher.dispatch(f2);
+    if (dispatcher.finger_gesture_active()) return false;
+    auto fresh = finger_pkt(4, 7, InputAction::Down, 300.0f, 300.0f, 4000);
+    if (!dispatcher.dispatch(fresh).posted || !dispatcher.has_pressed_pointer()) {
+        std::fprintf(stderr, "[WP2.6-H] FAIL: fresh single finger cannot draw after gesture ends\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -975,7 +1156,8 @@ int main() {
     if (!test_stylus_cancel_recovery_and_ring_priority()) fail_mask |= (1u << 4);
     if (!test_menu_capture_not_preempted_by_fresh_down()) fail_mask |= (1u << 5);
     if (!test_windows_ink_default_pointer_pen_channel()) fail_mask |= (1u << 6);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s)\n",
+    if (!test_palm_grip_touch_rollback_before_pen()) fail_mask |= (1u << 7);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
@@ -983,6 +1165,7 @@ int main() {
                 (fail_mask & 8u) ? "FAIL" : "PASS",
                 (fail_mask & 16u) ? "FAIL" : "PASS",
                 (fail_mask & 32u) ? "FAIL" : "PASS",
-                (fail_mask & 64u) ? "FAIL" : "PASS");
+                (fail_mask & 64u) ? "FAIL" : "PASS",
+                (fail_mask & 128u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

@@ -137,6 +137,11 @@ bool StylusInputRouter::process_packet(const NormalizedMotionPacket& pkt) {
 
     // 1. Finger palm-rejection guard (Appendix E.3.1 #1: reject during proximity + 150ms post-hover)
     if (pkt.tool == InputToolType::Finger) {
+        // Never reject the terminal event of a finger that may already own a
+        // synthetic mouse stroke. If pen proximity starts mid-touch, the UP or
+        // CANCEL must reach GuestPointerDispatcher to release that button and
+        // clear the two-finger gesture; Moves remain filtered by proximity.
+        if (pkt.action == InputAction::Up || pkt.action == InputAction::Cancel) return true;
         if (stylus_in_proximity_ || (pkt.time_ms >= last_stylus_ms_ && (pkt.time_ms - last_stylus_ms_) < 150ULL)) {
             return false; // Rejected palm touch
         }
@@ -175,7 +180,9 @@ bool StylusInputRouter::process_packet(const NormalizedMotionPacket& pkt) {
     }
 
     last_stylus_ms_ = pkt.time_ms;
-    if (pkt.action == InputAction::HoverEnter || pkt.action == InputAction::HoverMove) {
+    if (pkt.action == InputAction::HoverEnter || pkt.action == InputAction::HoverMove ||
+        (pkt.action == InputAction::Move && !stylus_down_)) {
+        // Some OEM stylus drivers report proximity motion as plain MOVE.
         stylus_in_proximity_ = true;
     }
     if (pkt.action == InputAction::HoverExit) {

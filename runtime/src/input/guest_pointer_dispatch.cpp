@@ -38,6 +38,10 @@ void GuestPointerDispatcher::reset_for_tests() noexcept {
     pressed_x_ = 0;
     pressed_y_ = 0;
     hover_hwnd_ = 0;
+    active_finger_count_ = 0;
+    finger_gesture_ = false;
+    pressed_is_finger_ = false;
+    pressed_finger_ = {};
     has_last_left_down_ = false;
     last_left_down_hwnd_ = 0;
     last_left_down_ms_ = 0;
@@ -68,6 +72,9 @@ void GuestPointerDispatcher::cancel_active_pointer() noexcept {
     pressed_hwnd_ = 0;
     pressed_x_ = 0;
     pressed_y_ = 0;
+    pressed_is_finger_ = false;
+    pressed_finger_ = {};
+    has_last_left_down_ = false;
     // Android ACTION_CANCEL / FLAG_CANCELED can end the host gesture without
     // its pointer-up ever being dispatched. Queue CAPTURECHANGED instead of
     // synchronously re-entering Guest while the JNI runtime lock is held.
@@ -93,6 +100,10 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
             PointerInputManager::instance().cancel_active(pkt.time_ms, gx, gy);
         }
         cancel_active_pointer();
+        if (pkt.action == InputAction::Cancel) {
+            active_finger_count_ = 0;
+            finger_gesture_ = false;
+        }
         hover_hwnd_ = 0;
         return result;
     }
@@ -103,6 +114,19 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     // driver option selected. This keeps WinTab available for high-precision
     // strokes while Windows Ink works out of the box without switching APIs.
     if (pen_tool) {
+        // A pen entering proximity owns the input stream immediately. Cancel
+        // any finger-emulated mouse stroke before publishing the hover/DOWN
+        // point, otherwise SAI extends the held palm stroke toward the pen.
+        if (active_finger_count_ != 0) {
+            if (pressed_button_ != 0 && pressed_is_finger_) cancel_active_pointer();
+            finger_gesture_ = true;
+            if (pkt.action == InputAction::HoverExit) {
+                // Some firmware swallows finger UP/CANCEL while the built-in
+                // pen is hovering. Do not keep a stale gesture across sessions.
+                active_finger_count_ = 0;
+                finger_gesture_ = false;
+            }
+        }
         const auto pointer = PointerInputManager::instance().dispatch(pkt, gx, gy, scale);
         if (pointer.posted && result.message == 0) {
             result.posted = true;
@@ -158,6 +182,109 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
         return wm.get_window_rect(hwnd, &rect);
     };
 
+    if (pkt.tool == InputToolType::Finger) {
+        const FingerKey key{pkt.device_id, pkt.pointer_id};
+        auto same_key = [](const FingerKey& a, const FingerKey& b) {
+            return a.device_id == b.device_id && a.pointer_id == b.pointer_id;
+        };
+        auto find_finger = [&]() -> size_t {
+            for (size_t i = 0; i < active_finger_count_; ++i) {
+                if (same_key(active_fingers_[i], key)) return i;
+            }
+            return active_finger_count_;
+        };
+        if (pkt.action == InputAction::Down) {
+            if (find_finger() < active_finger_count_) return result; // duplicate DOWN
+            if (active_finger_count_ >= active_fingers_.size()) {
+                finger_gesture_ = true;
+                if (pressed_button_ != 0 && pressed_is_finger_) cancel_active_pointer();
+                return result;
+            }
+            active_fingers_[active_finger_count_++] = key;
+            if (active_finger_count_ >= 2) {
+                // Finger two starts a palm/multi-touch gesture. Roll back the
+                // first finger's live emulated stroke instead of chaining it
+                // into a second stroke or letting it reach a later pen hover.
+                finger_gesture_ = true;
+                if (pressed_button_ != 0 && pressed_is_finger_) cancel_active_pointer();
+                return result;
+            }
+            if (finger_gesture_) return result;
+            if (pressed_button_ != 0) return result; // never cross an active pen/pointer stroke
+            const uint32_t buttons = pkt.android_buttons;
+            const uint32_t button = (buttons & 0x2u) != 0 ? 2u : ((buttons & 0x4u) != 0 ? 3u : 1u);
+            const uint64_t target = wm.hit_test_window(gx, gy);
+            if (target == 0) return result;
+            hover_hwnd_ = 0;
+            post(target, kWmMouseMove, 0ULL);
+            uint32_t down_msg = button_down_msg(button);
+            if (button == 1) {
+                const bool is_dbl = has_last_left_down_ && target == last_left_down_hwnd_ &&
+                    pkt.time_ms >= last_left_down_ms_ &&
+                    (pkt.time_ms - last_left_down_ms_) <= 500u &&
+                    std::abs(gx - last_left_down_x_) <= 4 &&
+                    std::abs(gy - last_left_down_y_) <= 4;
+                if (is_dbl) {
+                    down_msg = kWmLButtonDblClk;
+                    has_last_left_down_ = false;
+                } else {
+                    has_last_left_down_ = true;
+                    last_left_down_hwnd_ = target;
+                    last_left_down_ms_ = static_cast<uint32_t>(pkt.time_ms);
+                    last_left_down_x_ = gx;
+                    last_left_down_y_ = gy;
+                }
+            }
+            if (post(target, down_msg, button_state(button))) {
+                pressed_button_ = button;
+                pressed_hwnd_ = target;
+                pressed_x_ = gx;
+                pressed_y_ = gy;
+                pressed_is_finger_ = true;
+                pressed_finger_ = key;
+            }
+            return result;
+        }
+        if (pkt.action == InputAction::Move) {
+            // A Move for a finger that was never accepted (new palm contact
+            // during pen proximity) must not synthesize or resurrect a stroke.
+            if (find_finger() >= active_finger_count_) return result;
+            if (finger_gesture_ || active_finger_count_ >= 2) return result;
+            if (pressed_button_ != 0 && pressed_is_finger_ &&
+                same_key(pressed_finger_, key) && window_alive(pressed_hwnd_)) {
+                post(pressed_hwnd_, kWmMouseMove, button_state(pressed_button_));
+                pressed_x_ = gx;
+                pressed_y_ = gy;
+            }
+            return result; // no hover/button stroke from suppressed palm movement
+        }
+        if (pkt.action == InputAction::Up) {
+            const size_t index = find_finger();
+            if (index >= active_finger_count_) return result; // stray UP cannot release a pen
+            for (size_t i = index + 1; i < active_finger_count_; ++i) {
+                active_fingers_[i - 1] = active_fingers_[i];
+            }
+            --active_finger_count_;
+            if (finger_gesture_) {
+                if (active_finger_count_ == 0) finger_gesture_ = false;
+                return result;
+            }
+            if (pressed_button_ != 0 && pressed_is_finger_ && same_key(pressed_finger_, key)) {
+                if (window_alive(pressed_hwnd_)) {
+                    post(pressed_hwnd_, button_up_msg(pressed_button_), 0ULL);
+                }
+                pressed_button_ = 0;
+                pressed_hwnd_ = 0;
+                pressed_x_ = 0;
+                pressed_y_ = 0;
+                pressed_is_finger_ = false;
+                pressed_finger_ = {};
+            }
+            return result;
+        }
+        return result;
+    }
+
     if (pkt.action == InputAction::Down) {
         // A fresh DOWN from any source supersedes an unclosed prior gesture.
         // Queue its button-up and release stale capture before hit-testing the
@@ -197,6 +324,8 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
             pressed_hwnd_ = target;
             pressed_x_ = gx;
             pressed_y_ = gy;
+            pressed_is_finger_ = false;
+            pressed_finger_ = {};
         }
         return result;
     }
