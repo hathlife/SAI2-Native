@@ -140,6 +140,16 @@ object RecompNativeBridge {
     external fun nativeGetSai2LifecycleState(): Int
 
     @JvmStatic
+    external fun nativeGetSoftKeyboardRequestGeneration(): Long
+
+    /** Fills left/top/bottom SurfaceView pixels; returns caret-anchor generation (0 if unavailable). */
+    @JvmStatic
+    external fun nativeGetCaretAnchorInfo(values: FloatArray): Long
+
+    @JvmStatic
+    external fun nativeGetImeHostDiagnostics(): String
+
+    @JvmStatic
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
     @JvmStatic
     external fun nativeOnMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float): Boolean

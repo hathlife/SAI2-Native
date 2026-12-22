@@ -1303,6 +1303,54 @@ JNIEXPORT jint JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetSai2Life
     return 3;
 }
 
+JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetSoftKeyboardRequestGeneration(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    return static_cast<jlong>(recomp::input::ImeBridge::instance().host_state().soft_keyboard_generation);
+}
+
+JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetCaretAnchorInfo(
+    JNIEnv* env, jclass /*cls*/, jfloatArray j_values) {
+    if (!j_values || env->GetArrayLength(j_values) < 3) return 0;
+    const auto state = recomp::input::ImeBridge::instance().host_state();
+    if (state.caret_anchor_generation == 0) return 0;
+    const jfloat values[3] = {state.caret_anchor.left_px, state.caret_anchor.top_px,
+                              state.caret_anchor.bottom_px};
+    env->SetFloatArrayRegion(j_values, 0, 3, values);
+    return static_cast<jlong>(state.caret_anchor_generation);
+}
+
+JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeHostDiagnostics(
+    JNIEnv* env, jclass /*cls*/) {
+    const auto state = recomp::input::ImeBridge::instance().host_state();
+    char buf[768];
+    std::snprintf(buf, sizeof(buf),
+                  "caret[create=%llu show=%llu hide=%llu destroy=%llu setpos=%llu visible=%d] "
+                  "soft_keyboard_gen=%llu anchor_gen=%llu anchor=(%.1f,%.1f,%.1f) "
+                  "imm[get=%llu release=%llu assoc=%llu assocEx=%llu setWin=%llu setFont=%llu notify=%llu compStr=%llu] "
+                  "cursor[load=%llu set=%llu lastLoad=%u active=%u changes=%llu]",
+                  static_cast<unsigned long long>(state.create_caret_calls),
+                  static_cast<unsigned long long>(state.show_caret_calls),
+                  static_cast<unsigned long long>(state.hide_caret_calls),
+                  static_cast<unsigned long long>(state.destroy_caret_calls),
+                  static_cast<unsigned long long>(state.set_caret_pos_calls), state.caret_visible ? 1 : 0,
+                  static_cast<unsigned long long>(state.soft_keyboard_generation),
+                  static_cast<unsigned long long>(state.caret_anchor_generation),
+                  state.caret_anchor.left_px, state.caret_anchor.top_px, state.caret_anchor.bottom_px,
+                  static_cast<unsigned long long>(state.imm_get_context_calls),
+                  static_cast<unsigned long long>(state.imm_release_context_calls),
+                  static_cast<unsigned long long>(state.imm_associate_context_calls),
+                  static_cast<unsigned long long>(state.imm_associate_context_ex_calls),
+                  static_cast<unsigned long long>(state.imm_set_composition_window_calls),
+                  static_cast<unsigned long long>(state.imm_set_composition_font_calls),
+                  static_cast<unsigned long long>(state.imm_notify_ime_calls),
+                  static_cast<unsigned long long>(state.imm_get_composition_string_calls),
+                  static_cast<unsigned long long>(state.load_cursor_calls),
+                  static_cast<unsigned long long>(state.set_cursor_calls),
+                  state.last_loaded_cursor, state.active_cursor_id,
+                  static_cast<unsigned long long>(state.cursor_generation));
+    return env->NewStringUTF(buf);
+}
+
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfDiagnostics(
     JNIEnv* env, jclass /*cls*/) {
     auto& s = rt();

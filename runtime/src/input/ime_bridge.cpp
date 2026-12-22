@@ -122,6 +122,80 @@ void ImeBridge::on_delete_surrounding_text(uint64_t focus_hwnd, int32_t before_l
     }
 }
 
+void ImeBridge::on_create_caret(uint64_t hwnd, int32_t /*width*/, int32_t height) {
+    if (hwnd == 0) hwnd = gui::WindowManager::instance().get_focus();
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.create_caret_calls;
+    host_state_.caret_visible = false;
+    caret_hwnd_ = hwnd;
+    caret_height_ = std::clamp(height, 1, 256);
+    // Entering text editing creates (or recreates) the Win32 caret. This is a
+    // host-side signal only; Android's InputMethodManager is driven later by
+    // the Kotlin Activity on its own UI thread.
+    ++host_state_.soft_keyboard_generation;
+}
+
+void ImeBridge::on_show_caret(uint64_t hwnd) {
+    if (hwnd == 0) hwnd = gui::WindowManager::instance().get_focus();
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.show_caret_calls;
+    const bool was_visible = host_state_.caret_visible;
+    host_state_.caret_visible = true;
+    if (hwnd != 0) caret_hwnd_ = hwnd;
+    if (!was_visible) ++host_state_.soft_keyboard_generation;
+}
+
+void ImeBridge::on_hide_caret(uint64_t /*hwnd*/) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.hide_caret_calls;
+    host_state_.caret_visible = false;
+}
+
+void ImeBridge::on_destroy_caret() {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.destroy_caret_calls;
+    host_state_.caret_visible = false;
+    caret_hwnd_ = 0;
+    // Do not leave Android's CursorAnchorInfo pinned to a destroyed control.
+    host_state_.caret_anchor = CaretAnchorPx{};
+    ++host_state_.caret_anchor_generation;
+}
+
+ImeHostState ImeBridge::host_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return host_state_;
+}
+
+void ImeBridge::note_imm_call(uint32_t which) {
+    std::lock_guard<std::mutex> lk(mu_);
+    switch (which) {
+    case 0: ++host_state_.imm_get_context_calls; break;
+    case 1: ++host_state_.imm_release_context_calls; break;
+    case 2: ++host_state_.imm_associate_context_calls; break;
+    case 3: ++host_state_.imm_associate_context_ex_calls; break;
+    case 4: ++host_state_.imm_set_composition_window_calls; break;
+    case 5: ++host_state_.imm_set_composition_font_calls; break;
+    case 6: ++host_state_.imm_notify_ime_calls; break;
+    case 7: ++host_state_.imm_get_composition_string_calls; break;
+    default: break;
+    }
+}
+
+void ImeBridge::on_load_cursor(uint32_t cursor_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.load_cursor_calls;
+    host_state_.last_loaded_cursor = cursor_id;
+}
+
+void ImeBridge::on_set_cursor(uint32_t cursor_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++host_state_.set_cursor_calls;
+    if (host_state_.active_cursor_id != cursor_id) {
+        host_state_.active_cursor_id = cursor_id;
+        ++host_state_.cursor_generation;
+    }
+}
+
 int32_t ImeBridge::imm_get_composition_string_w(uint32_t index, void* out_buf, uint32_t buf_len_bytes) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (index == kGcsCursorPos) {
@@ -164,6 +238,13 @@ void ImeBridge::set_caret_anchor_callback(CaretAnchorCallback cb) {
 }
 
 void ImeBridge::set_caret_pos(uint64_t hwnd, int32_t logical_x, int32_t logical_y, int32_t logical_h) {
+    if (hwnd == 0) hwnd = gui::WindowManager::instance().get_focus();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (hwnd == 0) hwnd = caret_hwnd_;
+        if (logical_h <= 0) logical_h = caret_height_;
+    }
+    if (hwnd == 0) return;
     gui::WinRect win_rc{};
     gui::WindowManager::instance().get_window_rect(hwnd, &win_rc);
     const float dpi = gui::WindowManager::instance().dpi_scale();
@@ -175,6 +256,9 @@ void ImeBridge::set_caret_pos(uint64_t hwnd, int32_t logical_x, int32_t logical_
     CaretAnchorCallback cb;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        ++host_state_.set_caret_pos_calls;
+        host_state_.caret_anchor = anchor;
+        ++host_state_.caret_anchor_generation;
         cb = caret_cb_;
     }
     if (cb) cb(anchor);
@@ -325,6 +409,9 @@ void ImeBridge::reset_for_tests() {
     comp_utf16_.clear();
     result_utf16_.clear();
     cursor_pos_ = 0;
+    host_state_ = ImeHostState{};
+    caret_hwnd_ = 0;
+    caret_height_ = 18;
     key_state_.fill(0);
     caret_cb_ = nullptr;
     touch_mode_.store(TouchMode::DirectTouch, std::memory_order_release);

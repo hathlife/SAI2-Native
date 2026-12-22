@@ -1,6 +1,7 @@
 package com.recomp.host
 
 import android.content.Context
+import android.graphics.Matrix
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
@@ -67,6 +68,9 @@ class Win32InputConnection(
         val imm = hostView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         val info = CursorAnchorInfo.Builder()
+            // Positional marker fields require an explicit local-to-screen
+            // matrix; ours are already host-view physical pixels.
+            .setMatrix(Matrix())
             .setInsertionMarkerLocation(leftPx, topPx, bottomPx, bottomPx, CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION)
             .build()
         imm.updateCursorAnchorInfo(hostView, info)

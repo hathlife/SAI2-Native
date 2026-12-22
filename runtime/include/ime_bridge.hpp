@@ -38,6 +38,31 @@ struct CaretAnchorPx {
 
 using CaretAnchorCallback = std::function<void(const CaretAnchorPx&)>;
 
+struct ImeHostState {
+    uint64_t create_caret_calls = 0;
+    uint64_t show_caret_calls = 0;
+    uint64_t hide_caret_calls = 0;
+    uint64_t destroy_caret_calls = 0;
+    uint64_t set_caret_pos_calls = 0;
+    uint64_t soft_keyboard_generation = 0;
+    uint64_t caret_anchor_generation = 0;
+    uint64_t imm_get_context_calls = 0;
+    uint64_t imm_release_context_calls = 0;
+    uint64_t imm_associate_context_calls = 0;
+    uint64_t imm_associate_context_ex_calls = 0;
+    uint64_t imm_set_composition_window_calls = 0;
+    uint64_t imm_set_composition_font_calls = 0;
+    uint64_t imm_notify_ime_calls = 0;
+    uint64_t imm_get_composition_string_calls = 0;
+    uint64_t load_cursor_calls = 0;
+    uint64_t set_cursor_calls = 0;
+    uint64_t cursor_generation = 0;
+    uint32_t last_loaded_cursor = 0;
+    uint32_t active_cursor_id = 0;
+    CaretAnchorPx caret_anchor{};
+    bool caret_visible = false;
+};
+
 // Thread-safe IME shadow composition state machine + 256B keyboard state + mouse/touch router (WP2.4 / B.3).
 class ImeBridge {
 public:
@@ -60,6 +85,15 @@ public:
     // ---- Caret anchor -> Android CursorAnchorInfo (B.3.2 #3) ----
     void set_caret_anchor_callback(CaretAnchorCallback cb);
     void set_caret_pos(uint64_t hwnd, int32_t logical_x, int32_t logical_y, int32_t logical_h = 18);
+    // Win32 caret lifecycle is the host-visible signal that SAI is entering text editing.
+    void on_create_caret(uint64_t hwnd, int32_t width, int32_t height);
+    void on_show_caret(uint64_t hwnd);
+    void on_hide_caret(uint64_t hwnd);
+    void on_destroy_caret();
+    void note_imm_call(uint32_t which);
+    void on_load_cursor(uint32_t cursor_id);
+    void on_set_cursor(uint32_t cursor_id);
+    ImeHostState host_state() const;
 
     // ---- 256-byte keyboard state & XT scancode lParam synthesis (B.3.3) ----
     void on_key_event(uint64_t focus_hwnd, uint32_t vk, uint8_t xt_scancode, bool is_down,
@@ -103,6 +137,10 @@ private:
     uint32_t last_lbtn_down_ms_ = 0;
     int32_t last_lbtn_x_ = -9999;
     int32_t last_lbtn_y_ = -9999;
+
+    ImeHostState host_state_{};
+    uint64_t caret_hwnd_ = 0;
+    int32_t caret_height_ = 18;
 };
 
 void on_ime_commit_utf16(uint32_t target_tid, uint64_t hwnd, const char16_t* text, size_t len);

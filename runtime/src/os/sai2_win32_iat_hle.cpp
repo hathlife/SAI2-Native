@@ -2932,10 +2932,31 @@ void u32_IsWindowEnabled(CPUContext* c) {
     note_api(1, "user32!IsWindowEnabled");
     c->gpr[0] = recomp::gui::WindowManager::instance().is_window_enabled(a1(c)) ? 1ULL : 0ULL;
 }
+void u32_CreateCaret(CPUContext* c) {
+    note_api(1, "user32!CreateCaret");
+    recomp::input::ImeBridge::instance().on_create_caret(
+        a1(c), static_cast<int32_t>(a3(c)), static_cast<int32_t>(a4(c)));
+    c->gpr[0] = 1ULL;
+}
+void u32_DestroyCaret(CPUContext* c) {
+    note_api(1, "user32!DestroyCaret");
+    recomp::input::ImeBridge::instance().on_destroy_caret();
+    c->gpr[0] = 1ULL;
+}
+void u32_ShowCaret(CPUContext* c) {
+    note_api(1, "user32!ShowCaret");
+    recomp::input::ImeBridge::instance().on_show_caret(a1(c));
+    c->gpr[0] = 1ULL;
+}
+void u32_HideCaret(CPUContext* c) {
+    note_api(1, "user32!HideCaret");
+    recomp::input::ImeBridge::instance().on_hide_caret(a1(c));
+    c->gpr[0] = 1ULL;
+}
 void u32_SetCaretPos(CPUContext* c) {
     note_api(1, "user32!SetCaretPos");
     recomp::input::ImeBridge::instance().set_caret_pos(
-        recomp::gui::WindowManager::instance().get_focus(), static_cast<int32_t>(a1(c)), static_cast<int32_t>(a2(c)));
+        0, static_cast<int32_t>(a1(c)), static_cast<int32_t>(a2(c)), -1);
     c->gpr[0] = 1ULL;
 }
 void u32_GetKeyState(CPUContext* c) {
@@ -3424,6 +3445,20 @@ void u32_MessageBoxW(CPUContext* c) {
     c->gpr[0] = 1ULL; // IDOK
 }
 void u32_LoadCursorOrIcon(CPUContext* c) { note_api(1, "user32!LoadCursor/IconW"); c->gpr[0] = 0x36000001ULL; }
+void u32_LoadCursorW(CPUContext* c) {
+    note_api(1, "user32!LoadCursorW");
+    const uint32_t id = static_cast<uint32_t>(a2(c)) & 0xFFFFu;
+    recomp::input::ImeBridge::instance().on_load_cursor(id);
+    c->gpr[0] = 0x36000000ULL | id;
+}
+void u32_SetCursor(CPUContext* c) {
+    note_api(1, "user32!SetCursor");
+    const uint64_t handle = a1(c);
+    const uint32_t id = (handle & 0xFFFF0000ULL) == 0x36000000ULL
+        ? static_cast<uint32_t>(handle & 0xFFFFu) : 0u;
+    recomp::input::ImeBridge::instance().on_set_cursor(id);
+    c->gpr[0] = handle;
+}
 void u32_GetWindowTextW(CPUContext* c) {
     note_api(1, "user32!GetWindowTextW");
     const uint64_t hwnd = a1(c);
@@ -4024,11 +4059,46 @@ void ole_StringFromIID(CPUContext* c) {
     c->gpr[0] = 0x8007000EULL; // E_OUTOFMEMORY
 }
 
-void imm_ImmGetContext(CPUContext* c) { note_api(3, "imm32!ImmGetContext"); c->gpr[0] = a1(c) ? (0x38000000ULL | (a1(c) & 0xFFFFULL)) : 0ULL; }
+void imm_ImmGetContext(CPUContext* c) {
+    note_api(3, "imm32!ImmGetContext");
+    recomp::input::ImeBridge::instance().note_imm_call(0);
+    c->gpr[0] = a1(c) ? (0x38000000ULL | (a1(c) & 0xFFFFULL)) : 0ULL;
+}
 void imm_ImmGetCompositionStringW(CPUContext* c) {
     note_api(3, "imm32!ImmGetCompositionStringW");
+    recomp::input::ImeBridge::instance().note_imm_call(7);
     c->gpr[0] = static_cast<uint64_t>(static_cast<int64_t>(recomp::input::ImeBridge::instance().imm_get_composition_string_w(
         static_cast<uint32_t>(a2(c)), ptr_of<void>(a3(c)), static_cast<uint32_t>(a4(c)))));
+}
+void imm_ImmReleaseContext(CPUContext* c) {
+    note_api(3, "imm32!ImmReleaseContext");
+    recomp::input::ImeBridge::instance().note_imm_call(1);
+    c->gpr[0] = 1ULL;
+}
+void imm_ImmAssociateContext(CPUContext* c) {
+    note_api(3, "imm32!ImmAssociateContext");
+    recomp::input::ImeBridge::instance().note_imm_call(2);
+    c->gpr[0] = a1(c) ? (0x38000000ULL | (a1(c) & 0xFFFFULL)) : 0ULL;
+}
+void imm_ImmAssociateContextEx(CPUContext* c) {
+    note_api(3, "imm32!ImmAssociateContextEx");
+    recomp::input::ImeBridge::instance().note_imm_call(3);
+    c->gpr[0] = 1ULL;
+}
+void imm_ImmSetCompositionWindow(CPUContext* c) {
+    note_api(3, "imm32!ImmSetCompositionWindow");
+    recomp::input::ImeBridge::instance().note_imm_call(4);
+    c->gpr[0] = 1ULL;
+}
+void imm_ImmSetCompositionFontW(CPUContext* c) {
+    note_api(3, "imm32!ImmSetCompositionFontW");
+    recomp::input::ImeBridge::instance().note_imm_call(5);
+    c->gpr[0] = 1ULL;
+}
+void imm_ImmNotifyIME(CPUContext* c) {
+    note_api(3, "imm32!ImmNotifyIME");
+    recomp::input::ImeBridge::instance().note_imm_call(6);
+    c->gpr[0] = 1ULL;
 }
 void imm_ret_one(CPUContext* c) { note_api(3, "imm32!stub_true"); c->gpr[0] = 1ULL; }
 
@@ -5040,20 +5110,20 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "SetCapture", &u32_SetCapture);
         reg("user32.dll", "GetCapture", &u32_GetCapture);
         reg("user32.dll", "ReleaseCapture", &u32_ReleaseCapture);
-        reg("user32.dll", "CreateCaret", &u32_ret_one);
-        reg("user32.dll", "DestroyCaret", &u32_ret_one);
-        reg("user32.dll", "ShowCaret", &u32_ret_one);
-        reg("user32.dll", "HideCaret", &u32_ret_one);
+    reg("user32.dll", "CreateCaret", &u32_CreateCaret);
+    reg("user32.dll", "DestroyCaret", &u32_DestroyCaret);
+    reg("user32.dll", "ShowCaret", &u32_ShowCaret);
+    reg("user32.dll", "HideCaret", &u32_HideCaret);
         reg("user32.dll", "SetCaretPos", &u32_SetCaretPos);
 
         reg("user32.dll", "GetKeyState", &u32_GetKeyState);
         reg("user32.dll", "GetAsyncKeyState", &u32_GetKeyState);
         reg("user32.dll", "GetCursorPos", &u32_GetCursorPos);
-        reg("user32.dll", "SetCursor", &u32_LoadCursorOrIcon);
+        reg("user32.dll", "SetCursor", &u32_SetCursor);
         reg("user32.dll", "ClipCursor", &u32_ret_one);
     reg("user32.dll", "WindowFromPoint", &u32_WindowFromPoint);
     reg("user32.dll", "ChildWindowFromPointEx", &u32_ChildWindowFromPointEx);
-        reg("user32.dll", "LoadCursorW", &u32_LoadCursorOrIcon);
+        reg("user32.dll", "LoadCursorW", &u32_LoadCursorW);
         reg("user32.dll", "LoadIconW", &u32_LoadCursorOrIcon);
         reg("user32.dll", "GetKeyboardLayoutNameW", &u32_GetKeyboardLayoutNameW);
         reg("user32.dll", "SendInput", &u32_ret_one);
@@ -5172,13 +5242,13 @@ void register_sai2_win32_iat_hle() {
         // ---- 7. IMM32.dll (all 8 imports) ----
         mm.register_hle_module("imm32.dll");
         reg("imm32.dll", "ImmGetContext", &imm_ImmGetContext);
-        reg("imm32.dll", "ImmReleaseContext", &imm_ret_one);
-        reg("imm32.dll", "ImmAssociateContext", &imm_ImmGetContext);
-        reg("imm32.dll", "ImmAssociateContextEx", &imm_ret_one);
-        reg("imm32.dll", "ImmGetCompositionStringW", &imm_ImmGetCompositionStringW);
-        reg("imm32.dll", "ImmSetCompositionWindow", &imm_ret_one);
-        reg("imm32.dll", "ImmSetCompositionFontW", &imm_ret_one);
-        reg("imm32.dll", "ImmNotifyIME", &imm_ret_one);
+    reg("imm32.dll", "ImmReleaseContext", &imm_ImmReleaseContext);
+    reg("imm32.dll", "ImmAssociateContext", &imm_ImmAssociateContext);
+    reg("imm32.dll", "ImmAssociateContextEx", &imm_ImmAssociateContextEx);
+    reg("imm32.dll", "ImmGetCompositionStringW", &imm_ImmGetCompositionStringW);
+    reg("imm32.dll", "ImmSetCompositionWindow", &imm_ImmSetCompositionWindow);
+    reg("imm32.dll", "ImmSetCompositionFontW", &imm_ImmSetCompositionFontW);
+    reg("imm32.dll", "ImmNotifyIME", &imm_ImmNotifyIME);
 
         // ---- 8. COMCTL32.dll (2), SHLWAPI.dll (3), mscms.dll (1), RPCRT4.dll (1) ----
         mm.register_hle_module("comctl32.dll");

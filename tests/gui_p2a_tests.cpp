@@ -1717,6 +1717,25 @@ bool run() {
     ime.set_caret_anchor_callback([&](const CaretAnchorPx& a) { got_anchor = a; });
     ime.set_caret_pos(hwnd, 20, 30, 18);
     ok &= (got_anchor.left_px == 240.0f && got_anchor.top_px == 160.0f && got_anchor.bottom_px == 196.0f);
+    // Win32 caret activation is the non-blocking host signal for requesting
+    // the Android soft keyboard when SAI enters its text editing mode.
+    const uint64_t anchor_generation = ime.host_state().caret_anchor_generation;
+    const uint64_t request_before = ime.host_state().soft_keyboard_generation;
+    ime.on_create_caret(hwnd, 1, 20);
+    ime.on_show_caret(hwnd);
+    const auto caret_active = ime.host_state();
+    ime.on_hide_caret(hwnd);
+    const auto caret_hidden = ime.host_state();
+    ime.on_show_caret(hwnd);
+    const auto caret_shown_again = ime.host_state();
+    ime.on_destroy_caret();
+    const auto caret_destroyed = ime.host_state();
+    ok &= (anchor_generation == 1 && caret_active.create_caret_calls == 1 &&
+           caret_active.show_caret_calls == 1 && caret_active.caret_visible &&
+           caret_active.soft_keyboard_generation == request_before + 2 &&
+           !caret_hidden.caret_visible &&
+           caret_shown_again.soft_keyboard_generation == request_before + 3 &&
+           caret_destroyed.destroy_caret_calls == 1 && !caret_destroyed.caret_visible);
 
     // 5. 256B keyboard state + mouse wheel (120) + double-click + virtual touchpad
     ime.on_key_event(hwnd, kVkControl, 0x1Du, true, true);
@@ -1739,9 +1758,11 @@ bool run() {
     ime.on_touch_event(false, false, 0.0f, 0.0f, 40.0f, 30.0f, 250u);
     ok &= (ime.touch_mode() == TouchMode::VirtualTouchpad);
 
-    std::printf("[WP2.4-IME] comp_bytes=%d chars_len=%zu wheel=%d dblclk=%d caret=(%.0f,%.0f) ok=%s\n",
+    std::printf("[WP2.4-IME] comp_bytes=%d chars_len=%zu wheel=%d dblclk=%d caret=(%.0f,%.0f) caret_hook=%s ok=%s\n",
                 comp_bytes, g_received_chars.size(), g_last_wheel_delta, g_got_dblclk ? 1 : 0,
-                got_anchor.left_px, got_anchor.top_px, ok ? "true" : "false");
+                got_anchor.left_px, got_anchor.top_px,
+                caret_shown_again.soft_keyboard_generation == request_before + 3 ? "true" : "false",
+                ok ? "true" : "false");
     return ok;
 }
 
