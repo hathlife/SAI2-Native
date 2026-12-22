@@ -19,6 +19,8 @@ struct SystemFontEntry {
     std::string file_path;
     std::string file_name;
     std::string locale;         // BCP-47 tag from AFont_getLocale (e.g. "zh-Hans", "zh-Hant", "ja")
+    std::string family_name;    // real SFNT family from FreeType, exposed through EnumFontFamiliesExW
+    std::string style_name;     // real SFNT style (e.g. Regular, Bold Italic)
     uint32_t collection_index = 0; // TTC subfont index from AFont_getCollectionIndex!
     int32_t weight = 400;
     bool italic = false;
@@ -99,6 +101,7 @@ public:
                          std::vector<RasterizedGlyph>* out_glyphs) const;
 
     size_t discovered_font_count() const;
+    std::vector<SystemFontEntry> snapshot_system_fonts() const;
     std::vector<VirtualRegFontEntry> snapshot_virtual_registry_fonts() const;
 
     // Exposed for tests to inject synthetic font descriptors on non-Android hosts

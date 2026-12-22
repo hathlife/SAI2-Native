@@ -1510,6 +1510,7 @@ bool test_wp23_fonts() {
     auto& fr = FontRegistry::instance();
     const size_t n_fonts = fr.scan_system_fonts();
     const auto reg_fonts = fr.snapshot_virtual_registry_fonts();
+    const auto font_snapshot = fr.snapshot_system_fonts();
 
     bool ok = true;
 #if defined(__ANDROID__) && __ANDROID_API__ >= 29
@@ -1603,6 +1604,21 @@ bool test_wp23_fonts() {
     int32_t dx_cx = 0, dx_cy = 0;
     ok &= fr.measure_utf16("Tahoma", 16, 400, false, u"ABCD", 4, custom_dx, &dx_cx, &dx_cy);
     ok &= (dx_cx == 52 && dx_cy == 16);
+    // EnumFontFamiliesExW needs the real SFNT family, not a file basename.
+    // Actual Android families must also resolve back to their selected face.
+    size_t named_faces = 0;
+    bool has_roboto_family = false;
+    bool has_noto_cjk_family = false;
+    for (const auto& face : font_snapshot) {
+        if (!face.family_name.empty() && !face.style_name.empty()) ++named_faces;
+        if (face.family_name == "Roboto") has_roboto_family = true;
+        if (face.family_name.find("Noto Sans CJK") != std::string::npos) has_noto_cjk_family = true;
+    }
+    const auto roboto_chain = fr.resolve_family("Roboto", 400, false);
+    const bool named_faces_ok = n_fonts > 10 && named_faces == n_fonts && has_roboto_family &&
+                                has_noto_cjk_family && !roboto_chain.faces.empty() &&
+                                roboto_chain.faces[0].family_name == "Roboto";
+    ok &= named_faces_ok;
 
     std::printf("[WP2.3-FONTS] system_fonts=%zu vreg=%zu cn=(%s#%u) tw=(%s#%u) ja=(%s#%u) sfnt_magic=0x%08x cmap=%u ok=%s\n",
                 n_fonts, reg_fonts.size(),
@@ -1610,6 +1626,9 @@ bool test_wp23_fonts() {
                 tahoma_tw.faces[0].file_name.c_str(), tahoma_tw.faces[0].collection_index,
                 tahoma_ja.faces[0].file_name.c_str(), tahoma_ja.faces[0].collection_index,
                 sfnt_magic, cmap_sz, ok ? "true" : "false");
+    std::printf("[WP2.3-FAMILY] sfnt_named=%zu roboto=%s noto_cjk=%s roundtrip=%s ok=%s\n",
+                named_faces, has_roboto_family ? "true" : "false", has_noto_cjk_family ? "true" : "false",
+                roboto_chain.faces[0].family_name.c_str(), named_faces_ok ? "true" : "false");
     std::printf("[WP2.3-SHAPE] freetype_harfbuzz=%s iiii=%d WWWW=%d cells=%zu ok=%s\n",
                 proportional_shape ? "PROPORTIONAL" : "FALLBACK", narrow_cx, wide_cx,
                 shaped_advances.size(), proportional_shape ? "true" : "false");

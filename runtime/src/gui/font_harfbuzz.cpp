@@ -299,6 +299,10 @@ size_t FontRegistry::scan_system_fonts() {
     virtual_reg_fonts_.clear();
 
 #if defined(__ANDROID__) && __ANDROID_API__ >= 29
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    FT_Library name_library = nullptr;
+    if (FT_Init_FreeType(&name_library) != 0) name_library = nullptr;
+#endif
     ASystemFontIterator* iter = ASystemFontIterator_open();
     if (iter) {
         while (AFont* font = ASystemFontIterator_next(iter)) {
@@ -315,6 +319,26 @@ size_t FontRegistry::scan_system_fonts() {
                 e.is_mono = contains_icase(e.file_name, "mono");
                 e.is_serif = contains_icase(e.file_name, "serif");
                 e.is_emoji = contains_icase(e.file_name, "emoji");
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+                if (name_library) {
+                    FT_Face named_face = nullptr;
+                    if (FT_New_Face(name_library, e.file_path.c_str(),
+                                    static_cast<FT_Long>(e.collection_index), &named_face) == 0 &&
+                        named_face) {
+                        if (named_face->family_name) e.family_name = named_face->family_name;
+                        if (named_face->style_name) e.style_name = named_face->style_name;
+                        e.is_mono = e.is_mono || (named_face->face_flags & FT_FACE_FLAG_FIXED_WIDTH) != 0;
+                        FT_Done_Face(named_face);
+                    }
+                }
+#endif
+                if (e.family_name.empty()) {
+                    // Keep synthetic/non-FreeType entries enumerable.
+                    e.family_name = e.file_name;
+                    const size_t dot = e.family_name.find_last_of('.');
+                    if (dot != std::string::npos) e.family_name.resize(dot);
+                }
+                if (e.style_name.empty()) e.style_name = e.italic ? "Italic" : "Regular";
                 fonts_.push_back(e);
 
                 // Synchronize into virtual HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts (B.2.4.1 #3)
@@ -333,6 +357,9 @@ size_t FontRegistry::scan_system_fonts() {
         }
         ASystemFontIterator_close(iter);
     }
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    if (name_library) FT_Done_FreeType(name_library);
+#endif
 #endif
     scanned_ = true;
     return fonts_.size();
@@ -350,6 +377,11 @@ void FontRegistry::register_synthetic_font_for_test(const SystemFontEntry& entry
 size_t FontRegistry::discovered_font_count() const {
     std::lock_guard<std::mutex> lk(mu_);
     return fonts_.size();
+}
+
+std::vector<SystemFontEntry> FontRegistry::snapshot_system_fonts() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return fonts_;
 }
 
 std::vector<VirtualRegFontEntry> FontRegistry::snapshot_virtual_registry_fonts() const {
@@ -434,6 +466,28 @@ ResolvedFontChain FontRegistry::resolve_family(const std::string& win_family, in
     const std::string active_cjk_prefix = locale_prefix_for(active_locale_);
     const SystemFontEntry* active_cjk =
         (active_cjk_prefix == "ja") ? ja : (active_cjk_prefix == "zh-hant" ? zh_hant : zh_hans);
+
+    // Enumerated Android families must resolve back to the face the user
+    // picked, not to the generic locale fallback used for unknown Windows
+    // aliases. Prefer the closest real SFNT style of that exact family.
+    const SystemFontEntry* exact_family = nullptr;
+    int32_t exact_score = -100000;
+    for (const auto& f : fonts_) {
+        if (f.is_emoji || to_lower_ascii(f.family_name) != fam) continue;
+        int32_t score = 10000 - std::abs(f.weight - weight) / 10;
+        if (f.italic == italic) score += 100;
+        if (score > exact_score) {
+            exact_score = score;
+            exact_family = &f;
+        }
+    }
+    if (exact_family) {
+        push_unique(exact_family);
+        if (!exact_family->is_mono) push_unique(latin);
+        push_unique(active_cjk);
+        push_unique(emoji);
+        return chain;
+    }
 
     // Exact Appendix B.2.4.1 alias & locale-aware fallback rules
     if (fam == "meiryo ui" || fam == "meiryo" || fam == "ms ui gothic" || fam == "ms gothic" || fam == "yu gothic") {

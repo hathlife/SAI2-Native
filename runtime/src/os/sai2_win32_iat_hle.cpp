@@ -3568,7 +3568,190 @@ void gdi_CreateFontIndirectW(CPUContext* c) {
     const auto* face = reinterpret_cast<const char16_t*>(lf + 28);
     c->gpr[0] = recomp::gui::GdiManager::instance().create_font_w(height, weight, italic, face);
 }
-void gdi_EnumFontFamiliesExW(CPUContext* c) { note_api(2, "gdi32!EnumFontFamiliesExW"); c->gpr[0] = 1ULL; }
+void gdi_EnumFontFamiliesExW(CPUContext* c) {
+    note_api(2, "gdi32!EnumFontFamiliesExW");
+    const auto* requested_lf = ptr_of<const uint8_t>(a2(c));
+    const uint64_t callback = a3(c);
+    const uint64_t callback_lparam = a4(c);
+    if (!callback) { c->gpr[0] = 0; return; }
+    int32_t requested_height = 16;
+    std::string requested_family;
+    if (requested_lf) {
+        std::memcpy(&requested_height, requested_lf, sizeof(requested_height));
+        const auto* requested_name = reinterpret_cast<const char16_t*>(requested_lf + 28);
+        const auto requested_name16 = recomp::io::utf16_to_utf8(requested_name);
+        requested_family = requested_name16;
+    }
+    auto lower_ascii = [](std::string value) {
+        for (char& ch : value) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return value;
+    };
+    const std::string wanted = lower_ascii(requested_family);
+    struct EnumFace {
+        std::string family;
+        std::string style;
+        int32_t weight = 400;
+        bool italic = false;
+        bool mono = false;
+        bool serif = false;
+        uint8_t charset = 1u; // DEFAULT_CHARSET
+    };
+    auto charset_for_locale = [](const std::string& locale) -> uint8_t {
+        std::string loc = locale;
+        for (char& ch : loc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (loc.rfind("zh-hans", 0) == 0 || loc.rfind("zh-cn", 0) == 0) return 134u; // GB2312_CHARSET
+        if (loc.rfind("zh-hant", 0) == 0 || loc.rfind("zh-tw", 0) == 0 || loc.rfind("zh-hk", 0) == 0) return 136u;
+        if (loc.rfind("ja", 0) == 0) return 128u; // SHIFTJIS_CHARSET
+        if (loc.rfind("ko", 0) == 0) return 129u; // HANGEUL_CHARSET
+        return 1u;
+    };
+    auto push_unique = [](std::vector<EnumFace>& result, const EnumFace& face) {
+        const std::string key = face.family + "\x1f" + face.style + "\x1f" + std::to_string(face.weight);
+        for (const auto& existing : result) {
+            if (existing.family + "\x1f" + existing.style + "\x1f" + std::to_string(existing.weight) == key) return;
+        }
+        result.push_back(face);
+    };
+    std::vector<EnumFace> faces;
+    // Windows-compatible family names implemented by FontRegistry's real
+    // Android alias chains. Keeping these visible preserves existing SAI
+    // settings (Tahoma default, Microsoft YaHei/Meiryo UI locale choices).
+    auto& registry = recomp::gui::FontRegistry::instance();
+    const char* active_locale = recomp::gui::default_bcp47_for_locale(registry.active_locale());
+    struct AliasFace { const char* family; const char* locale; bool mono; };
+    const AliasFace aliases[] = {
+        {"Tahoma", active_locale, false}, {"Segoe UI", "en-US", false}, {"Arial", "en-US", false},
+        {"Microsoft YaHei", "zh-Hans-CN", false}, {"SimSun", "zh-Hans-CN", false},
+        {"SimHei", "zh-Hans-CN", false}, {"Microsoft JhengHei", "zh-Hant-TW", false},
+        {"MingLiU", "zh-Hant-TW", false}, {"PMingLiU", "zh-Hant-TW", false},
+        {"Meiryo UI", "ja-JP", false}, {"Meiryo", "ja-JP", false}, {"MS Gothic", "ja-JP", false},
+        {"MS UI Gothic", "ja-JP", false}, {"Yu Gothic", "ja-JP", false},
+        {"Consolas", "en-US", true}, {"Courier New", "en-US", true}, {"Lucida Console", "en-US", true},
+    };
+    for (const auto& alias : aliases) {
+        EnumFace face{};
+        face.family = alias.family;
+        face.style = "Regular";
+        face.mono = alias.mono;
+        face.charset = charset_for_locale(alias.locale);
+        push_unique(faces, face);
+    }
+    // Real Android families discovered through ASystemFontIterator and named
+    // by their SFNT face. The font picker expects one logical entry per
+    // family. Android exposes every Noto script fallback as a separate
+    // family, so retain broad Latin/CJK families and the device's other
+    // selectable typefaces instead of flooding the list with script fallbacks
+    // (doing so also overflows SAI's fixed picker capacity).
+    std::vector<EnumFace> actual;
+    for (const auto& font : registry.snapshot_system_fonts()) {
+        if (font.is_emoji || font.family_name.empty()) continue;
+        const std::string family_lower = lower_ascii(font.family_name);
+        const bool noto_script_fallback = family_lower.rfind("noto ", 0) == 0 &&
+            family_lower.find("cjk") == std::string::npos && family_lower != "noto sans" &&
+            family_lower != "noto serif" && family_lower.rfind("noto sans mono", 0) != 0;
+        if (noto_script_fallback) continue;
+        EnumFace face{};
+        face.family = font.family_name;
+        face.style = font.style_name.empty() ? "Regular" : font.style_name;
+        face.weight = font.weight;
+        face.italic = font.italic;
+        face.mono = font.is_mono;
+        face.serif = font.is_serif;
+        face.charset = charset_for_locale(font.locale);
+        actual.push_back(face);
+    }
+    auto style_rank = [&](const EnumFace& face) {
+        return std::abs(face.weight - 400) + (face.italic ? 10000 : 0) +
+               (lower_ascii(face.style) == "regular" ? 0 : 100);
+    };
+    std::stable_sort(actual.begin(), actual.end(), [&](const EnumFace& a, const EnumFace& b) {
+        const std::string al = lower_ascii(a.family), bl = lower_ascii(b.family);
+        if (al != bl) return al < bl;
+        return style_rank(a) < style_rank(b);
+    });
+    std::vector<std::string> emitted_families;
+    for (const auto& face : faces) emitted_families.push_back(lower_ascii(face.family));
+    for (const auto& face : actual) {
+        const std::string family_lower = lower_ascii(face.family);
+        if (std::find(emitted_families.begin(), emitted_families.end(), family_lower) != emitted_families.end()) continue;
+        emitted_families.push_back(family_lower);
+        if (wanted.empty() || family_lower == wanted) push_unique(faces, face);
+    }
+    std::stable_sort(faces.begin(), faces.end(), [&](const EnumFace& a, const EnumFace& b) {
+        const std::string al = lower_ascii(a.family), bl = lower_ascii(b.family);
+        if (al != bl) return al < bl;
+        if (a.weight != b.weight) return a.weight < b.weight;
+        return lower_ascii(a.style) < lower_ascii(b.style);
+    });
+    uint8_t* elf = static_cast<uint8_t*>(recomp::mem::hle_calloc(1, 400));
+    uint8_t* tm = static_cast<uint8_t*>(recomp::mem::hle_calloc(1, 160));
+    if (!elf || !tm) {
+        if (elf) recomp::mem::hle_free(elf);
+        if (tm) recomp::mem::hle_free(tm);
+        c->gpr[0] = 0;
+        return;
+    }
+    auto write_wstring = [](uint8_t* dst, size_t capacity_chars, const std::string& text) {
+        std::memset(dst, 0, capacity_chars * sizeof(char16_t));
+        const std::u16string wide = recomp::io::utf8_to_utf16(text);
+        const size_t n = std::min(wide.size(), capacity_chars - 1);
+        std::memcpy(dst, wide.data(), n * sizeof(char16_t));
+    };
+    auto write_u16 = [](uint8_t* dst, size_t offset, uint16_t value) {
+        std::memcpy(dst + offset, &value, sizeof(value));
+    };
+    auto write_u32 = [](uint8_t* dst, size_t offset, uint32_t value) {
+        std::memcpy(dst + offset, &value, sizeof(value));
+    };
+    uint64_t enum_result = 1;
+    for (const auto& face : faces) {
+        if (!wanted.empty() && lower_ascii(face.family) != wanted) continue;
+        std::memset(elf, 0, 400);
+        std::memset(tm, 0, 160);
+        const int32_t h = std::max(1, std::abs(requested_height));
+        write_u32(elf, 0, static_cast<uint32_t>(requested_height));
+        write_u32(elf, 16, static_cast<uint32_t>(face.weight));
+        elf[20] = face.italic ? 1u : 0u;
+        elf[23] = face.charset;
+        elf[24] = 4u; // OUT_TT_PRECIS
+        elf[26] = 5u; // CLEARTYPE_QUALITY
+        elf[27] = static_cast<uint8_t>((face.mono ? 0x31u : (face.serif ? 0x12u : 0x22u)));
+        write_wstring(elf + 28, 32, face.family);
+        write_wstring(elf + 92, 64, face.style == "Regular" ? face.family : face.family + " " + face.style);
+        write_wstring(elf + 220, 32, face.style);
+        write_wstring(elf + 284, 32, face.charset == 128u ? "Japanese" :
+                                         face.charset == 134u ? "Simplified Chinese" :
+                                         face.charset == 136u ? "Traditional Chinese" : "Western");
+        const uint32_t ascent = static_cast<uint32_t>(std::max(1, h * 4 / 5));
+        const uint32_t descent = static_cast<uint32_t>(std::max(0, h - static_cast<int32_t>(ascent)));
+        write_u32(tm, 0, static_cast<uint32_t>(h));
+        write_u32(tm, 4, ascent);
+        write_u32(tm, 8, descent);
+        write_u32(tm, 20, static_cast<uint32_t>(std::max(1, h / 2)));
+        write_u32(tm, 24, static_cast<uint32_t>(h));
+        write_u32(tm, 28, static_cast<uint32_t>(face.weight));
+        write_u32(tm, 36, 96u);
+        write_u32(tm, 40, 96u);
+        write_u16(tm, 44, 0x20u);
+        write_u16(tm, 46, 0xFFFEu);
+        write_u16(tm, 48, static_cast<uint16_t>(u'?'));
+        write_u16(tm, 50, static_cast<uint16_t>(u' '));
+        tm[52] = face.italic ? 1u : 0u;
+        tm[55] = elf[27];
+        tm[56] = face.charset;
+        write_u32(tm, 60, 0x00040000u); // NTM_TT_OPENTYPE
+        write_u32(tm, 64, 1000u);
+        write_u32(tm, 68, static_cast<uint32_t>(h));
+        write_u32(tm, 72, static_cast<uint32_t>(std::max(1, h / 2)));
+        enum_result = call_guest_from_host(callback, reinterpret_cast<uint64_t>(elf),
+                                           reinterpret_cast<uint64_t>(tm), 4u /*TRUETYPE_FONTTYPE*/,
+                                           callback_lparam);
+        if (enum_result == 0) break;
+    }
+    recomp::mem::hle_free(elf);
+    recomp::mem::hle_free(tm);
+    c->gpr[0] = enum_result;
+}
 void gdi_GetFontData(CPUContext* c) {
     note_api(2, "gdi32!GetFontData");
     c->gpr[0] = recomp::gui::GdiManager::instance().get_font_data(
