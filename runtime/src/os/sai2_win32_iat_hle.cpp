@@ -1845,6 +1845,19 @@ void u32_CreateWindowExW(CPUContext* c) {
                 wm.set_window_pos(hwnd, centered.x, centered.y, centered.width, centered.height, 0x15u);
             }
         }
+        if (parent != 0 &&
+            parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
+            cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0) {
+            // SAI's Filter/Adjustment function panes are owned modal roots.
+            // Opening one retags the owner and docks' non-client state before
+            // its controls exist. SAI repaints the new pane, but the old
+            // cached surfaces remain visible as black/stair-stepped tiles
+            // over the document until another pointer event. Queue a full
+            // visible-window repaint as soon as the owned root exists.
+            for (const auto& visible : wm.get_visible_windows_in_z_order()) {
+                wm.invalidate_rect(visible.hwnd, nullptr);
+            }
+        }
         tel().windows_created.fetch_add(1, std::memory_order_relaxed);
         if (parent == 0 && !t8.empty() && tel().primary_hwnd.load() == 0) {
             tel().primary_hwnd.store(hwnd);
