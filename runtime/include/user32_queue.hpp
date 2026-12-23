@@ -332,6 +332,11 @@ public:
     bool apply_deferred_window_pos(const std::vector<DeferredWindowPosItem>& batch);
     bool redraw_window(uint64_t hwnd, const WinRect* rect, uint32_t flags);
     void notify_compositor() { notify_compositor_unlocked(); }
+    // Coalesce compositor wakeups while a batch of WM_PAINT messages is drained
+    // on the current Guest thread so intermediate child frames are not presented.
+    void begin_present_batch();
+    void end_present_batch();
+    void set_paint_batch_active(bool active);
     // UI-thread-safe position update: changes only geometry and queues WM_MOVE
     // for the owning Guest thread (never executes Guest WndProc synchronously).
     bool move_window_async(uint64_t hwnd, int32_t x, int32_t y);
@@ -638,6 +643,7 @@ public:
                             q->draining_paints = true;
                             ++q->paint_drain_count;
                         }
+                        set_paint_batch_active(true);
                         t_last_msg_extra_info = 0;
                         t_current_pointer_generation = 0;
                     }
@@ -649,9 +655,13 @@ public:
                     q->paint_drain_count = 0;
                     q->last_paint_drain = std::chrono::steady_clock::now();
                 }
+                if (remove_msg) set_paint_batch_active(false);
                 continue;
             }
             if (found_posted) {
+                if (remove_msg && out_msg->message != kWmMouseMove) {
+                    set_paint_batch_active(false);
+                }
                 if (recompute_client && out_msg->hwnd != 0) {
                     int32_t lx = 0, ly = 0;
                     if (screen_to_client_coords(out_msg->hwnd, out_msg->pt_x, out_msg->pt_y, &lx, &ly)) {
@@ -664,6 +674,11 @@ public:
             // Level 4: synthesized WM_PAINT and monotonic WM_TIMER
             if (try_synthesize_paint_or_timer(tid, filter_hwnd, min_msg, max_msg, remove_msg, out_msg)) {
                 if (remove_msg) {
+                    if (out_msg->message == kWmPaint) {
+                        set_paint_batch_active(true);
+                    } else {
+                        set_paint_batch_active(false);
+                    }
                     t_last_msg_extra_info = 0;
                     t_current_pointer_generation = 0;
                 }
@@ -677,6 +692,7 @@ public:
                     q->last_paint_drain = std::chrono::steady_clock::now();
                 }
             }
+            if (remove_msg && unfiltered) set_paint_batch_active(false);
             if (!blocking) return false;
             std::unique_lock<std::mutex> lk(q->mu);
             if (q->sent_queue.empty() && q->posted_queue.empty() && !q->quit_posted) {

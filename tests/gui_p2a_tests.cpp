@@ -811,16 +811,30 @@ bool test_surface_geometry_generation() {
           (child_rc.right - child_rc.left) == 80 && (child_rc.bottom - child_rc.top) == 60;
     ok &= wm.redraw_window(hwnd, nullptr, 0x0180u /*RDW_UPDATENOW|RDW_ALLCHILDREN*/);
 
-    // WM_PAINT fairness budget: continuous WM_MOUSEMOVE must not starve
-    // pending dirty windows in an unfiltered pump.
+    // WM_PAINT fairness budget + batch present: continuous WM_MOUSEMOVE must
+    // not starve pending dirty windows, and compositor wakeups coalesce until
+    // the whole paint batch finishes draining.
+    int wakeup_count = 0;
+    wm.set_present_wakeup_callback([&]() { ++wakeup_count; });
     wm.invalidate_rect(hwnd, nullptr);
+    wm.invalidate_rect(child, nullptr);
+    wakeup_count = 0;
     ok &= wm.post_client_mouse_message(hwnd, kWmMouseMove, 1ULL, 160, 85);
-    WinMsg64 fair_msg{};
-    ok &= wm.fetch_message(&fair_msg, 0, 0, 0, false, true);
-    ok &= fair_msg.message == kWmPaint && fair_msg.hwnd == hwnd;
+    WinMsg64 fair_msg0{};
+    ok &= wm.fetch_message(&fair_msg0, 0, 0, 0, false, true);
+    ok &= fair_msg0.message == kWmPaint;
+    wm.notify_compositor();
+    ok &= wakeup_count == 0;
+    WinMsg64 fair_msg1{};
+    ok &= wm.fetch_message(&fair_msg1, 0, 0, 0, false, true);
+    ok &= fair_msg1.message == kWmPaint && fair_msg1.hwnd != fair_msg0.hwnd;
+    wm.notify_compositor();
+    ok &= wakeup_count == 0;
     WinMsg64 next_move{};
     ok &= wm.fetch_message(&next_move, 0, 0, 0, false, true);
     ok &= next_move.message == kWmMouseMove && next_move.hwnd == hwnd;
+    ok &= wakeup_count == 1;
+    wm.set_present_wakeup_callback(nullptr);
 
     wm.destroy_window(child);
     wm.destroy_window(hwnd);

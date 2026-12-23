@@ -1251,10 +1251,12 @@ bool WindowManager::redraw_window(uint64_t hwnd, const WinRect* rect, uint32_t f
             };
             collect_dirty(hwnd, 0);
         }
+        begin_present_batch();
         for (uint64_t h : to_paint) {
             send_message(h, kWmPaint, 0ULL, 0LL);
         }
         if (!to_paint.empty()) notify_compositor_unlocked();
+        end_present_batch();
     }
     return true;
 }
@@ -2082,7 +2084,39 @@ bool WindowManager::try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd,
     return false;
 }
 
+namespace {
+thread_local uint32_t t_present_batch_depth = 0;
+thread_local bool t_paint_batch_active = false;
+thread_local bool t_present_batch_dirty = false;
+} // namespace
+
+void WindowManager::begin_present_batch() {
+    ++t_present_batch_depth;
+}
+
+void WindowManager::end_present_batch() {
+    if (t_present_batch_depth == 0) return;
+    --t_present_batch_depth;
+    if (t_present_batch_depth == 0 && !t_paint_batch_active && t_present_batch_dirty) {
+        t_present_batch_dirty = false;
+        notify_compositor_unlocked();
+    }
+}
+
+void WindowManager::set_paint_batch_active(bool active) {
+    const bool was_active = t_paint_batch_active;
+    t_paint_batch_active = active;
+    if (was_active && !active && t_present_batch_depth == 0 && t_present_batch_dirty) {
+        t_present_batch_dirty = false;
+        notify_compositor_unlocked();
+    }
+}
+
 void WindowManager::notify_compositor_unlocked() {
+    if (t_present_batch_depth > 0 || t_paint_batch_active) {
+        t_present_batch_dirty = true;
+        return;
+    }
     std::function<void()> cb;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -2102,6 +2136,9 @@ void WindowManager::reset_for_tests() {
     focus_hwnd_.store(0ULL, std::memory_order_release);
     capture_hwnd_.store(0ULL, std::memory_order_release);
     present_wakeup_cb_ = nullptr;
+    t_present_batch_depth = 0;
+    t_paint_batch_active = false;
+    t_present_batch_dirty = false;
 }
 
 } // namespace recomp::gui

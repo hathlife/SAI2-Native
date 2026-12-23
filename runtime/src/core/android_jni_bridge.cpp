@@ -614,18 +614,20 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             if (ws.clip_w <= 0 || ws.clip_h <= 0) continue;
             // Compositing is read-only: never allocate (or resurrect) a
             // surface for a HWND that has just been destroyed by the Guest.
-            auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
-            const bool current_ready = surf && surf->topdown_pixels() &&
-                ws.geometry_generation != 0 &&
-                surf->width == ws.w && surf->height == ws.h &&
-                surf->geometry_generation == ws.geometry_generation &&
+            // Prefer the last committed surface so the compositor never reads
+            // a mutable working DIB mid-WM_PAINT (e.g., right after WM_ERASEBKGND
+            // or the first few layer rows). Fall back to the working surface only
+            // before the window has ever committed a frame.
+            auto surf = recomp::gui::GdiManager::instance().find_committed_window_surface(ws.hwnd);
+            const bool committed_ready = surf && surf->topdown_pixels() &&
+                surf->width > 0 && surf->height > 0 &&
                 (surf->has_pixels || surf->compositor_dirty);
-            if (!current_ready) {
-                // Fall back to the last read-only committed surface clipped 1:1
-                // to the new bounds so live resizes never punch white holes
-                // while keeping the mutable Guest DIB clean of ghost trails.
-                surf = recomp::gui::GdiManager::instance().find_committed_window_surface(ws.hwnd);
+            if (!committed_ready) {
+                surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
                 if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0 ||
+                    ws.geometry_generation == 0 ||
+                    surf->width != ws.w || surf->height != ws.h ||
+                    surf->geometry_generation != ws.geometry_generation ||
                     (!surf->has_pixels && !surf->compositor_dirty)) {
                     continue;
                 }
