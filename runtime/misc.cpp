@@ -17,16 +17,21 @@ using namespace rt;
 #define IMM "IMM32.dll"
 
 // ---- registry: nothing exists, the game falls back to defaults - except the Steam client's key, which the Steam
-// build (ra3_1.13.game) reads for the Steam folder (its Workshop folder is under it): HKLM\SOFTWARE\Valve\Steam
+// build (ra3_1.13.game) reads for the Steam folder (its Workshop folder is under it): HKLM\SOFTWARE\Valve\Steam,
+// and one value the PC installer writes into the game's own key: UseLocalUserMaps = 0. Without it the game looks for the
+// player's maps in Data\Maps\Internal instead of <user data>\Red Alert 3\Maps (hostPath: the Maps folder of the game).
 namespace
 {
-constexpr uint32_t kSteamKey = 0x5eea0001;
+constexpr uint32_t kSteamKey = 0x5eea0001, kGameKey = 0x5eea0002;
 const char* kSteamDir = "C:\\Steam";
-bool steamKey(uint32_t root, std::string sub)
+uint32_t knownKey(uint32_t root, std::string sub)
 {
 	for (auto& ch : sub) ch = (char)tolower((unsigned char)ch == '/' ? '\\' : (unsigned char)ch);
 	while (!sub.empty() && sub.back() == '\\') sub.pop_back();
-	return root == 0x80000002 && (sub == "software\\valve\\steam" || sub == "software\\wow6432node\\valve\\steam");
+	if (root != 0x80000002) return 0;
+	if (sub == "software\\valve\\steam" || sub == "software\\wow6432node\\valve\\steam") return kSteamKey;
+	if (sub == "software\\electronic arts\\electronic arts\\red alert 3") return kGameKey;
+	return 0;
 }
 // RegQueryValueEx(key, name, reserved, type*, data*, size*) for a string value (bytes with the terminator)
 void queryString(CPU* c, const void* v, uint32_t n)
@@ -48,12 +53,12 @@ bool steamValue(const std::string& name)
 }
 IMP_ID(ADV, "RegOpenKeyExA", RegOpenKeyExA, 20)
 {
-	if (ARG(1) && steamKey(ARG(0), gstr(ARG(1)))) { if (ARG(4)) guest::store<uint32_t>(ARG(4), kSteamKey); SET(0); return; }
+	if (uint32_t k = ARG(1) ? knownKey(ARG(0), gstr(ARG(1))) : 0) { if (ARG(4)) guest::store<uint32_t>(ARG(4), k); SET(0); return; }
 	SET(2);
 }
 IMP_ID(ADV, "RegOpenKeyExW", RegOpenKeyExW, 20)
 {
-	if (ARG(1) && steamKey(ARG(0), utf16to8(gwstr(ARG(1))))) { if (ARG(4)) guest::store<uint32_t>(ARG(4), kSteamKey); SET(0); return; }
+	if (uint32_t k = ARG(1) ? knownKey(ARG(0), utf16to8(gwstr(ARG(1)))) : 0) { if (ARG(4)) guest::store<uint32_t>(ARG(4), k); SET(0); return; }
 	SET(2);
 }
 IMP_ID(ADV, "RegQueryValueExA", RegQueryValueExA, 24)
@@ -74,6 +79,16 @@ IMP_ID(ADV, "RegQueryValueExW", RegQueryValueExW, 24)
 		std::u16string w = utf8to16(kSteamDir);
 		w.push_back(0);
 		queryString(c, w.data(), (uint32_t)(2 * w.size()));
+		return;
+	}
+	if (ARG(0) == kGameKey && ARG(1) && utf16to8(gwstr(ARG(1))) == "UseLocalUserMaps")
+	{
+		log("registry: UseLocalUserMaps -> 0");
+		if (ARG(3)) guest::store<uint32_t>(ARG(3), 4);   // REG_DWORD
+		uint32_t cap = ARG(5) ? guest::load<uint32_t>(ARG(5)) : 0;
+		if (ARG(5)) guest::store<uint32_t>(ARG(5), 4);
+		if (ARG(4)) { if (cap < 4) { SET(234); return; } guest::store<uint32_t>(ARG(4), 0); }
+		SET(0);
 		return;
 	}
 	SET(2);

@@ -96,6 +96,10 @@ A game on a USB drive must stay connected while you play, and maps load more slo
 
 Most mods are made for patch 1.12 (**RA3 Native**); whether one also runs in RA3 Native Steam depends on the mod. Steam Workshop items are not listed yet; a Workshop mod can be used by copying its folder into `Mods`.
 
+### Custom maps
+
+Put each map in its own folder inside a folder named `Maps` in the game folder, as on PC: for example `RA3/Maps/MyMap/MyMap.map` (the folder and the `.map` file must have the same name) next to the map's other files. Maps installed on a PC can be copied from `%APPDATA%/Red Alert 3/Maps`. They appear in the skirmish map list.
+
 ## Controls
 
 | Gesture | Action |

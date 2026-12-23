@@ -417,6 +417,9 @@ std::string hostPath(const std::string& win)
 	// mods: Documents\Red Alert 3\Mods is the Mods folder of the game folder (copied there by the player)
 	static const std::string mods = "users/player/documents/red alert 3/mods";
 	if (lp == mods || lp.rfind(mods + "/", 0) == 0) return resolveCI(config.gameRoot, "Mods" + p.substr(mods.size()));
+	// the player's own maps, likewise: Documents\Red Alert 3\Maps is the Maps folder of the game folder
+	static const std::string maps = "users/player/documents/red alert 3/maps";
+	if (lp == maps || lp.rfind(maps + "/", 0) == 0) return resolveCI(config.gameRoot, "Maps" + p.substr(maps.size()));
 	return resolveCI(config.dataRoot, p);
 }
 }

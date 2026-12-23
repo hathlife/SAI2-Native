@@ -177,6 +177,26 @@ int launch(const std::string& gameFile)
 {
 	log("game root listing: %s", config.gameRoot.c_str());
 	listDir(config.gameRoot, 2);
+	{
+		// the player's own maps (hostPath): Maps/<name>/<name>.map; the folder is made so that it is easy to find
+		std::string md = hostPath("C:\\Users\\player\\Documents\\Red Alert 3\\Maps");
+		mkdir(md.c_str(), 0777);
+		int good = 0, bad = 0;
+		if (DIR* d = opendir(md.c_str()))
+		{
+			while (auto* e = readdir(d))
+			{
+				std::string n = e->d_name;
+				struct stat st;
+				if (n[0] == '.' || stat((md + "/" + n).c_str(), &st) != 0) continue;
+				bool ok = S_ISDIR(st.st_mode) && access(hostPath("C:\\Users\\player\\Documents\\Red Alert 3\\Maps\\" + n + "\\" + n + ".map").c_str(), F_OK) == 0;
+				if (ok) good++;
+				else if (bad++ < 5) log("maps: '%s' is not a map folder (it needs %s/%s.map)", n.c_str(), n.c_str(), n.c_str());
+			}
+			closedir(d);
+		}
+		log("maps: %d custom maps in %s", good, md.c_str());
+	}
 #ifdef RA3_GAME_113
 	// The Steam build checks steam_appid.txt (written by the Steam launcher RA3.exe) against the app id Steam
 	// reports: without it, "Unable to verify game installation". It holds only the app id.
