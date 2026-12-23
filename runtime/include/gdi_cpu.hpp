@@ -105,8 +105,8 @@ struct GdiObject {
     int32_t client_top = 0;
     // Geometry version of a window surface. When the outer size changes, the
     // old surface no longer matches the new window bounds and must not be
-    // composited. The replacement is tagged with the new generation and gets
-    // a uniformly scaled, centered snapshot until the Guest repaints it.
+    // composited. The replacement starts clean (has_pixels = false) until the
+    // Guest repaints the new geometry.
     uint64_t geometry_generation = 0;
 
     uint8_t* topdown_pixels() noexcept {
@@ -150,6 +150,9 @@ struct GdiDc {
     int32_t clip_top = -0x3fffffff;
     int32_t clip_right = 0x3fffffff;
     int32_t clip_bottom = 0x3fffffff;
+    // True for GetWindowDC when the window has a non-empty client area:
+    // WM_NCPAINT draws frames/scrollbars without publishing an unpainted client.
+    bool nonclient_only_dc = false;
 };
 
 // Rectilinear region helpers (normalized, disjoint rectangle lists).
@@ -231,6 +234,8 @@ public:
     std::shared_ptr<GdiObject> get_object(uint64_t hobj) const;
     std::shared_ptr<GdiObject> get_window_surface(uint64_t hwnd);
     std::shared_ptr<GdiObject> find_window_surface(uint64_t hwnd) const;
+    // Last fully painted read-only surface for compositor fallback during resize.
+    std::shared_ptr<GdiObject> find_committed_window_surface(uint64_t hwnd) const;
     void forget_window(uint64_t hwnd);
 
     void reset_for_tests();
@@ -249,6 +254,7 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<GdiDc>> dcs_;
     std::unordered_map<uint64_t, std::shared_ptr<GdiObject>> objs_;
     std::unordered_map<uint64_t, uint64_t> hwnd_surfaces_; // hwnd -> HBITMAP
+    std::unordered_map<uint64_t, std::shared_ptr<GdiObject>> hwnd_committed_surfaces_;
     std::unordered_set<uint64_t> retired_surfaces_;        // old managed surface, waiting for DC refs to drop
 };
 

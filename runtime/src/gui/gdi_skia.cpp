@@ -338,55 +338,11 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
             const size_t total_px = static_cast<size_t>(fresh->width) * static_cast<size_t>(fresh->height);
             auto* dst32 = reinterpret_cast<uint32_t*>(dst_px);
             std::fill_n(dst32, total_px, 0xFFF0F0F0u);
+            // Keep newly resized backing surfaces clean and unpublishable until
+            // the Guest paints the new geometry. Copying the previous bitmap
+            // back into the mutable Guest DIB creates recursive ghost trails
+            // across incremental repaints during live splitter drags.
             fresh->has_pixels = false;
-            if (previous && previous->topdown_pixels() && previous->has_pixels &&
-                previous->width > 0 && previous->height > 0) {
-                // Preserve visual continuity during a live resize with a
-                // temporary snapshot, but never change the aspect ratio of
-                // the old UI. Fit it uniformly (contain) into the new window
-                // and center it over the neutral background above. The Guest
-                // repaint replaces this preview with real content at the new
-                // layout. Keep this nearest-neighbour preview cheap: sample
-                // through a precomputed x index and copy whole uint32 pixels,
-                // with the row index calculated only once per output row.
-                const int32_t prev_w = previous->width;
-                const int32_t prev_h = previous->height;
-                int32_t scaled_w = 0, scaled_h = 0;
-                if (static_cast<int64_t>(fresh->width) * prev_h <=
-                    static_cast<int64_t>(fresh->height) * prev_w) {
-                    // Width-limited: use the full width, letterbox vertically.
-                    scaled_w = fresh->width;
-                    scaled_h = static_cast<int32_t>(
-                        (static_cast<int64_t>(prev_h) * fresh->width + prev_w / 2) / prev_w);
-                } else {
-                    // Height-limited: use the full height, pillarbox horizontally.
-                    scaled_h = fresh->height;
-                    scaled_w = static_cast<int32_t>(
-                        (static_cast<int64_t>(prev_w) * fresh->height + prev_h / 2) / prev_h);
-                }
-                scaled_w = std::clamp(scaled_w, 1, fresh->width);
-                scaled_h = std::clamp(scaled_h, 1, fresh->height);
-                const int32_t off_x = (fresh->width - scaled_w) / 2;
-                const int32_t off_y = (fresh->height - scaled_h) / 2;
-                std::vector<int32_t> x_index(static_cast<size_t>(scaled_w));
-                for (int32_t x = 0; x < scaled_w; ++x) {
-                    x_index[static_cast<size_t>(x)] = static_cast<int32_t>(
-                        (static_cast<int64_t>(x) * prev_w + scaled_w / 2) / scaled_w);
-                }
-                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(previous->topdown_pixels());
-                const size_t src_stride_px = static_cast<size_t>(previous->stride_bytes) / 4u;
-                const size_t dst_stride_px = static_cast<size_t>(fresh->stride_bytes) / 4u;
-                for (int32_t y = 0; y < scaled_h; ++y) {
-                    const int32_t sy = static_cast<int32_t>(
-                        (static_cast<int64_t>(y) * prev_h + scaled_h / 2) / scaled_h);
-                    const uint32_t* src_row = src32 + static_cast<size_t>(sy) * src_stride_px;
-                    uint32_t* dst_row = dst32 + static_cast<size_t>(off_y + y) * dst_stride_px + off_x;
-                    for (int32_t x = 0; x < scaled_w; ++x) {
-                        dst_row[x] = src_row[x_index[static_cast<size_t>(x)]];
-                    }
-                }
-                fresh->has_pixels = true;
-            }
         }
         // A second allocator may have installed a correctly sized surface
         // while we released mu_ to allocate. Keep that one and discard ours.
@@ -402,6 +358,9 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         }
         if (current != hwnd_surfaces_.end() && current->second != previous_handle && current->second != hbmp) {
             retired_surfaces_.insert(current->second);
+        }
+        if (previous && previous->has_pixels) {
+            hwnd_committed_surfaces_[hwnd] = previous;
         }
         hwnd_surfaces_[hwnd] = hbmp;
         // Resizing replaces the cached surface. Drop the map's old reference;
@@ -420,6 +379,12 @@ std::shared_ptr<GdiObject> GdiManager::find_window_surface(uint64_t hwnd) const 
     if (it == hwnd_surfaces_.end()) return nullptr;
     auto oit = objs_.find(it->second);
     return (oit != objs_.end()) ? oit->second : nullptr;
+}
+
+std::shared_ptr<GdiObject> GdiManager::find_committed_window_surface(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = hwnd_committed_surfaces_.find(hwnd);
+    return (it != hwnd_committed_surfaces_.end()) ? it->second : nullptr;
 }
 
 uint64_t GdiManager::get_dc(uint64_t hwnd) {
@@ -468,6 +433,8 @@ uint64_t GdiManager::get_window_dc(uint64_t hwnd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = dcs_.find(hdc);
     if (it != dcs_.end() && it->second) {
+        it->second->nonclient_only_dc =
+            (it->second->clip_right > it->second->clip_left && it->second->clip_bottom > it->second->clip_top);
         it->second->state.viewport_org_x = 0;
         it->second->state.viewport_org_y = 0;
         it->second->clip_left = 0;
@@ -492,6 +459,7 @@ void GdiManager::forget_window(uint64_t hwnd) {
             hwnd_surfaces_.erase(it);
             retired_surfaces_.insert(hbmp);
         }
+        hwnd_committed_surfaces_.erase(hwnd);
         reclaim_retired_surfaces_locked();
     }
 }
@@ -518,7 +486,23 @@ void GdiManager::reclaim_retired_surfaces_locked() {
     }
 }
 
-bool GdiManager::release_dc(uint64_t /*hwnd*/, uint64_t hdc) {
+bool GdiManager::release_dc(uint64_t hwnd, uint64_t hdc) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dit = dcs_.find(hdc);
+        if (dit != dcs_.end() && dit->second && !dit->second->nonclient_only_dc) {
+            const uint64_t target_hwnd = hwnd != 0 ? hwnd : dit->second->hwnd;
+            if (target_hwnd != 0) {
+                auto sit = hwnd_surfaces_.find(target_hwnd);
+                if (sit != hwnd_surfaces_.end()) {
+                    auto oit = objs_.find(sit->second);
+                    if (oit != objs_.end() && oit->second && oit->second->has_pixels) {
+                        hwnd_committed_surfaces_[target_hwnd] = oit->second;
+                    }
+                }
+            }
+        }
+    }
     return delete_dc(hdc);
 }
 
@@ -545,7 +529,18 @@ bool GdiManager::end_paint(uint64_t hwnd, const PaintStruct64* ps) {
     if (ps && ps->hdc != 0) {
         release_dc(hwnd, ps->hdc);
     }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto sit = hwnd_surfaces_.find(hwnd);
+        if (sit != hwnd_surfaces_.end()) {
+            auto oit = objs_.find(sit->second);
+            if (oit != objs_.end() && oit->second && oit->second->has_pixels) {
+                hwnd_committed_surfaces_[hwnd] = oit->second;
+            }
+        }
+    }
     WindowManager::instance().validate_rect(hwnd, ps ? &ps->rcPaint : nullptr);
+    WindowManager::instance().notify_compositor();
     return true;
 }
 
@@ -794,7 +789,7 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
             put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen, clip);
         }
     }
-    bmp->has_pixels = true;
+    if (!dit->second->nonclient_only_dc) bmp->has_pixels = true;
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -838,7 +833,7 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
         put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2, clip);
         if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2, clip);
     }
-    bmp->has_pixels = true;
+    if (!dit->second->nonclient_only_dc) bmp->has_pixels = true;
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -882,7 +877,7 @@ bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
     }
     st.cursor_x = x1;
     st.cursor_y = y1;
-    bmp->has_pixels = true;
+    if (!it->second->nonclient_only_dc) bmp->has_pixels = true;
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -949,7 +944,7 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
             dst_row[tx] = out;
         }
     }
-    dst_bmp->has_pixels = true;
+    if (!d_it->second->nonclient_only_dc) dst_bmp->has_pixels = true;
     if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
     return true;
 }
@@ -1004,7 +999,7 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
         }
         ++copied;
     }
-    dst_bmp->has_pixels = true;
+    if (!d_it->second->nonclient_only_dc) dst_bmp->has_pixels = true;
     if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
     return copied > 0 ? copied : static_cast<int32_t>(scan_lines);
 }
@@ -1056,10 +1051,12 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
     ClipBox clip{};
     clip.left = clip.top = -0x3fffffff;
     clip.right = clip.bottom = 0x3fffffff;
+    bool nonclient_only_dc = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto dit = dcs_.find(hdc);
         if (dit == dcs_.end() || !dit->second) return false;
+        nonclient_only_dc = dit->second->nonclient_only_dc;
         const auto& st = dit->second->state;
         text_color = st.text_color;
         ox = st.viewport_org_x;
@@ -1287,7 +1284,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
             pen_x += glyph.advance_px;
             text_unit += glyph.utf16_units;
         }
-        bmp->has_pixels = true;
+        if (!nonclient_only_dc) bmp->has_pixels = true;
         if (!bmp->top_down) bmp->sync_compositor_to_guest();
     } else if (bmp && !advances.empty()) {
         if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
@@ -1335,7 +1332,7 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
             pen_x += ga.advance_px;
             text_unit += ga.codepoint > 0xFFFFu ? 2 : 1;
         }
-        bmp->has_pixels = true;
+        if (!nonclient_only_dc) bmp->has_pixels = true;
         if (!bmp->top_down) bmp->sync_compositor_to_guest();
     }
     return true;
@@ -1372,6 +1369,7 @@ void GdiManager::reset_for_tests() {
     objs_.clear();
     dcs_.clear();
     hwnd_surfaces_.clear();
+    hwnd_committed_surfaces_.clear();
     retired_surfaces_.clear();
 }
 

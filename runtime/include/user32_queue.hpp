@@ -145,6 +145,7 @@ struct QueuedWinMsg {
     WinMsg64 msg{};
     uint64_t extra_info = 0; // GetMessageExtraInfo() value for this retrieval
     uint32_t pointer_generation = 0; // Exact generation for WM_POINTER* snapshot lookup
+    bool recompute_client_lparam = false; // Recompute client lParam from msg.pt on dequeue
 };
 
 struct SentMessagePacket {
@@ -224,6 +225,11 @@ struct ThreadMessageQueue {
     std::deque<QueuedWinMsg> posted_queue;
     bool quit_posted = false;
     int32_t quit_code = 0;
+    // Fairness state so continuous high-rate WM_MOUSEMOVE streams (e.g., 120Hz
+    // touch splitter drag) cannot starve Level 4 synthesized WM_PAINT messages.
+    std::chrono::steady_clock::time_point last_paint_drain{};
+    bool draining_paints = false;
+    uint32_t paint_drain_count = 0;
 
     void wake() { cv.notify_all(); }
 };
@@ -310,9 +316,21 @@ public:
     int nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, int32_t screen_y) const;
     bool screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t sy, int32_t* out_x, int32_t* out_y) const;
     bool client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t cy, int32_t* out_x, int32_t* out_y) const;
+    struct DeferredWindowPosItem {
+        uint64_t hwnd = 0;
+        int32_t x = 0;
+        int32_t y = 0;
+        int32_t cx = 0;
+        int32_t cy = 0;
+        uint32_t flags = 0;
+    };
     bool move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, int32_t h, bool repaint);
     bool set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t cx, int32_t cy, uint32_t flags,
                         bool notify_compositor = true);
+    // Atomically apply a DeferWindowPos batch under one lock before dispatching
+    // notifications so the compositor never sees a half-moved layout.
+    bool apply_deferred_window_pos(const std::vector<DeferredWindowPosItem>& batch);
+    bool redraw_window(uint64_t hwnd, const WinRect* rect, uint32_t flags);
     void notify_compositor() { notify_compositor_unlocked(); }
     // UI-thread-safe position update: changes only geometry and queues WM_MOVE
     // for the owning Guest thread (never executes Guest WndProc synchronously).
@@ -496,18 +514,20 @@ public:
 
     // Asynchronous post with WM_MOUSEMOVE tail coalescing and extra-info propagation.
     void post_message(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0,
-                      uint32_t pointer_generation = 0) {
+                      uint32_t pointer_generation = 0, bool recompute_client_lparam = false) {
         auto q = get_or_create_queue(target_tid);
         {
             std::lock_guard<std::mutex> lk(q->mu);
             if (msg.message == kWmMouseMove && !q->posted_queue.empty() &&
                 q->posted_queue.back().msg.message == kWmMouseMove &&
                 q->posted_queue.back().msg.hwnd == msg.hwnd &&
+                q->posted_queue.back().msg.wParam == msg.wParam &&
                 q->posted_queue.back().extra_info == extra_info) {
                 q->posted_queue.back().msg = msg;
                 q->posted_queue.back().pointer_generation = pointer_generation;
+                q->posted_queue.back().recompute_client_lparam = recompute_client_lparam;
             } else {
-                q->posted_queue.push_back(QueuedWinMsg{msg, extra_info, pointer_generation});
+                q->posted_queue.push_back(QueuedWinMsg{msg, extra_info, pointer_generation, recompute_client_lparam});
             }
         }
         q->wake();
@@ -525,48 +545,137 @@ public:
         return true;
     }
 
+    // Post a client-space mouse message carrying screen coordinates in MSG.pt.
+    // Client lParam is recomputed from the target's live window origin on
+    // dequeue so moving splitters never accumulate stale cross-thread offsets.
+    bool post_client_mouse_message(uint64_t hwnd, uint32_t message, uint64_t wp,
+                                   int32_t screen_x, int32_t screen_y, uint64_t extra_info = 0) {
+        const uint32_t tid = get_window_owner_tid(hwnd);
+        if (tid == 0) return false;
+        int32_t lx = screen_x, ly = screen_y;
+        if (!screen_to_client_coords(hwnd, screen_x, screen_y, &lx, &ly)) return false;
+        WinMsg64 m{};
+        m.hwnd = hwnd;
+        m.message = message;
+        m.wParam = wp;
+        m.lParam = static_cast<int64_t>(
+            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+        m.pt_x = screen_x;
+        m.pt_y = screen_y;
+        post_message(tid, m, extra_info, 0u, /*recompute_client_lparam=*/true);
+        return true;
+    }
+
     // 4-level priority message pump (GetMessageW / PeekMessageW)
     bool fetch_message(WinMsg64* out_msg, uint64_t filter_hwnd, uint32_t min_msg, uint32_t max_msg,
                        bool blocking, bool remove_msg) {
-        auto q = get_or_create_queue(current_guest_tid());
+        const uint32_t tid = current_guest_tid();
+        auto q = get_or_create_queue(tid);
+        const bool unfiltered = (filter_hwnd == 0 && min_msg == 0 && max_msg == 0);
         for (;;) {
             // Level 1: cross-thread synchronous SentMessage packets
             drain_sent_messages(*q);
+            bool found_posted = false;
+            bool recompute_client = false;
+            bool try_fair_paint = false;
             {
                 std::lock_guard<std::mutex> lk(q->mu);
                 // Level 2: asynchronously posted & input messages
                 for (auto it = q->posted_queue.begin(); it != q->posted_queue.end(); ++it) {
                     if (matches_filter(it->msg, filter_hwnd, min_msg, max_msg)) {
+                        // Prevent continuous high-rate WM_MOUSEMOVE streams from
+                        // starving Level 4 WM_PAINT during interactive splitter drags.
+                        // Never defer button down/up, key events, or WM_QUIT.
+                        if (unfiltered && it->msg.message == kWmMouseMove) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (q->paint_drain_count >= 64u) {
+                                q->draining_paints = false;
+                                q->paint_drain_count = 0;
+                                q->last_paint_drain = now;
+                            } else if (q->draining_paints ||
+                                       q->last_paint_drain.time_since_epoch().count() == 0 ||
+                                       (now - q->last_paint_drain) >= std::chrono::milliseconds(16)) {
+                                try_fair_paint = true;
+                                break;
+                            }
+                        }
                         *out_msg = it->msg;
+                        recompute_client = it->recompute_client_lparam;
                         if (remove_msg) {
                             t_last_msg_extra_info = it->extra_info;
                             t_current_pointer_generation = it->pointer_generation;
                             sync_pointer_button_key_state(it->msg.message);
+                            if (it->msg.message != kWmMouseMove) {
+                                q->draining_paints = false;
+                                q->paint_drain_count = 0;
+                            }
                             q->posted_queue.erase(it);
+                        }
+                        found_posted = true;
+                        break;
+                    }
+                }
+                if (!found_posted && !try_fair_paint) {
+                    // Level 3: WM_QUIT once posted_queue is drained
+                    if (q->quit_posted) {
+                        std::memset(out_msg, 0, sizeof(*out_msg));
+                        out_msg->message = kWmQuit;
+                        out_msg->wParam = static_cast<uint64_t>(q->quit_code);
+                        if (remove_msg) {
+                            t_last_msg_extra_info = 0;
+                            t_current_pointer_generation = 0;
+                            q->quit_posted = false;
                         }
                         return true;
                     }
                 }
-                // Level 3: WM_QUIT once posted_queue is drained
-                if (q->quit_posted) {
-                    std::memset(out_msg, 0, sizeof(*out_msg));
-                    out_msg->message = kWmQuit;
-                    out_msg->wParam = static_cast<uint64_t>(q->quit_code);
+            }
+            if (try_fair_paint) {
+                if (try_synthesize_paint_or_timer(tid, 0, kWmPaint, kWmPaint, remove_msg, out_msg)) {
                     if (remove_msg) {
+                        {
+                            std::lock_guard<std::mutex> lk(q->mu);
+                            q->draining_paints = true;
+                            ++q->paint_drain_count;
+                        }
                         t_last_msg_extra_info = 0;
                         t_current_pointer_generation = 0;
-                        q->quit_posted = false;
                     }
                     return true;
                 }
+                {
+                    std::lock_guard<std::mutex> lk(q->mu);
+                    q->draining_paints = false;
+                    q->paint_drain_count = 0;
+                    q->last_paint_drain = std::chrono::steady_clock::now();
+                }
+                continue;
+            }
+            if (found_posted) {
+                if (recompute_client && out_msg->hwnd != 0) {
+                    int32_t lx = 0, ly = 0;
+                    if (screen_to_client_coords(out_msg->hwnd, out_msg->pt_x, out_msg->pt_y, &lx, &ly)) {
+                        out_msg->lParam = static_cast<int64_t>(
+                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
+                    }
+                }
+                return true;
             }
             // Level 4: synthesized WM_PAINT and monotonic WM_TIMER
-            if (try_synthesize_paint_or_timer(current_guest_tid(), filter_hwnd, min_msg, max_msg, remove_msg, out_msg)) {
+            if (try_synthesize_paint_or_timer(tid, filter_hwnd, min_msg, max_msg, remove_msg, out_msg)) {
                 if (remove_msg) {
                     t_last_msg_extra_info = 0;
                     t_current_pointer_generation = 0;
                 }
                 return true;
+            }
+            if (unfiltered) {
+                std::lock_guard<std::mutex> lk(q->mu);
+                if (q->draining_paints) {
+                    q->draining_paints = false;
+                    q->paint_drain_count = 0;
+                    q->last_paint_drain = std::chrono::steady_clock::now();
+                }
             }
             if (!blocking) return false;
             std::unique_lock<std::mutex> lk(q->mu);

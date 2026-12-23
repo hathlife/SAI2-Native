@@ -155,9 +155,17 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
 
     auto post = [&](uint64_t hwnd, uint32_t message, uint64_t wparam) {
         if (hwnd == 0) return false;
-        int32_t lx = gx, ly = gy;
-        if (!wm.screen_to_client_coords(hwnd, gx, gy, &lx, &ly)) return false;
-        if (!wm.post_message_hwnd(hwnd, message, wparam, pack_xy_lparam(lx, ly), extra)) return false;
+        const bool is_client_mouse =
+            message == kWmMouseMove || message == kWmLButtonDown || message == kWmLButtonUp ||
+            message == kWmLButtonDblClk || message == kWmRButtonDown || message == kWmRButtonUp ||
+            message == kWmMButtonDown || message == kWmMButtonUp;
+        if (is_client_mouse) {
+            if (!wm.post_client_mouse_message(hwnd, message, wparam, gx, gy, extra)) return false;
+        } else {
+            int32_t lx = gx, ly = gy;
+            if (!wm.screen_to_client_coords(hwnd, gx, gy, &lx, &ly)) return false;
+            if (!wm.post_message_hwnd(hwnd, message, wparam, pack_xy_lparam(lx, ly), extra)) return false;
+        }
         result.posted = true;
         result.hwnd = hwnd;
         result.message = message;

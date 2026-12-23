@@ -944,7 +944,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         call_window_proc_w(proc, hwnd, kWmSize, size_state, lp);
     }
     if (repaint && size_changed) request_nonclient_paint(hwnd, false);
-    if (repaint) notify_compositor_unlocked();
+    if (repaint && !size_changed) notify_compositor_unlocked();
     return true;
 }
 
@@ -1063,7 +1063,199 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {
         request_nonclient_paint(hwnd, false);
     }
-    if (notify_compositor && (now_vis || vis_changed)) notify_compositor_unlocked();
+    if (notify_compositor && !size_changed && (now_vis || vis_changed)) notify_compositor_unlocked();
+    return true;
+}
+
+bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPosItem>& batch) {
+    if (batch.empty()) return true;
+    constexpr uint32_t kSwpNoSize = 0x0001u;
+    constexpr uint32_t kSwpNoMove = 0x0002u;
+    constexpr uint32_t kSwpNoZOrder = 0x0004u;
+    constexpr uint32_t kSwpFrameChanged = 0x0020u;
+    constexpr uint32_t kSwpShowWindow = 0x0040u;
+    constexpr uint32_t kSwpHideWindow = 0x0080u;
+    struct AppliedEntry {
+        uint64_t hwnd = 0;
+        uint64_t proc = 0;
+        int32_t x = 0, y = 0, cx = 0, cy = 0;
+        uint32_t out_flags = 0;
+        uint32_t orig_flags = 0;
+        bool pos_changed = false;
+        bool size_changed = false;
+        bool vis_changed = false;
+        bool now_vis = false;
+        bool refresh_frame = false;
+        bool send_pos_changed = false;
+    };
+    std::vector<AppliedEntry> applied;
+    applied.reserve(batch.size());
+    bool should_notify = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
+        const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
+        for (const auto& item : batch) {
+            auto it = windows_.find(item.hwnd);
+            if (it == windows_.end() || !it->second) continue;
+            auto& win = *it->second;
+            AppliedEntry ae{};
+            ae.hwnd = item.hwnd;
+            ae.orig_flags = item.flags;
+            const bool was_vis = win.visible;
+            int32_t x = item.x;
+            int32_t y = item.y;
+            if ((item.flags & kSwpNoMove) == 0) {
+                ae.pos_changed = (win.x != x || win.y != y);
+                win.x = x;
+                win.y = y;
+            }
+            if ((item.flags & kSwpNoSize) == 0) {
+                int32_t cl_w = std::max<int32_t>(0, item.cx);
+                int32_t cl_h = std::max<int32_t>(0, item.cy);
+                if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+                    if (desk_w > 0 && desk_h > 0) {
+                        const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                        cl_w = desk_w + frame_x * 2;
+                        cl_h = desk_h;
+                        if ((item.flags & kSwpNoMove) == 0) {
+                            x = -frame_x;
+                            y = 0;
+                            ae.pos_changed = (win.x != x || win.y != y);
+                            win.x = x;
+                            win.y = y;
+                        }
+                    }
+                }
+                ae.size_changed = (win.w != cl_w || win.h != cl_h);
+                if (ae.size_changed) ++win.geometry_generation;
+                win.w = cl_w;
+                win.h = cl_h;
+            }
+            if (item.flags & kSwpShowWindow) {
+                win.visible = true;
+                win.style |= 0x10000000u /*WS_VISIBLE*/;
+            }
+            if (item.flags & kSwpHideWindow) {
+                win.visible = false;
+                win.style &= ~0x10000000u /*WS_VISIBLE*/;
+            }
+            ae.vis_changed = (win.visible != was_vis);
+            if (!win.maximized && !win.minimized) {
+                win.restore_x = win.x;
+                win.restore_y = win.y;
+                win.restore_w = win.w;
+                win.restore_h = win.h;
+            }
+            ae.x = win.x;
+            ae.y = win.y;
+            ae.cx = win.w;
+            ae.cy = win.h;
+            ae.now_vis = win.visible;
+            ae.proc = win.wndproc_rip;
+            if (win.visible && win.w > 0 && win.h > 0 && (ae.size_changed || (item.flags & kSwpShowWindow))) {
+                win.needs_paint = true;
+                win.dirty_rect = WinRect{0, 0, win.w, win.h};
+            }
+            ae.refresh_frame = ae.size_changed || ((item.flags & kSwpFrameChanged) != 0);
+            ae.send_pos_changed = ae.pos_changed || ae.size_changed || ae.vis_changed ||
+                                  ((item.flags & kSwpFrameChanged) != 0) || ((item.flags & kSwpNoZOrder) == 0) ||
+                                  ((item.flags & 0x17u) == 0x17u);
+            ae.out_flags = item.flags;
+            if (!ae.pos_changed) ae.out_flags |= kSwpNoMove;
+            if (!ae.size_changed) ae.out_flags |= kSwpNoSize;
+            if (!ae.size_changed && (ae.pos_changed || ae.vis_changed) && (ae.now_vis || ae.vis_changed)) {
+                should_notify = true;
+            }
+            applied.push_back(ae);
+        }
+    }
+    for (const auto& ae : applied) {
+        if (ae.refresh_frame) refresh_nonclient_metrics(ae.hwnd);
+    }
+    for (const auto& ae : applied) {
+        if (ae.proc != 0 && ae.send_pos_changed) {
+            auto* pos = static_cast<WindowPos64*>(recomp::mem::hle_calloc(1, sizeof(WindowPos64)));
+            if (pos) {
+                pos->hwnd = ae.hwnd;
+                pos->x = ae.x;
+                pos->y = ae.y;
+                pos->cx = ae.cx;
+                pos->cy = ae.cy;
+                pos->flags = ae.out_flags;
+                send_message(ae.hwnd, kWmWindowPosChanged, 0ULL,
+                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(pos)));
+                recomp::mem::hle_free(pos);
+            }
+        }
+    }
+    for (const auto& ae : applied) {
+        if (ae.now_vis && (ae.refresh_frame || ae.pos_changed || (ae.orig_flags & kSwpShowWindow) != 0)) {
+            request_nonclient_paint(ae.hwnd, false);
+        }
+    }
+    if (should_notify) notify_compositor_unlocked();
+    return true;
+}
+
+bool WindowManager::redraw_window(uint64_t hwnd, const WinRect* rect, uint32_t flags) {
+    if (hwnd == 0) return true;
+    constexpr uint32_t kRdwInvalidate = 0x0001u;
+    constexpr uint32_t kRdwValidate = 0x0008u;
+    constexpr uint32_t kRdwNoChildren = 0x0040u;
+    constexpr uint32_t kRdwAllChildren = 0x0080u;
+    constexpr uint32_t kRdwUpdateNow = 0x0100u;
+    constexpr uint32_t kRdwEraseNow = 0x0200u;
+    constexpr uint32_t kRdwFrame = 0x0400u;
+    const bool include_children = (flags & kRdwAllChildren) != 0 && (flags & kRdwNoChildren) == 0;
+    const bool do_invalidate = (flags & kRdwInvalidate) != 0 ||
+        (flags & (kRdwValidate | kRdwUpdateNow | kRdwEraseNow | kRdwFrame)) == 0;
+    if (do_invalidate) {
+        invalidate_rect(hwnd, rect);
+        if (include_children) {
+            std::vector<uint64_t> descendants;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                std::function<void(uint64_t, int)> collect = [&](uint64_t h, int depth) {
+                    if (depth > 32) return;
+                    auto it = windows_.find(h);
+                    if (it == windows_.end() || !it->second || !it->second->visible) return;
+                    for (uint64_t ch : it->second->children) {
+                        descendants.push_back(ch);
+                        collect(ch, depth + 1);
+                    }
+                };
+                collect(hwnd, 0);
+            }
+            for (uint64_t ch : descendants) invalidate_rect(ch, nullptr);
+        }
+    } else if ((flags & kRdwValidate) != 0) {
+        validate_rect(hwnd, rect);
+    }
+    if ((flags & kRdwFrame) != 0) {
+        request_nonclient_paint(hwnd, false);
+    }
+    if ((flags & kRdwUpdateNow) != 0) {
+        std::vector<uint64_t> to_paint;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            std::function<void(uint64_t, int)> collect_dirty = [&](uint64_t h, int depth) {
+                if (depth > 32) return;
+                auto it = windows_.find(h);
+                if (it == windows_.end() || !it->second || !it->second->visible) return;
+                const auto& w = *it->second;
+                if (w.needs_paint && w.w > 0 && w.h > 0) to_paint.push_back(h);
+                if (include_children) {
+                    for (uint64_t ch : w.children) collect_dirty(ch, depth + 1);
+                }
+            };
+            collect_dirty(hwnd, 0);
+        }
+        for (uint64_t h : to_paint) {
+            send_message(h, kWmPaint, 0ULL, 0LL);
+        }
+        if (!to_paint.empty()) notify_compositor_unlocked();
+    }
     return true;
 }
 

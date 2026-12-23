@@ -615,16 +615,20 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             // Compositing is read-only: never allocate (or resurrect) a
             // surface for a HWND that has just been destroyed by the Guest.
             auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
-            if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0) continue;
-            // Never present an old-geometry bitmap at a new window rectangle.
-            // A resized surface is allocated with the new generation and gets
-            // a resampled snapshot of the previous generation, so from this
-            // point on its dimensions match the current bounds and later Guest
-            // drawing replaces only pixels belonging to the new layout.
-            if (ws.geometry_generation == 0 || surf->width != ws.w || surf->height != ws.h ||
-                surf->geometry_generation != ws.geometry_generation ||
-                (!surf->has_pixels && !surf->compositor_dirty)) {
-                continue;
+            const bool current_ready = surf && surf->topdown_pixels() &&
+                ws.geometry_generation != 0 &&
+                surf->width == ws.w && surf->height == ws.h &&
+                surf->geometry_generation == ws.geometry_generation &&
+                (surf->has_pixels || surf->compositor_dirty);
+            if (!current_ready) {
+                // Fall back to the last read-only committed surface clipped 1:1
+                // to the new bounds so live resizes never punch white holes
+                // while keeping the mutable Guest DIB clean of ghost trails.
+                surf = recomp::gui::GdiManager::instance().find_committed_window_surface(ws.hwnd);
+                if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0 ||
+                    (!surf->has_pixels && !surf->compositor_dirty)) {
+                    continue;
+                }
             }
             if (!composited_guest) {
                 // Fill desktop backdrop once before blitting real SAI 2 windows
@@ -655,12 +659,23 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             const int32_t cy1 = std::min<int32_t>({out_buf.height, dst_y1, clip_y1});
             for (int32_t y = cy0; y < cy1; ++y) {
                 const int32_t sy = (y - dst_y0) / sc;
-                const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
                 uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+                if (sy < 0 || sy >= surf->height) {
+                    for (int32_t x = cx0; x < cx1; ++x) {
+                        uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+                        dp[0] = 0xF0u; dp[1] = 0xF0u; dp[2] = 0xF0u; dp[3] = 255u;
+                    }
+                    continue;
+                }
+                const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
                 for (int32_t x = cx0; x < cx1; ++x) {
                     const int32_t sx = (x - dst_x0) / sc;
-                    const uint8_t* sp = sr + static_cast<size_t>(sx) * 4u;
                     uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+                    if (sx < 0 || sx >= surf->width) {
+                        dp[0] = 0xF0u; dp[1] = 0xF0u; dp[2] = 0xF0u; dp[3] = 255u;
+                        continue;
+                    }
+                    const uint8_t* sp = sr + static_cast<size_t>(sx) * 4u;
                     dp[0] = sp[2]; // R <- BGRA.R
                     dp[1] = sp[1]; // G <- BGRA.G
                     dp[2] = sp[0]; // B <- BGRA.B
@@ -970,15 +985,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             // moves/up are client mouse messages even if the press began as NC.
             const bool normal_mouse = recomp::input::nc_mouse_uses_client_delivery(capture, s.nc_client_mode);
             const uint64_t capture_target = capture != 0 ? capture : s.nc_mouse_hwnd;
-                        if (act == InputAction::Move || act == InputAction::HoverMove) {
+            if (act == InputAction::Move || act == InputAction::HoverMove) {
                 wm.set_cursor_pos(gx, gy_frame);
                 if (normal_mouse) {
-                    int32_t lx = 0, ly = 0;
-                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
-                        const int64_t lp = static_cast<int64_t>(
-                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
-                        wm.post_message_hwnd(capture_target, recomp::gui::kWmMouseMove, 1ULL, lp);
-                    }
+                    wm.post_client_mouse_message(capture_target, recomp::gui::kWmMouseMove, 1ULL, gx, gy_frame);
                 } else {
                     wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcMouseMove,
                                          static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());
@@ -986,12 +996,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             } else if (act == InputAction::Up) {
                 wm.set_cursor_pos(gx, gy_frame);
                 if (normal_mouse) {
-                    int32_t lx = 0, ly = 0;
-                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
-                        const int64_t lp = static_cast<int64_t>(
-                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
-                        wm.post_message_hwnd(capture_target, recomp::gui::kWmLButtonUp, 0ULL, lp);
-                    }
+                    wm.post_client_mouse_message(capture_target, recomp::gui::kWmLButtonUp, 0ULL, gx, gy_frame);
                 } else {
                     wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcLButtonUp,
                                          static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());
@@ -1004,12 +1009,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             } else if (act == InputAction::Cancel) {
                 wm.set_cursor_pos(gx, gy_frame);
                 if (normal_mouse) {
-                    int32_t lx = 0, ly = 0;
-                    if (wm.screen_to_client_coords(capture_target, gx, gy_frame, &lx, &ly)) {
-                        const int64_t lp = static_cast<int64_t>(
-                            (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF));
-                        wm.post_message_hwnd(capture_target, recomp::gui::kWmLButtonUp, 0ULL, lp);
-                    }
+                    wm.post_client_mouse_message(capture_target, recomp::gui::kWmLButtonUp, 0ULL, gx, gy_frame);
                 } else {
                     wm.post_message_hwnd(s.nc_mouse_hwnd, recomp::gui::kWmNcLButtonUp,
                                          static_cast<uint64_t>(s.nc_mouse_hit), screen_lparam());

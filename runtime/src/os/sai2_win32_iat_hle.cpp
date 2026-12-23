@@ -2180,10 +2180,7 @@ void u32_UpdateWindow(CPUContext* c) {
 void u32_RedrawWindow(CPUContext* c) {
     note_api(1, "user32!RedrawWindow");
     auto& wm = recomp::gui::WindowManager::instance();
-    wm.invalidate_rect(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)));
-    if ((static_cast<uint32_t>(a4(c)) & 0x0400u /*RDW_FRAME*/) != 0) {
-        wm.request_nonclient_paint(a1(c), false);
-    }
+    wm.redraw_window(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)), static_cast<uint32_t>(a4(c)));
     c->gpr[0] = 1ULL;
 }
 void u32_InvalidateRgn(CPUContext* c) {
@@ -2351,10 +2348,12 @@ void u32_EndDeferWindowPos(CPUContext* c) {
         g_defer_batches.erase(it);
     }
     auto& wm = recomp::gui::WindowManager::instance();
+    std::vector<recomp::gui::WindowManager::DeferredWindowPosItem> items;
+    items.reserve(batch.size());
     for (const auto& e : batch) {
-        wm.set_window_pos(e.hwnd, e.x, e.y, e.cx, e.cy, e.flags, /*notify_compositor=*/false);
+        items.push_back({e.hwnd, e.x, e.y, e.cx, e.cy, e.flags});
     }
-    if (!batch.empty()) wm.notify_compositor();
+    wm.apply_deferred_window_pos(items);
     c->gpr[0] = 1ULL;
 }
 void u32_IsWindowVisible(CPUContext* c) {

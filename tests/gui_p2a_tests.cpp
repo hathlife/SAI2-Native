@@ -745,34 +745,84 @@ bool test_surface_geometry_generation() {
     ok &= gdi.release_dc(hwnd, dc0);
     ok &= surface0 && surface0->has_pixels;
 
-    // A resize must make the old bitmap stale immediately. The replacement
-    // surface belongs to the new geometry but is not publishable until the
-    // matching paint finishes.
+    // A resize must make the old bitmap stale immediately. WM_NCPAINT via
+    // GetWindowDC draws the frame/scrollbars without publishing an unpainted
+    // client surface; only client painting marks has_pixels = true.
     ok &= wm.move_window(hwnd, 20, 30, 140, 90, true);
     const uint64_t gen1 = snap_generation();
     ok &= gen1 > gen0 && surface0 && surface0->geometry_generation == gen0;
+    const uint64_t nc_dc = gdi.get_window_dc(hwnd);
+    auto surface1_nc = gdi.find_window_surface(hwnd);
+    ok &= nc_dc != 0 && surface1_nc && surface1_nc != surface0;
+    ok &= gdi.fill_rect(nc_dc, WinRect{0, 0, 140, 4}, red_brush);
+    ok &= gdi.release_dc(hwnd, nc_dc);
+    ok &= surface1_nc && !surface1_nc->has_pixels;
+
     PaintStruct64 ps{};
     const uint64_t paint_dc = gdi.begin_paint(hwnd, &ps);
     auto surface1 = gdi.find_window_surface(hwnd);
-    ok &= surface1 && surface1 != surface0 && surface1->width == 140 && surface1->height == 90;
-    ok &= surface1 && surface1->geometry_generation == gen1;
+    ok &= surface1 && surface1 == surface1_nc && surface1->width == 140 && surface1->height == 90;
+    ok &= surface1 && surface1->geometry_generation == gen1 && !surface1->has_pixels;
     if (surface1) {
         const auto pixel = [&](int32_t x, int32_t y) {
             return *reinterpret_cast<const uint32_t*>(
                 surface1->topdown_pixels() + static_cast<size_t>(y) * surface1->stride_bytes +
                 static_cast<size_t>(x) * 4u);
         };
-        // Old 100x80 becomes 113x90 uniformly, centered in 140x90: the side
-        // bars stay COLOR_BTNFACE and the circle is not stretched to 140x90.
-        ok &= pixel(70, 45) == colorref_to_bgra(0x000000FFu);
-        ok &= pixel(0, 0) == 0xFFF0F0F0u && pixel(139, 89) == 0xFFF0F0F0u;
+        // Resized Guest surfaces start clean (COLOR_BTNFACE) in the client
+        // interior with no stale pixels copied forward from the previous layout.
+        ok &= pixel(70, 45) == 0xFFF0F0F0u;
+        ok &= pixel(139, 89) == 0xFFF0F0F0u;
     } else {
         ok = false;
     }
     ok &= surface1 && gdi.fill_rect(paint_dc, WinRect{0, 0, 140, 90}, 0x35000002ULL);
+    ok &= surface1 && surface1->has_pixels;
 
+    // Before EndPaint, the committed surface still points to the last fully
+    // painted surface0; after EndPaint it atomically promotes to surface1.
+    ok &= gdi.find_committed_window_surface(hwnd) == surface0;
     ok &= gdi.end_paint(hwnd, &ps);
+    ok &= gdi.find_committed_window_surface(hwnd) == surface1;
 
+    // Dequeue-time ScreenToClient: post a mouse move at screen (150, 80) while
+    // hwnd is at (20, 30), move hwnd to (100, 30) before dequeue, and verify
+    // fetch_message recomputes lParam relative to the live origin (50, 50).
+    ok &= wm.post_client_mouse_message(hwnd, kWmMouseMove, 1ULL, 150, 80);
+    ok &= wm.move_window(hwnd, 100, 30, 140, 90, false);
+    WinMsg64 moved_msg{};
+    ok &= wm.fetch_message(&moved_msg, hwnd, kWmMouseMove, kWmMouseMove, false, true);
+    const int32_t moved_lx = static_cast<int16_t>(static_cast<uint16_t>(moved_msg.lParam & 0xFFFF));
+    const int32_t moved_ly = static_cast<int16_t>(static_cast<uint16_t>((moved_msg.lParam >> 16) & 0xFFFF));
+    ok &= moved_msg.pt_x == 150 && moved_msg.pt_y == 80 && moved_lx == 50 && moved_ly == 50;
+
+    // Atomic DeferWindowPos batch + RedrawWindow(RDW_UPDATENOW | RDW_ALLCHILDREN)
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"SurfaceGenerationProbe", u"Child", 0x50000000u /*WS_CHILD|WS_VISIBLE*/, 0, 0, 50, 40, hwnd);
+    ok &= child != 0;
+    std::vector<WindowManager::DeferredWindowPosItem> batch{
+        {hwnd, 20, 30, 180, 110, 0x0004u /*SWP_NOZORDER*/},
+        {child, 10, 10, 80, 60, 0x0004u /*SWP_NOZORDER*/},
+    };
+    ok &= wm.apply_deferred_window_pos(batch);
+    WinRect child_rc{};
+    ok &= wm.get_window_rect_local(child, &child_rc) &&
+          child_rc.left == 10 && child_rc.top == 10 &&
+          (child_rc.right - child_rc.left) == 80 && (child_rc.bottom - child_rc.top) == 60;
+    ok &= wm.redraw_window(hwnd, nullptr, 0x0180u /*RDW_UPDATENOW|RDW_ALLCHILDREN*/);
+
+    // WM_PAINT fairness budget: continuous WM_MOUSEMOVE must not starve
+    // pending dirty windows in an unfiltered pump.
+    wm.invalidate_rect(hwnd, nullptr);
+    ok &= wm.post_client_mouse_message(hwnd, kWmMouseMove, 1ULL, 160, 85);
+    WinMsg64 fair_msg{};
+    ok &= wm.fetch_message(&fair_msg, 0, 0, 0, false, true);
+    ok &= fair_msg.message == kWmPaint && fair_msg.hwnd == hwnd;
+    WinMsg64 next_move{};
+    ok &= wm.fetch_message(&next_move, 0, 0, 0, false, true);
+    ok &= next_move.message == kWmMouseMove && next_move.hwnd == hwnd;
+
+    wm.destroy_window(child);
     wm.destroy_window(hwnd);
     gdi.reset_for_tests();
     wm.reset_for_tests();
