@@ -36,6 +36,16 @@ struct CaretAnchorPx {
     float bottom_px = 0.0f;
 };
 
+struct CaretRenderState {
+    uint64_t hwnd = 0;
+    int32_t logical_x = 0;
+    int32_t logical_y = 0;
+    int32_t width = 1;
+    int32_t height = 18;
+    bool visible = false;
+    bool has_pos = false;
+};
+
 using CaretAnchorCallback = std::function<void(const CaretAnchorPx&)>;
 
 struct ImeHostState {
@@ -94,6 +104,7 @@ public:
     void on_load_cursor(uint32_t cursor_id);
     void on_set_cursor(uint32_t cursor_id);
     ImeHostState host_state() const;
+    CaretRenderState caret_render_state() const;
 
     // ---- 256-byte keyboard state & XT scancode lParam synthesis (B.3.3) ----
     void on_key_event(uint64_t focus_hwnd, uint32_t vk, uint8_t xt_scancode, bool is_down,
@@ -140,7 +151,11 @@ private:
 
     ImeHostState host_state_{};
     uint64_t caret_hwnd_ = 0;
+    int32_t caret_width_ = 1;
     int32_t caret_height_ = 18;
+    int32_t caret_x_ = 0;
+    int32_t caret_y_ = 0;
+    bool caret_has_pos_ = false;
 };
 
 void on_ime_commit_utf16(uint32_t target_tid, uint64_t hwnd, const char16_t* text, size_t len);

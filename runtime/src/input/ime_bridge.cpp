@@ -112,8 +112,13 @@ void ImeBridge::on_delete_surrounding_text(uint64_t focus_hwnd, int32_t before_l
     if (focus_hwnd == 0) focus_hwnd = gui::WindowManager::instance().get_focus();
     if (focus_hwnd == 0) return;
 
+    auto& wm = gui::WindowManager::instance();
     for (int32_t i = 0; i < before_len; ++i) {
         on_key_event(focus_hwnd, kVkBack, 0x0Eu, true, false);
+        // Emit WM_CHAR('\b') between KEYDOWN and KEYUP to match Win32
+        // TranslateMessage: SFL text boxes consume WM_CHAR(0x08) for backspace.
+        wm.post_message_hwnd(focus_hwnd, gui::kWmChar, static_cast<uint64_t>(kVkBack),
+                             pack_key_lparam(1, 0x0Eu, false, false, false));
         on_key_event(focus_hwnd, kVkBack, 0x0Eu, false, false);
     }
     for (int32_t i = 0; i < after_len; ++i) {
@@ -122,13 +127,17 @@ void ImeBridge::on_delete_surrounding_text(uint64_t focus_hwnd, int32_t before_l
     }
 }
 
-void ImeBridge::on_create_caret(uint64_t hwnd, int32_t /*width*/, int32_t height) {
+void ImeBridge::on_create_caret(uint64_t hwnd, int32_t width, int32_t height) {
     if (hwnd == 0) hwnd = gui::WindowManager::instance().get_focus();
     std::lock_guard<std::mutex> lk(mu_);
     ++host_state_.create_caret_calls;
     host_state_.caret_visible = false;
     caret_hwnd_ = hwnd;
+    caret_width_ = std::clamp(width <= 0 ? 1 : width, 1, 16);
     caret_height_ = std::clamp(height, 1, 256);
+    caret_x_ = 0;
+    caret_y_ = 0;
+    caret_has_pos_ = false;
     // Entering text editing creates (or recreates) the Win32 caret. This is a
     // host-side signal only; Android's InputMethodManager is driven later by
     // the Kotlin Activity on its own UI thread.
@@ -156,6 +165,10 @@ void ImeBridge::on_destroy_caret() {
     ++host_state_.destroy_caret_calls;
     host_state_.caret_visible = false;
     caret_hwnd_ = 0;
+    caret_width_ = 1;
+    caret_x_ = 0;
+    caret_y_ = 0;
+    caret_has_pos_ = false;
     // Do not leave Android's CursorAnchorInfo pinned to a destroyed control.
     host_state_.caret_anchor = CaretAnchorPx{};
     ++host_state_.caret_anchor_generation;
@@ -164,6 +177,19 @@ void ImeBridge::on_destroy_caret() {
 ImeHostState ImeBridge::host_state() const {
     std::lock_guard<std::mutex> lk(mu_);
     return host_state_;
+}
+
+CaretRenderState ImeBridge::caret_render_state() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    CaretRenderState out{};
+    out.hwnd = caret_hwnd_;
+    out.logical_x = caret_x_;
+    out.logical_y = caret_y_;
+    out.width = caret_width_;
+    out.height = caret_height_;
+    out.visible = host_state_.caret_visible;
+    out.has_pos = caret_has_pos_;
+    return out;
 }
 
 void ImeBridge::note_imm_call(uint32_t which) {
@@ -257,6 +283,11 @@ void ImeBridge::set_caret_pos(uint64_t hwnd, int32_t logical_x, int32_t logical_
     {
         std::lock_guard<std::mutex> lk(mu_);
         ++host_state_.set_caret_pos_calls;
+        caret_hwnd_ = hwnd;
+        caret_x_ = logical_x;
+        caret_y_ = logical_y;
+        caret_height_ = std::clamp(logical_h, 1, 256);
+        caret_has_pos_ = true;
         host_state_.caret_anchor = anchor;
         ++host_state_.caret_anchor_generation;
         cb = caret_cb_;
@@ -411,7 +442,11 @@ void ImeBridge::reset_for_tests() {
     cursor_pos_ = 0;
     host_state_ = ImeHostState{};
     caret_hwnd_ = 0;
+    caret_width_ = 1;
     caret_height_ = 18;
+    caret_x_ = 0;
+    caret_y_ = 0;
+    caret_has_pos_ = false;
     key_state_.fill(0);
     caret_cb_ = nullptr;
     touch_mode_.store(TouchMode::DirectTouch, std::memory_order_release);

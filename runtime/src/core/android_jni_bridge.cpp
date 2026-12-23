@@ -545,6 +545,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         // at desktop origin (0,0). The old in-surface host menu reservation
         // would cover the native title bar and shift all pointer coordinates.
         const int32_t guest_top = 0;
+        const auto caret = recomp::input::ImeBridge::instance().caret_render_state();
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
         for (const auto& ws : wins) {
             if (ws.clip_w <= 0 || ws.clip_h <= 0) continue;
@@ -592,6 +593,24 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
                     dp[1] = sp[1]; // G <- BGRA.G
                     dp[2] = sp[0]; // B <- BGRA.B
                     dp[3] = 255u;
+                }
+            }
+            if (caret.visible && caret.has_pos && caret.hwnd == ws.hwnd) {
+                const int32_t kw = std::max<int32_t>(1, caret.width) * sc;
+                const int32_t kh = std::max<int32_t>(1, caret.height) * sc;
+                const int32_t kx0 = std::max<int32_t>(cx0, (ws.screen_x + caret.logical_x) * sc);
+                const int32_t ky0 = std::max<int32_t>(cy0, (ws.screen_y + caret.logical_y) * sc + guest_top);
+                const int32_t kx1 = std::min<int32_t>(cx1, (ws.screen_x + caret.logical_x) * sc + kw);
+                const int32_t ky1 = std::min<int32_t>(cy1, (ws.screen_y + caret.logical_y) * sc + guest_top + kh);
+                for (int32_t y = ky0; y < ky1; ++y) {
+                    uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+                    for (int32_t x = kx0; x < kx1; ++x) {
+                        uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+                        dp[0] ^= 0xFFu;
+                        dp[1] ^= 0xFFu;
+                        dp[2] ^= 0xFFu;
+                        dp[3] = 255u;
+                    }
                 }
             }
         }
@@ -1146,7 +1165,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnKeyEv
     if (target == 0) return JNI_FALSE;
     const uint32_t msg = (down == JNI_TRUE) ? recomp::gui::kWmKeyDown : recomp::gui::kWmKeyUp;
     wm.post_message_hwnd(target, msg, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
-    if (down == JNI_TRUE && (vk == 0x0D || vk == 0x1B || vk == 0x20 || (vk >= 0x30 && vk <= 0x5A))) {
+    if (down == JNI_TRUE && (vk == 0x08 || vk == 0x0D || vk == 0x1B || vk == 0x20 || (vk >= 0x30 && vk <= 0x5A))) {
         wm.post_message_hwnd(target, recomp::gui::kWmChar, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
     }
     return JNI_TRUE;
@@ -1176,12 +1195,14 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnImeEve
     const std::string utf8 = jstr_to_utf8(env, j_text);
     const std::u16string u16 = recomp::io::utf8_to_utf16(utf8);
     auto& ime = recomp::input::ImeBridge::instance();
+    uint64_t target = recomp::gui::WindowManager::instance().get_focus();
+    if (target == 0) target = s.hwnd;
 
     if (kind == 0) { // setComposingText
-        ime.on_set_composing_text(s.hwnd, u16, cursor_pos);
+        ime.on_set_composing_text(target, u16, cursor_pos);
         s.ime_composing = utf8;
     } else if (kind == 1) { // commitText
-        ime.on_commit_text(s.hwnd, u16);
+        ime.on_commit_text(target, u16);
         const std::u16string res = ime.take_result_utf16();
         const std::u16string& chosen = res.empty() ? u16 : res;
         s.ime_committed += recomp::io::utf16_to_utf8(chosen.c_str());
@@ -1190,13 +1211,13 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnImeEve
         }
         s.ime_composing.clear();
     } else if (kind == 2) { // finishComposing
-        ime.on_finish_composing_text(s.hwnd);
+        ime.on_finish_composing_text(target);
         if (!s.ime_composing.empty()) {
             s.ime_committed += s.ime_composing;
             s.ime_composing.clear();
         }
     } else if (kind == 3) { // deleteSurrounding
-        ime.on_delete_surrounding_text(s.hwnd, del_before, del_after);
+        ime.on_delete_surrounding_text(target, del_before, del_after);
         for (int i = 0; i < del_before && !s.ime_committed.empty(); ++i) {
             // Pop one UTF-8 codepoint
             while (!s.ime_committed.empty() && (static_cast<uint8_t>(s.ime_committed.back()) & 0xC0u) == 0x80u) {
