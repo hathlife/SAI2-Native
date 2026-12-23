@@ -102,14 +102,21 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
         )
         safDialogBridge = SafDialogBridge(this)
-        RecompNativeBridge.hostDialogHandler = { requestId, isSave, _, _ ->
-            if (isSave) {
-                // Never reconnect real Save As to the removed demo snapshot path.
+        RecompNativeBridge.safFlushHandler = { uri, bytes ->
+            safDialogBridge.writeBytesToUri(uri, bytes)
+        }
+        RecompNativeBridge.hostDialogHandler = { requestId, isSave, defaultName, defaultExt ->
+            if (!RecompNativeBridge.loaded) {
                 RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
             } else if (!pendingHostDialogRequestId.compareAndSet(0L, requestId)) {
-                // One Open request is already waiting on the UI picker; never
+                // One document picker request is already active; never
                 // overwrite its id or block this second Guest waiter.
                 RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, "")
+            } else if (isSave) {
+                safDialogBridge.launchSaveDialog(defaultName, defaultExt) { winPath ->
+                    pendingHostDialogRequestId.compareAndSet(requestId, 0L)
+                    RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, winPath ?: "")
+                }
             } else {
                 safDialogBridge.launchOpenDialog { winPath ->
                     // Empty string = user cancelled; non-empty = staged S:\saf path.
@@ -1018,6 +1025,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         // Drop the Activity-bound lambda and release any Guest Open request that
         // was waiting on its picker, so the runtime never holds a dead Activity.
         RecompNativeBridge.hostDialogHandler = null
+        RecompNativeBridge.safFlushHandler = null
         val pending = pendingHostDialogRequestId.getAndSet(0L)
         if (pending != 0L) {
             RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")

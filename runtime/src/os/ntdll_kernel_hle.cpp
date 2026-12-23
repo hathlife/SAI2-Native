@@ -890,6 +890,7 @@ uint64_t hle_CreateFileW(const char16_t* path, uint32_t access, uint32_t /*share
     ent->posix_fd = fd;
     ent->host_path = host_path;
     ent->guest_path = win_path;
+    ent->writable = want_w || (oflags & O_TRUNC) != 0;
     hle_SetLastError(kErrorSuccess);
     return recomp::io::GuestHandleTable::instance().allocate(std::move(ent));
 #else
@@ -1020,7 +1021,7 @@ bool hle_CloseHandle(uint64_t handle) {
     }
     if (ent->delete_on_close && !ent->host_path.empty()) {
         unlink(ent->host_path.c_str());
-    } else if (!ent->guest_path.empty()) {
+    } else if (ent->writable && !ent->guest_path.empty()) {
         flushed_ok = recomp::dialog::SafLeaseTable::instance().flush_if_leased(ent->guest_path);
     }
 #endif

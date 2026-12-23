@@ -8,6 +8,7 @@
 #include <fstream>
 
 #if defined(__linux__) || defined(__ANDROID__)
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -30,6 +31,37 @@ void ensure_dir_tree(const std::string& dir) {
 #else
     (void)dir;
 #endif
+}
+
+uint64_t scan_max_lease_id(const std::string& root) {
+    uint64_t max_id = 0;
+#if defined(__linux__) || defined(__ANDROID__)
+    DIR* dir = opendir(root.c_str());
+    if (!dir) return 0;
+    while (struct dirent* ent = readdir(dir)) {
+        const char* name = ent->d_name;
+        if (!name || name[0] == '\0' || name[0] == '.') continue;
+        uint64_t val = 0;
+        bool numeric = true;
+        for (const char* p = name; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                numeric = false;
+                break;
+            }
+            const uint64_t digit = static_cast<uint64_t>(*p - '0');
+            if (val > (UINT64_MAX - digit) / 10ULL) {
+                numeric = false;
+                break;
+            }
+            val = val * 10ULL + digit;
+        }
+        if (numeric && val > max_id) max_id = val;
+    }
+    closedir(dir);
+#else
+    (void)root;
+#endif
+    return max_id;
 }
 
 std::string to_lower_ascii(std::string s) {
@@ -60,6 +92,13 @@ void SafLeaseTable::set_shadow_root(std::string host_shadow_root) {
     std::lock_guard<std::mutex> lk(mu_);
     shadow_root_ = std::move(host_shadow_root);
     ensure_dir_tree(shadow_root_);
+    const uint64_t max_id = scan_max_lease_id(shadow_root_);
+    if (max_id < UINT64_MAX) {
+        const uint64_t min_next = max_id + 1ULL;
+        uint64_t cur = next_id_.load(std::memory_order_relaxed);
+        while (cur < min_next && !next_id_.compare_exchange_weak(cur, min_next, std::memory_order_relaxed)) {
+        }
+    }
 }
 
 std::string SafLeaseTable::shadow_root() const {

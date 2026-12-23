@@ -35,6 +35,7 @@ struct GuestHandleEntry {
     std::string host_path;
     std::string guest_path;
     bool delete_on_close = false;
+    bool writable = false;
     std::vector<ByteRangeLock> byte_locks;
     std::vector<std::string> find_entries;
     size_t find_cursor = 0;

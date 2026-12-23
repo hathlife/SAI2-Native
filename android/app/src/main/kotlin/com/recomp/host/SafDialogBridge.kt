@@ -3,17 +3,22 @@ package com.recomp.host
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 
 /**
- * Android SAF Open bridge for staging a user-selected document into the Guest filesystem.
+ * Android SAF Open/Save bridge for staging user-selected documents into the Guest filesystem.
  *
- * There is intentionally no Save/CreateDocument path here. The old NTV1 demo
- * writer flushed a raw BGRA snapshot to the chosen URI and could replace a real
- * `.sai2` project. Real SAI owns its own document serialization and save UI.
+ * Custom/unregistered extensions (e.g. `.sai2`, `.psd`, `.clip`) follow the GrazySAI `e221359`
+ * strategy:
+ *  - Send an unregistered `application/x-<ext>` MIME type instead of `application/octet-stream`
+ *    so DocumentsProvider keeps the extension from `EXTRA_TITLE` rather than appending `.bin`.
+ *  - After picking the URI, check `FLAG_SUPPORTS_RENAME` and attempt
+ *    `DocumentsContract.renameDocument` if the provider still altered the display name.
  *
  * Uses platform `Activity.startActivityForResult` in P0 (`android.useAndroidX=false`);
  * migrates to `ActivityResultContracts.StartActivityForResult` when AndroidX is enabled in WP2.5.
@@ -21,7 +26,9 @@ import java.util.Locale
 class SafDialogBridge(private val activity: Activity) {
 
     companion object {
+        private const val TAG = "SAI2-SAF"
         const val REQ_OPEN_DOCUMENT = 0x5A11
+        const val REQ_SAVE_DOCUMENT = 0x5A12
         const val REQ_IMPORT_CERTIFICATE = 0x5A13
         private const val MAX_CERTIFICATE_BYTES = 1024 * 1024
         const val CERT_ERROR_CANCELLED = 0
@@ -30,9 +37,38 @@ class SafDialogBridge(private val activity: Activity) {
         const val CERT_ERROR_TOO_LARGE = 3
         const val CERT_ERROR_EMPTY = 4
         const val CERT_ERROR_STORAGE = 5
+
+        /**
+         * Map a normalized extension (with or without leading dot) to a SAF MIME type.
+         * Unregistered `application/x-<ext>` avoids OEM DocumentsProvider `.bin` tampering
+         * that occurs with `application/octet-stream` (see GrazySAI commit `e221359`).
+         */
+        fun mimeForExtension(rawExt: String): String {
+            val ext = rawExt.trim().trimStart('.').lowercase(Locale.ROOT)
+            return when (ext) {
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "bmp" -> "image/bmp"
+                "tif", "tiff" -> "image/tiff"
+                "gif" -> "image/gif"
+                "webp" -> "image/webp"
+                "ora" -> "image/openraster"
+                "zip" -> "application/zip"
+                "sai2" -> "application/x-sai2"
+                "sai" -> "application/x-sai"
+                "clip" -> "application/x-clip"
+                "psd" -> "application/x-psd"
+                "psb" -> "application/x-psb"
+                "tga" -> "application/x-tga"
+                "" -> "application/octet-stream"
+                else -> "application/x-$ext"
+            }
+        }
     }
 
     private var pendingCallback: ((String?) -> Unit)? = null
+    private var pendingSaveWantedName: String? = null
+    private var pendingSaveExt: String = ""
     private var pendingCertificateCallback: ((File?, Int?) -> Unit)? = null
     private var pendingCertificateDir: File? = null
 
@@ -46,12 +82,62 @@ class SafDialogBridge(private val activity: Activity) {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*" // Prevents .sai2 from being greyed out
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
+                )
             }
             @Suppress("DEPRECATION")
             try {
                 activity.startActivityForResult(intent, REQ_OPEN_DOCUMENT)
             } catch (_: Exception) {
                 pendingCallback = null
+                onResult(null)
+            }
+        }
+    }
+
+    fun launchSaveDialog(defaultName: String, defaultExt: String, onResult: (String?) -> Unit) {
+        activity.runOnUiThread {
+            if (pendingCallback != null || pendingCertificateCallback != null) {
+                onResult(null)
+                return@runOnUiThread
+            }
+            val baseName = defaultName
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .trim()
+                .ifEmpty { "untitled" }
+            val extFromParam = defaultExt.trim().trimStart('.').lowercase(Locale.ROOT)
+            val dotIndex = baseName.lastIndexOf('.')
+            val extFromName = if (dotIndex > 0) baseName.substring(dotIndex + 1).trim().lowercase(Locale.ROOT) else ""
+            val normalizedExt = if (extFromParam.isNotEmpty()) ".$extFromParam"
+            else if (extFromName.isNotEmpty()) ".$extFromName"
+            else ""
+            val wantedName = when {
+                normalizedExt.isEmpty() -> baseName
+                baseName.lowercase(Locale.ROOT).endsWith(normalizedExt) -> baseName
+                extFromParam.isNotEmpty() && dotIndex > 0 -> baseName.substring(0, dotIndex) + normalizedExt
+                else -> baseName + normalizedExt
+            }
+
+            pendingCallback = onResult
+            pendingSaveWantedName = wantedName
+            pendingSaveExt = normalizedExt
+
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mimeForExtension(normalizedExt)
+                putExtra(Intent.EXTRA_TITLE, wantedName)
+            }
+            @Suppress("DEPRECATION")
+            try {
+                activity.startActivityForResult(intent, REQ_SAVE_DOCUMENT)
+            } catch (_: Exception) {
+                pendingCallback = null
+                pendingSaveWantedName = null
+                pendingSaveExt = ""
                 onResult(null)
             }
         }
@@ -93,7 +179,11 @@ class SafDialogBridge(private val activity: Activity) {
 
     fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         if (requestCode == REQ_IMPORT_CERTIFICATE) {
-            handleCertificateResult(resultCode, data)
+            handleCertificateResult(requestCode, data, resultCode)
+            return true
+        }
+        if (requestCode == REQ_SAVE_DOCUMENT) {
+            handleSaveResult(resultCode, data)
             return true
         }
         if (requestCode != REQ_OPEN_DOCUMENT) return false
@@ -104,12 +194,111 @@ class SafDialogBridge(private val activity: Activity) {
         }
 
         val name = queryDisplayName(uri) ?: "untitled"
+        takePersistableReadWrite(uri, data?.flags ?: 0)
         val shadowPath = stageUriToShadowFile(uri, name)
         finish(shadowPath)
         return true
     }
 
-    private fun handleCertificateResult(resultCode: Int, data: Intent?) {
+    private fun takePersistableReadWrite(uri: Uri, intentFlags: Int) {
+        val takeFlags = intentFlags and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (takeFlags == 0) return
+        try {
+            activity.contentResolver.takePersistableUriPermission(uri, takeFlags)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "SAF takePersistableUriPermission failed for $uri (flags=0x${takeFlags.toString(16)})", e)
+        }
+    }
+
+    private fun handleSaveResult(resultCode: Int, data: Intent?) {
+        val wanted = pendingSaveWantedName
+        val expectedExt = pendingSaveExt
+        pendingSaveWantedName = null
+        pendingSaveExt = ""
+        var uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null) {
+            finish(null)
+            return
+        }
+        takePersistableReadWrite(uri, data?.flags ?: 0)
+        // Preserve custom extensions when a DocumentsProvider alters the requested name
+        // (matching GrazySAI commit e221359).
+        if (!wanted.isNullOrEmpty()) {
+            val actual = queryDisplayName(uri)
+            if (actual != wanted) {
+                if (!canRename(uri)) {
+                    Log.w(TAG, "SAF provider does not support rename: $actual (wanted $wanted)")
+                } else {
+                    try {
+                        val renamed = DocumentsContract.renameDocument(activity.contentResolver, uri, wanted)
+                        if (renamed != null) {
+                            uri = renamed
+                            val after = queryDisplayName(uri)
+                            if (after != wanted) {
+                                Log.w(TAG, "SAF rename left name $after, wanted $wanted")
+                            }
+                        } else {
+                            Log.w(TAG, "SAF rename returned null for $actual")
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "SAF rename failed for $actual", e)
+                    }
+                }
+            }
+        }
+        val finalName = queryDisplayName(uri) ?: wanted ?: "untitled$expectedExt"
+        val winPath = if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeRegisterSaveSafLease(uri.toString(), finalName, expectedExt)
+                .ifEmpty { null }
+        } else {
+            null
+        }
+        finish(winPath)
+    }
+
+    /** Check FLAG_SUPPORTS_RENAME; if flags are unavailable, fall back to trying rename. */
+    private fun canRename(uri: Uri): Boolean {
+        try {
+            activity.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+                    if (idx >= 0) {
+                        return (cursor.getInt(idx) and DocumentsContract.Document.FLAG_SUPPORTS_RENAME) != 0
+                    }
+                }
+            }
+        } catch (_: RuntimeException) {
+        }
+        return true
+    }
+
+    fun writeBytesToUri(uriString: String, bytes: ByteArray): Boolean {
+        return try {
+            val uri = Uri.parse(uriString)
+            val out = activity.contentResolver.openOutputStream(uri, "wt")
+                ?: activity.contentResolver.openOutputStream(uri, "w")
+                ?: return false
+            out.use { stream ->
+                stream.write(bytes)
+                stream.flush()
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "SAF writeBytesToUri failed for $uriString", e)
+            false
+        }
+    }
+
+    private fun handleCertificateResult(requestCode: Int, data: Intent?, resultCode: Int) {
+        @Suppress("UNUSED_VARIABLE")
+        val unused = requestCode
         val callback = pendingCertificateCallback
         val targetDir = pendingCertificateDir
         pendingCertificateCallback = null
@@ -205,5 +394,4 @@ class SafDialogBridge(private val activity: Activity) {
         val winPath = RecompNativeBridge.nativeLoadCanvasFromSafBytes(uri.toString(), displayName, bytes)
         return winPath.ifEmpty { null }
     }
-
 }

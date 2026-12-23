@@ -171,6 +171,7 @@ HostDialogPromptGate& host_dialog_gate() {
 JavaVM* g_host_java_vm = nullptr;
 jclass g_bridge_class_global = nullptr;
 jmethodID g_host_dialog_request_mid = nullptr;
+jmethodID g_saf_flush_request_mid = nullptr;
 
 std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     if (!js) return {};
@@ -181,14 +182,56 @@ std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     return out;
 }
 
-bool android_dialog_prompt(bool is_save, const std::string& default_name, const std::string& default_ext,
-                           std::string& out_win_path) {
-    // Real SAI's Save As is intentionally not routed through the removed NTV1
-    // snapshot writer. Only its real Open dialog uses the staged-file bridge.
-    if (is_save) {
-        LOGW("SAI dialog prompt: GetSaveFileNameW is not connected to the legacy demo writer");
+bool android_saf_flush(const recomp::dialog::SafLeaseEntry& entry, const std::vector<uint8_t>& bytes) {
+    // Only writable CloseHandle / atomic MoveFileExW calls invoke flush_if_leased,
+    // so both Save leases and writable Open leases can safely write back here.
+    if (!g_host_java_vm || !g_bridge_class_global || !g_saf_flush_request_mid) {
+        LOGW("SAF flush: Kotlin flush callback is not registered");
         return false;
     }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>("SAI2-SafFlush");
+        args.group = nullptr;
+        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            LOGW("SAF flush: AttachCurrentThread failed");
+            return false;
+        }
+        attached_here = true;
+    }
+    jstring j_uri = env->NewStringUTF(entry.content_uri.c_str());
+    jbyteArray j_bytes = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    bool ok = false;
+    if (j_uri && j_bytes) {
+        if (!bytes.empty()) {
+            env->SetByteArrayRegion(j_bytes, 0, static_cast<jsize>(bytes.size()),
+                                    reinterpret_cast<const jbyte*>(bytes.data()));
+        }
+        const jboolean res = env->CallStaticBooleanMethod(
+            g_bridge_class_global, g_saf_flush_request_mid, j_uri, j_bytes);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            LOGW("SAF flush: Kotlin writeback threw an exception");
+            ok = false;
+        } else {
+            ok = (res == JNI_TRUE);
+        }
+    }
+    if (j_uri) env->DeleteLocalRef(j_uri);
+    if (j_bytes) env->DeleteLocalRef(j_bytes);
+    if (attached_here) g_host_java_vm->DetachCurrentThread();
+    LOGI("SAF flush: lease=%llu name='%s' bytes=%zu ok=%d",
+         static_cast<unsigned long long>(entry.lease_id), entry.display_name.c_str(),
+         bytes.size(), ok ? 1 : 0);
+    return ok;
+}
+
+bool android_dialog_prompt(bool is_save, const std::string& default_name, const std::string& default_ext,
+                           std::string& out_win_path) {
     if (!g_host_java_vm || !g_bridge_class_global || !g_host_dialog_request_mid) {
         LOGW("SAI dialog prompt: Kotlin host bridge is not registered");
         return false;
@@ -220,10 +263,11 @@ bool android_dialog_prompt(bool is_save, const std::string& default_name, const 
     }
     jstring j_default = env->NewStringUTF(default_name.c_str());
     jstring j_ext = env->NewStringUTF(default_ext.c_str());
-    LOGI("SAI dialog prompt: dispatch GetOpenFileNameW request=%llu default='%s' ext='%s'",
+    LOGI("SAI dialog prompt: dispatch %s request=%llu default='%s' ext='%s'",
+         is_save ? "GetSaveFileNameW" : "GetOpenFileNameW",
          static_cast<unsigned long long>(request_id), default_name.c_str(), default_ext.c_str());
     env->CallStaticVoidMethod(g_bridge_class_global, g_host_dialog_request_mid,
-                              static_cast<jlong>(request_id), JNI_FALSE, j_default, j_ext);
+                              static_cast<jlong>(request_id), is_save ? JNI_TRUE : JNI_FALSE, j_default, j_ext);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
@@ -393,6 +437,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             jclass global_cls = static_cast<jclass>(env->NewGlobalRef(bridge_cls));
             jmethodID mid = env->GetStaticMethodID(
                 bridge_cls, "onHostDialogRequest", "(JZLjava/lang/String;Ljava/lang/String;)V");
+            jmethodID flush_mid = env->GetStaticMethodID(
+                bridge_cls, "onSafFlushRequest", "(Ljava/lang/String;[B)Z");
             if (global_cls && mid) {
                 g_host_java_vm = vm;
                 g_bridge_class_global = global_cls;
@@ -402,6 +448,14 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             } else {
                 env->ExceptionClear();
                 LOGW("SAI dialog prompt: Kotlin onHostDialogRequest method is missing");
+            }
+            if (global_cls && flush_mid) {
+                g_saf_flush_request_mid = flush_mid;
+                recomp::dialog::SafLeaseTable::instance().set_flush_callback(&android_saf_flush);
+                LOGI("SAF flush: registered Kotlin URI writeback callback");
+            } else {
+                env->ExceptionClear();
+                LOGW("SAF flush: Kotlin onSafFlushRequest method is missing");
             }
         }
     }
@@ -1699,6 +1753,25 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadCanv
                         static_cast<size_t>(s.width) * static_cast<size_t>(s.height) * 4u);
         }
     }
+    return env->NewStringUTF(entry.shadow_win_path.c_str());
+}
+
+// Register a write-back SAF lease for Save / Save As / Export.
+// Guest writes to the returned S:\saf\<id>\<name> path; CloseHandle / MoveFileExW
+// automatically flushes bytes back to the content:// URI through onSafFlushRequest.
+JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRegisterSaveSafLease(
+    JNIEnv* env, jclass /*cls*/, jstring j_uri, jstring j_display_name, jstring j_expected_ext) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const std::string uri = jstr_to_utf8(env, j_uri);
+    const std::string name = jstr_to_utf8(env, j_display_name);
+    const std::string ext = jstr_to_utf8(env, j_expected_ext);
+    if (uri.empty()) return env->NewStringUTF("");
+    const auto entry = recomp::dialog::SafLeaseTable::instance().register_save_lease(uri, name, ext);
+    s.active_saf_win_path = entry.shadow_win_path;
+    LOGI("SAF save lease: id=%llu uri='%s' name='%s' win='%s'",
+         static_cast<unsigned long long>(entry.lease_id), uri.c_str(),
+         entry.display_name.c_str(), entry.shadow_win_path.c_str());
     return env->NewStringUTF(entry.shadow_win_path.c_str());
 }
 

@@ -22,6 +22,9 @@ object RecompNativeBridge {
     @Volatile
     var hostDialogHandler: ((Long, Boolean, String, String) -> Unit)? = null
 
+    @Volatile
+    var safFlushHandler: ((String, ByteArray) -> Boolean)? = null
+
     @JvmStatic
     fun onHostDialogRequest(requestId: Long, isSave: Boolean, defaultName: String, defaultExt: String) {
         val handler = hostDialogHandler
@@ -33,6 +36,16 @@ object RecompNativeBridge {
             handler(requestId, isSave, defaultName, defaultExt)
         } catch (_: Throwable) {
             nativeCompleteHostDialogRequest(requestId, "")
+        }
+    }
+
+    @JvmStatic
+    fun onSafFlushRequest(uri: String, bytes: ByteArray): Boolean {
+        val handler = safFlushHandler ?: return false
+        return try {
+            handler(uri, bytes)
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -125,6 +138,9 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeLoadCanvasFromSafBytes(uri: String, displayName: String, bytes: ByteArray): String
+
+    @JvmStatic
+    external fun nativeRegisterSaveSafLease(uri: String, displayName: String, expectedExt: String): String
 
     @JvmStatic
     external fun nativeCompleteHostDialogRequest(requestId: Long, chosenWinPath: String)

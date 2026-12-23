@@ -153,14 +153,48 @@ void init_com_vtables() {
     });
 }
 
+std::string extract_filter_ext(uint64_t lpstr_filter, uint32_t filter_index) {
+    if (!lpstr_filter) return {};
+    const auto* p = reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(lpstr_filter));
+    const uint32_t target = filter_index == 0u ? 1u : filter_index;
+    for (uint32_t idx = 1u; ; ++idx) {
+        if (*p == 0) break; // double-NUL end
+        while (*p != 0) ++p; // skip display label
+        ++p;
+        if (*p == 0) break; // malformed pair
+        const char16_t* pat_start = p;
+        while (*p != 0) ++p;
+        if (idx == target) {
+            std::string pat = io::utf16_to_utf8(pat_start);
+            const size_t semi = pat.find(';');
+            if (semi != std::string::npos) pat.resize(semi);
+            const size_t dot = pat.find_last_of('.');
+            if (dot != std::string::npos && dot + 1 < pat.size()) {
+                std::string ext = pat.substr(dot + 1);
+                if (ext != "*" && ext.find_first_of("*?\\/") == std::string::npos) {
+                    return "." + ext;
+                }
+            }
+            return {};
+        }
+        ++p;
+    }
+    return {};
+}
+
 int32_t run_common_file_dialog(OpenFileNameW64* ofn, bool is_save) {
     if (!ofn || !ofn->lpstrFile || ofn->nMaxFile == 0) return 0;
     const std::string def_name =
         io::utf16_to_utf8(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(ofn->lpstrFile)));
-    const std::string def_ext =
-        ofn->lpstrDefExt
-            ? ("." + io::utf16_to_utf8(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(ofn->lpstrDefExt))))
-            : "";
+    std::string def_ext;
+    if (ofn->lpstrDefExt) {
+        const std::string raw =
+            io::utf16_to_utf8(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(ofn->lpstrDefExt)));
+        if (!raw.empty()) def_ext = (raw[0] == '.') ? raw : ("." + raw);
+    }
+    if (def_ext.empty()) {
+        def_ext = extract_filter_ext(ofn->lpstrFilter, ofn->nFilterIndex);
+    }
     std::string chosen_win_path;
     const bool ok = SafLeaseTable::instance().invoke_dialog_prompt(is_save, def_name, def_ext, chosen_win_path);
     // Invalidate owner window on return from modal SAF dialog so canvas never stays black (Appendix I.3.1)!
