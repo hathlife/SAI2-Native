@@ -8,6 +8,7 @@ runtime/steam_ifaces.inc
 tests/lift-stats.txt
 scripts/toolchain.local.psd1
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/app/.cxx/
