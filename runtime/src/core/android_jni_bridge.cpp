@@ -412,7 +412,13 @@ void draw_segment_locked(InteractiveRuntimeState& s, float x0, float y0, float x
 extern "C" {
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRuntime(
-    JNIEnv* env, jclass bridge_cls, jstring j_sandbox_root, jstring j_saf_root, jstring j_locale) {
+    JNIEnv* env, jclass bridge_cls, jstring j_sandbox_root, jstring j_saf_root, jstring j_locale,
+    jstring j_android_id) {
+    const std::string android_id = jstr_to_utf8(env, j_android_id);
+    if (!recomp::os::hle_SetAndroidIdMachineSeed(android_id)) {
+        LOGW("nativeInitRuntime: machine identity v2 unavailable (ANDROID_ID missing, invalid, or changed in-process)");
+        return env->NewStringUTF("runtime=error machine_identity_v2=unavailable");
+    }
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
 
@@ -484,7 +490,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
 
     char buf[512];
     std::snprintf(buf, sizeof(buf),
-                  "runtime=ok locale=%s fonts=%zu vk_hw=%d gpu=%s wt_hctx=0x%llx",
+                  "runtime=ok machine_identity=v2 locale=%s fonts=%zu vk_hw=%d gpu=%s wt_hctx=0x%llx",
                   s.active_locale.c_str(), fonts, vk.hardware_vulkan_ready ? 1 : 0,
                   vk.device_name.empty() ? "none" : vk.device_name.c_str(),
                   static_cast<unsigned long long>(s.wt_hctx));
@@ -547,6 +553,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     // must not rescale pen/mouse coordinates a second time.
     recomp::gui::WindowManager::instance().set_desktop_metrics(
         logical_w, logical_h, static_cast<float>(s.guest_scale));
+    recomp::gui::set_host_dpi(static_cast<uint32_t>(std::lround(96.0f * s.dpi_scale)));
     recomp::wintab::WinTabManager::instance().set_logical_desktop(logical_w, logical_h);
     recomp::wintab::StylusInputRouter::instance().set_surface_metrics(
         static_cast<float>(width),

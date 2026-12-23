@@ -2494,6 +2494,14 @@ void u32_GetWindowRect(CPUContext* c) {
     c->gpr[0] = recomp::gui::WindowManager::instance().get_window_rect(a1(c), ptr_of<recomp::gui::WinRect>(a2(c))) ? 1ULL : 0ULL;
 }
 void u32_AdjustWindowRectEx(CPUContext* c) { note_api(1, "user32!AdjustWindowRectEx"); c->gpr[0] = 1ULL; }
+void u32_AdjustWindowRectExForDpi(CPUContext* c) {
+    note_api(1, "user32!AdjustWindowRectExForDpi");
+    // Window geometry is already expressed in physical guest pixels and
+    // non-client insets are produced by SAI's WM_NCCALCSIZE path. Keep the
+    // rect semantics of AdjustWindowRectEx here, but report success so SAI2's
+    // per-monitor-DPI feature probe can proceed to GetDpiForMonitor.
+    c->gpr[0] = 1ULL;
+}
 void u32_ClientToScreen(CPUContext* c) {
     note_api(1, "user32!ClientToScreen");
     auto* pt = ptr_of<int32_t>(a2(c));
@@ -3027,6 +3035,19 @@ void u32_SystemParametersInfoW(CPUContext* c) {
     c->gpr[0] = 1ULL;
 }
 void u32_MonitorFromAny(CPUContext* c) { note_api(1, "user32!MonitorFrom*"); c->gpr[0] = 0x35000001ULL; }
+void shcore_GetDpiForMonitor(CPUContext* c) {
+    note_api(3, "shcore!GetDpiForMonitor");
+    auto* dpi_x = ptr_of<uint32_t>(a3(c));
+    auto* dpi_y = ptr_of<uint32_t>(a4(c));
+    if (!dpi_x || !dpi_y) {
+        c->gpr[0] = 0x80070057ULL; // E_INVALIDARG
+        return;
+    }
+    const uint32_t dpi = recomp::gui::get_host_dpi();
+    *dpi_x = dpi;
+    *dpi_y = dpi;
+    c->gpr[0] = 0ULL; // S_OK
+}
 void u32_GetMonitorInfoW(CPUContext* c) {
     note_api(1, "user32!GetMonitorInfoW");
     auto* p = ptr_of<uint8_t>(a2(c));
@@ -3587,7 +3608,7 @@ void gdi_GetDeviceCaps(CPUContext* c) {
     case 10: c->gpr[0] = recomp::gui::WindowManager::instance().get_system_metrics(1); break; // VERTRES
     case 12: c->gpr[0] = 32ULL; break;                                                       // BITSPIXEL
     case 14: c->gpr[0] = 1ULL; break;                                                        // PLANES
-    case 88: case 90: c->gpr[0] = 96ULL; break;                                              // LOGPIXELSX / Y
+    case 88: case 90: c->gpr[0] = recomp::gui::get_host_dpi(); break;                         // LOGPIXELSX / Y
     default: c->gpr[0] = 0ULL; break;
     }
 }
@@ -5044,6 +5065,7 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "GetClientRect", &u32_GetClientRect);
         reg("user32.dll", "GetWindowRect", &u32_GetWindowRect);
         reg("user32.dll", "AdjustWindowRectEx", &u32_AdjustWindowRectEx);
+        reg("user32.dll", "AdjustWindowRectExForDpi", &u32_AdjustWindowRectExForDpi);
         reg("user32.dll", "ClientToScreen", &u32_ClientToScreen);
         reg("user32.dll", "ScreenToClient", &u32_ScreenToClient);
         reg("user32.dll", "MapWindowPoints", &u32_MapWindowPoints);
@@ -5292,6 +5314,9 @@ void register_sai2_win32_iat_hle() {
         reg("dwmapi.dll", "DwmGetWindowAttribute", &dwm_GetWindowAttribute);
         reg("dwmapi.dll", "DwmSetWindowAttribute", &dwm_SetWindowAttribute);
         reg("dwmapi.dll", "DwmFlush", &dwm_Flush);
+
+        mm.register_hle_module("shcore.dll");
+        reg("shcore.dll", "GetDpiForMonitor", &shcore_GetDpiForMonitor);
     });
 }
 

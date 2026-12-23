@@ -54,6 +54,8 @@ std::mutex g_os_cfg_mu;
 std::string g_active_locale = "en";
 std::string g_c_drive_root = "/tmp/sai2_c";
 std::string g_saf_shadow_root = "/tmp/sai2_saf";
+std::mutex g_machine_seed_mu;
+std::string g_android_id_machine_seed;
 
 std::once_flag g_ptr_cookie_once;
 uint64_t g_ptr_cookie = 0x5A12C001DEADBEEFULL;
@@ -247,6 +249,27 @@ std::string find_case_insensitive_child(const std::string& dir, const std::strin
 }
 
 } // namespace
+
+bool hle_SetAndroidIdMachineSeed(const std::string& android_id) {
+    // ANDROID_ID is a 64-bit value represented as 16 hexadecimal digits.
+    // Fail closed rather than silently deriving an identity from build props.
+    if (android_id.size() != 16) return false;
+    for (const char c : android_id) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    const std::string canonical = to_lower_ascii(android_id);
+    std::lock_guard<std::mutex> lk(g_machine_seed_mu);
+    if (!g_android_id_machine_seed.empty()) {
+        // Identity is process-wide immutable. A recreated Activity passes the
+        // same value; switching seeds mid-process would change System ID while
+        // SAI2 holds state derived from the first seed.
+        return g_android_id_machine_seed == canonical;
+    }
+    g_android_id_machine_seed = canonical;
+    return true;
+}
 
 // ============================================================================
 // Active Locale & 5-Codepage Implementation
@@ -1125,17 +1148,26 @@ bool hle_DeviceIoControl(uint64_t /*handle*/, uint32_t ioctl_code, const void* i
         std::string vendor = "ANDROID";
         std::string product = "SAI2 Virtual Storage";
         std::string revision = "1.0";
-        std::string hardware_seed = "SAI2-ANDROID";
-#if defined(__ANDROID__)
-        for (const char* key : {"ro.serialno", "ro.boot.serialno", "ro.product.manufacturer",
-                                "ro.product.model", "ro.product.device", "ro.build.fingerprint"}) {
-            char prop[PROP_VALUE_MAX]{};
-            if (__system_property_get(key, prop) > 0 && prop[0]) {
-                hardware_seed += "|";
-                hardware_seed += prop;
-            }
+        std::string android_id;
+        {
+            std::lock_guard<std::mutex> lk(g_machine_seed_mu);
+            android_id = g_android_id_machine_seed;
         }
+        std::string hardware_seed;
+        if (!android_id.empty()) {
+            // v2 is deliberately namespaced so it can never collide with the
+            // old build-property based System ID. Keep this derivation frozen:
+            // changing it invalidates every already-issued SAI2 certificate.
+            hardware_seed = "SAI2-ANDROID-ID-V2|" + android_id;
+        } else {
+#if defined(__ANDROID__)
+            hle_SetLastError(kErrorNotSupported);
+            return false;
+#else
+            // Host-only test runtimes keep the legacy deterministic seed.
+            hardware_seed = "SAI2-ANDROID";
 #endif
+        }
         uint64_t fnv = 1469598103934665603ULL;
         uint64_t fnv_tail = 1099511628211ULL;
         for (unsigned char ch : hardware_seed) { fnv ^= ch; fnv *= 1099511628211ULL; }

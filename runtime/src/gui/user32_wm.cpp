@@ -11,6 +11,8 @@ namespace recomp::gui {
 
 namespace {
 
+std::atomic<uint32_t> g_host_dpi{96};
+
 std::u16string to_lower_u16(const char16_t* s) {
     std::u16string out;
     if (!s) return out;
@@ -23,6 +25,14 @@ std::u16string to_lower_u16(const char16_t* s) {
 }
 
 } // namespace
+
+void set_host_dpi(uint32_t dpi) noexcept {
+    g_host_dpi.store(dpi >= 96u ? dpi : 96u, std::memory_order_relaxed);
+}
+
+uint32_t get_host_dpi() noexcept {
+    return g_host_dpi.load(std::memory_order_relaxed);
+}
 
 uint64_t WindowManager::register_native_wndproc(NativeWndProcFn fn) {
     std::lock_guard<std::mutex> lk(mu_);

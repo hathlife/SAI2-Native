@@ -22,6 +22,11 @@ extern uint32_t current_guest_tid() noexcept;
 
 namespace recomp::gui {
 
+// Physical host display DPI advertised through Win32 DPI APIs. Kept outside
+// WindowManager so its binary layout stays stable across incremental builds.
+void set_host_dpi(uint32_t dpi) noexcept;
+uint32_t get_host_dpi() noexcept;
+
 // Core Win32 WM_* message constants
 inline constexpr uint32_t kWmNull = 0x0000u;
 inline constexpr uint32_t kWmCreate = 0x0001u;
@@ -262,7 +267,6 @@ public:
         desktop_h_.store(logical_h > 0 ? logical_h : 1080, std::memory_order_relaxed);
         dpi_scale_.store(dpi_scale > 0.1f ? dpi_scale : 1.0f, std::memory_order_relaxed);
     }
-
     int32_t get_system_metrics(int32_t index) const noexcept {
         switch (index) {
         case kSmCxScreen: return desktop_w_.load(std::memory_order_relaxed);

@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.view.Choreographer
 import android.view.Gravity
@@ -247,6 +248,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
     private var sai2LoadedSummary: String = ""
     private var sai2Booted: Boolean = false
+    @Volatile
+    private var machineIdentityReady: Boolean = false
     private var bootSai2Btn: Button? = null
     private lateinit var sai2InstallDir: File
     private val pendingHostDialogRequestId = AtomicLong(0L)
@@ -256,6 +259,19 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         if (surfaceReady.get()) {
             onEventDrivenPresent()
         }
+    }
+
+    private fun readMachineIdentityAndroidId(): String? {
+        val raw = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)?.trim()
+        val valid = raw != null && raw.length == 16 &&
+            raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        if (!valid) {
+            // Never log the identifier itself, and never fall back to build
+            // fingerprint props (a security patch would change the System ID).
+            Log.e(TAG, "Machine identity v2: ANDROID_ID missing or not 16 hex digits")
+            return null
+        }
+        return raw!!.lowercase(java.util.Locale.ROOT)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -300,21 +316,29 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         sai2InstallDir = File(sandboxRoot, "Program Files/PaintTool SAI Ver.2").apply { mkdirs() }
         extractBundledAssetsIfPresent("sai2", sai2InstallDir)
 
-        if (RecompNativeBridge.loaded) {
-            val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale)
+        val machineSeed = if (RecompNativeBridge.loaded) readMachineIdentityAndroidId() else null
+        if (RecompNativeBridge.loaded && machineSeed != null) {
+            val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale, machineSeed)
             Log.i(TAG, "Init: $initSummary")
-            configureDisplayColorProfile()
-            val sai2Pe = File(sai2InstallDir, "sai2.exe")
-            if (sai2Pe.isFile) {
-                // Use bare soname so Android linker64 resolves librecomp_sai2.so directly from APK
-                // even when extractNativeLibs=false (default on AGP/API 29+).
-                sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, "librecomp_sai2.so")
-                Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
-                lastSoftKeyboardRequestGeneration =
-                    RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
+            machineIdentityReady = initSummary.startsWith("runtime=ok")
+            if (machineIdentityReady) {
+                configureDisplayColorProfile()
+                val sai2Pe = File(sai2InstallDir, "sai2.exe")
+                if (sai2Pe.isFile) {
+                    // Use bare soname so Android linker64 resolves librecomp_sai2.so directly from APK
+                    // even when extractNativeLibs=false (default on AGP/API 29+).
+                    sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, "librecomp_sai2.so")
+                    Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
+                    lastSoftKeyboardRequestGeneration =
+                        RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
+                } else {
+                    Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
+                }
             } else {
-                Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
+                Log.e(TAG, "Machine identity v2 setup failed; SAI2 load skipped to avoid an unstable System ID")
             }
+        } else if (RecompNativeBridge.loaded) {
+            Log.e(TAG, "Machine identity v2 unavailable; SAI2 load skipped")
         }
 
         localeController.lifecycleHook = object : LocaleShellController.GuestLifecycleHook {
@@ -561,7 +585,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun triggerRealSai2Boot() {
-        if (!RecompNativeBridge.loaded) return
+        if (!RecompNativeBridge.loaded || !machineIdentityReady) return
         val crashLog = File(filesDir, "sai2_boot_crash.log").absolutePath
         val res = RecompNativeBridge.nativeLaunchRealSai2Entry(crashLog)
         Log.i(TAG, "Real SAI2 Boot: $res")
@@ -593,7 +617,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun onBootSai2Button() {
-        if (!RecompNativeBridge.loaded) return
+        if (!RecompNativeBridge.loaded || !machineIdentityReady) return
         if (RecompNativeBridge.nativeGetSai2LifecycleState() == 0) {
             triggerRealSai2Boot()
         } else {
@@ -603,7 +627,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun updateBootSai2Button() {
         val button = bootSai2Btn ?: return
-        if (!RecompNativeBridge.loaded) {
+        if (!RecompNativeBridge.loaded || !machineIdentityReady) {
             button.text = hudContext.getString(R.string.recomp_hud_boot_sai2)
             button.isEnabled = false
             return

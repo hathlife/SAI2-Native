@@ -172,6 +172,10 @@ bool hle_DeleteFileW(const char16_t* path);
 bool hle_GetFileInformationByHandle(uint64_t handle, ByHandleFileInformation* out_info);
 bool hle_DeviceIoControl(uint64_t handle, uint32_t ioctl_code, const void* in_buf, uint32_t in_sz,
                          void* out_buf, uint32_t out_sz, uint32_t* out_returned);
+// Machine identity v2: the Android host supplies Settings.Secure.ANDROID_ID
+// once per process before SAI2 boots. It replaces all volatile build props in
+// the synthetic storage serial consumed by SAI2 for its System ID.
+bool hle_SetAndroidIdMachineSeed(const std::string& android_id);
 
 // File Mapping (writable files pre-expanded via ftruncate64 before low-39-bit mmap -> zero SIGBUS!)
 uint64_t hle_CreateFileMappingW(uint64_t file_handle, uint32_t protect, uint32_t max_size_hi,

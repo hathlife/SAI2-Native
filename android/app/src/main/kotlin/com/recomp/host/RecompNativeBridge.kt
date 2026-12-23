@@ -59,7 +59,12 @@ object RecompNativeBridge {
     }
 
     @JvmStatic
-    external fun nativeInitRuntime(sandboxRoot: String, safRoot: String, localeTag: String): String
+    external fun nativeInitRuntime(
+        sandboxRoot: String,
+        safRoot: String,
+        localeTag: String,
+        androidId: String,
+    ): String
 
     @JvmStatic
     external fun nativeResizeCanvas(width: Int, height: Int, dpiScale: Float): Boolean

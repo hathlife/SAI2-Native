@@ -559,7 +559,42 @@ bool test_gate5_sai2_9_hard_gates() {
 // ============================================================================
 // Gate 6: ntdll / KernelCore Android Native Semantics & Clean-Room Line-Preserving INI
 // ============================================================================
+std::string query_storage_descriptor_serial() {
+    const uint8_t query[8]{};
+    std::vector<uint8_t> desc(512, 0);
+    uint32_t returned = 0;
+    if (!hle_DeviceIoControl(0, kIoctlStorageQueryProperty, query, sizeof(query),
+                             desc.data(), static_cast<uint32_t>(desc.size()), &returned) ||
+        returned < 28) {
+        return {};
+    }
+    uint32_t serial_off = 0;
+    std::memcpy(&serial_off, desc.data() + 24, sizeof(serial_off));
+    if (serial_off >= returned) return {};
+    return std::string(reinterpret_cast<const char*>(desc.data() + serial_off));
+}
+
+bool test_machine_identity_v2_seed() {
+    // Validation is strict: missing, short and non-hex values must not set a seed.
+    if (hle_SetAndroidIdMachineSeed("") || hle_SetAndroidIdMachineSeed("0123456789abcde") ||
+        hle_SetAndroidIdMachineSeed("0123456789abcdeg")) {
+        return false;
+    }
+    const std::string legacy_serial = query_storage_descriptor_serial();
+    if (!hle_SetAndroidIdMachineSeed("0123456789abcdef")) return false;
+    const std::string first = query_storage_descriptor_serial();
+    if (first.size() != 64 || first == legacy_serial) return false;
+    // Uppercase input canonicalizes to the same process-wide identity.
+    if (!hle_SetAndroidIdMachineSeed("0123456789ABCDEF")) return false;
+    if (query_storage_descriptor_serial() != first) return false;
+    // A different value must not change the identity after SAI2 state may exist.
+    if (hle_SetAndroidIdMachineSeed("fedcba9876543210")) return false;
+    if (query_storage_descriptor_serial() != first) return false;
+    return true;
+}
+
 bool test_gate6_ntdll_kernel_and_cleanroom_ini() {
+    if (!test_machine_identity_v2_seed()) return false;
     auto& saf = SafLeaseTable::instance();
     std::vector<uint8_t> renamed_saf_bytes;
     saf.set_flush_callback([&](const SafLeaseEntry& /*e*/, const std::vector<uint8_t>& b) {
