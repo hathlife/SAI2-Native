@@ -79,7 +79,8 @@ struct Utf32Unit {
 // exact same cell sequence.
 bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px,
                          const char16_t* text, int32_t count, std::vector<TextGlyphAdvance>* out_advances,
-                         int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr) {
+                         int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr,
+                         int32_t* out_ascender_px = nullptr) {
     if (chain.empty() || !text || count <= 0) return false;
     FT_Library library = nullptr;
     if (FT_Init_FreeType(&library) != 0 || !library) return false;
@@ -212,9 +213,14 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
             int64_t pen_fixed = 0;
             for (unsigned int g = 0; g < glyph_count && g < info_count; ++g) {
                 const uint32_t cluster = glyph_infos[g].cluster;
+                // Android system fonts (e.g. Noto Sans CJK) often lack TrueType
+                // bytecode hints; force FreeType's auto-hinter at small UI sizes
+                // so horizontal and vertical stems snap crisply to pixel edges.
+                const FT_Int32 load_flags = (height_px <= 24)
+                    ? (FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT)
+                    : (FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL);
                 if (cluster < run_len &&
-                    FT_Load_Glyph(owned.face, glyph_infos[g].codepoint,
-                                  FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) == 0) {
+                    FT_Load_Glyph(owned.face, glyph_infos[g].codepoint, load_flags) == 0) {
                     const FT_GlyphSlot slot = owned.face->glyph;
                     const FT_Bitmap& bitmap = slot->bitmap;
                     if (bitmap.width > 0 && bitmap.rows > 0 && bitmap.buffer &&
@@ -254,6 +260,36 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         if (out_advances) out_advances->push_back(TextGlyphAdvance{u.cp, u.advance_px});
     }
     if (out_cx) *out_cx = total;
+    if (out_ascender_px) {
+        const int32_t fallback_asc = std::max<int32_t>(1, height_px - std::max<int32_t>(1, height_px / 8));
+        const int32_t ft_asc = static_cast<int32_t>(
+            std::llround(faces[0].face->size->metrics.ascender / 64.0));
+        const int32_t max_asc_bound = std::max<int32_t>(1, std::min(fallback_asc, height_px - 1));
+        int32_t asc = (ft_asc > 0) ? std::min(ft_asc, max_asc_bound) : max_asc_bound;
+
+        // Ensure mixed Latin/CJK glyphs (especially CJK punctuation like "。"
+        // and descenders like g/y) do not get clipped at the bottom edge of a
+        // height_px-tall GDI control clip rect.
+        int32_t max_above = 0;
+        int32_t max_below = 0;
+        for (const auto& u : units) {
+            for (const auto& layer : u.layers) {
+                if (layer.height <= 0) continue;
+                max_above = std::max(max_above, layer.top);
+                max_below = std::max(max_below, layer.height - layer.top);
+            }
+        }
+        if (max_below > 0 && asc + max_below > height_px) {
+            const int32_t fit_bottom = height_px - max_below;
+            asc = std::max<int32_t>(1, std::min(asc, fit_bottom));
+            if (asc < max_above && max_above <= max_asc_bound) {
+                // If pulling up fully would clip the top, compromise symmetrically.
+                const int32_t overflow = (max_above + max_below) - height_px;
+                asc = std::clamp(max_above - overflow / 2, 1, max_asc_bound);
+            }
+        }
+        *out_ascender_px = asc;
+    }
     if (out_glyphs) {
         out_glyphs->clear();
         out_glyphs->reserve(units.size());
@@ -653,15 +689,18 @@ bool FontRegistry::measure_utf16(const std::string& win_family, int32_t height_p
 
 bool FontRegistry::rasterize_utf16(const std::string& win_family, int32_t height_px, int32_t weight,
                                    bool italic, const char16_t* text, int32_t count, int32_t* out_cx,
-                                   int32_t* out_cy, std::vector<RasterizedGlyph>* out_glyphs) const {
+                                   int32_t* out_cy, std::vector<RasterizedGlyph>* out_glyphs,
+                                   int32_t* out_ascender_px) const {
     if (!out_glyphs) return false;
     out_glyphs->clear();
     const int32_t h = (height_px > 0) ? height_px : 16;
+    if (out_ascender_px) *out_ascender_px = std::max<int32_t>(1, h - std::max<int32_t>(1, h / 8));
 #if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
     if (text && count > 0) {
         const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
         int32_t shaped_width = 0;
-        if (shape_with_freetype(chain.faces, h, text, count, nullptr, &shaped_width, out_glyphs)) {
+        if (shape_with_freetype(chain.faces, h, text, count, nullptr, &shaped_width, out_glyphs,
+                                out_ascender_px)) {
             if (out_cx) *out_cx = shaped_width;
             if (out_cy) *out_cy = h;
             return true;

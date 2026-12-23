@@ -533,7 +533,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     s.dib_va = bits_va;
     s.width = width;
     s.height = height;
-    s.guest_scale = (width >= 2400) ? 2 : 1;
+    // Run the guest DIB at full native SurfaceView resolution (1:1) so SAI2's
+    // internal UI scaling (e.g. 200% on high-DPI tablets) rasterizes glyphs on
+    // the physical pixel grid instead of 2x nearest-neighbor doubling.
+    s.guest_scale = 1;
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
 
     const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
@@ -550,8 +553,9 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
         static_cast<float>(height),
         static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
-    LOGI("nativeResizeCanvas: %dx%d dib_va=0x%llx (low39=%d)",
-         width, height, static_cast<unsigned long long>(s.dib_va),
+    LOGI("nativeResizeCanvas: %dx%d logical=%dx%d guest_scale=%d dib_va=0x%llx (low39=%d)",
+         width, height, logical_w, logical_h, s.guest_scale,
+         static_cast<unsigned long long>(s.dib_va),
          ((s.dib_va >> recomp::kGuestVaBits) == 0) ? 1 : 0);
     return JNI_TRUE;
 }
@@ -1504,7 +1508,47 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfD
                   static_cast<unsigned long long>(s.palm_rejected),
                   static_cast<int>(pmul_val), simd_ok ? "EXACT" : "DIFF",
                   leases, s.active_saf_win_path.empty() ? "none" : s.active_saf_win_path.c_str());
-    return env->NewStringUTF(buf);
+    std::string out(buf);
+    auto& wm = recomp::gui::WindowManager::instance();
+    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    const int32_t desk_w = wm.get_system_metrics(0);
+    const int32_t desk_h = wm.get_system_metrics(1);
+    const auto vis = wm.get_visible_windows_in_z_order();
+    char hdr[160];
+    std::snprintf(hdr, sizeof(hdr),
+                  "\n- Layout: guest_scale=%d desktop=%dx%d visible=%zu",
+                  sc, desk_w, desk_h, vis.size());
+    out += hdr;
+    LOGI("DiagLayout: guest_scale=%d desktop=%dx%d visible=%zu", sc, desk_w, desk_h, vis.size());
+
+    size_t shown = 0;
+    for (const auto& ws : vis) {
+        if (ws.w < 40 && ws.h < 40) continue;
+        const bool is_clipped = (ws.clip_w < ws.w || ws.clip_h < ws.h);
+        const bool touches_edge = (ws.screen_x + ws.w >= desk_w - 4) || (ws.screen_y + ws.h >= desk_h - 4);
+        const bool is_major = (ws.w >= 120 && ws.h >= 200) || (ws.w >= desk_w / 2 && ws.h >= 18);
+        if (!is_clipped && !touches_edge && !is_major) continue;
+        auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
+        const int32_t sw = surf ? surf->width : -1;
+        const int32_t sh = surf ? surf->height : -1;
+        const int has_px = (surf && surf->has_pixels) ? 1 : 0;
+        const uint64_t parent = wm.get_parent(ws.hwnd);
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "  w=0x%llx p=0x%llx r=(%d,%d,%dx%d) cl=(%d,%d,%dx%d) sf=(%dx%d,px=%d)",
+                      static_cast<unsigned long long>(ws.hwnd),
+                      static_cast<unsigned long long>(parent),
+                      ws.screen_x, ws.screen_y, ws.w, ws.h,
+                      ws.clip_x, ws.clip_y, ws.clip_w, ws.clip_h,
+                      sw, sh, has_px);
+        LOGI("DiagWin: %s", line);
+        if (shown < 16) {
+            out += '\n';
+            out += line;
+            ++shown;
+        }
+    }
+    return env->NewStringUTF(out.c_str());
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadRealSai2(

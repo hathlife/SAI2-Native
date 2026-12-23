@@ -139,9 +139,6 @@ public:
 
         std::lock_guard<std::mutex> lk(mu_);
         auto& wm = recomp::gui::WindowManager::instance();
-        const int32_t sc = std::max<int32_t>(1, guest_scale);
-        const int32_t width = std::max<int32_t>(1, wm.get_system_metrics(recomp::gui::kSmCxScreen));
-        const int32_t height = std::max<int32_t>(1, wm.get_system_metrics(recomp::gui::kSmCyScreen));
         uint32_t pointer_id = static_cast<uint32_t>(pkt.pointer_id) & 0xFFFFu;
         if (pointer_id == 0) pointer_id = 1u;
 

@@ -2874,7 +2874,7 @@ void u32_DrawTextW(CPUContext* c) {
         const bool no_clip = (fmt & 0x0100u /*DT_NOCLIP*/) != 0;
         int32_t y = r->top;
         for (const auto& ln : lines) {
-            if (!no_clip && y + cy > r->bottom) break; // clip to caller's drawing rect
+            if (!no_clip && y >= r->bottom) break; // match Win32 DrawTextW: draw partial lines, clip pixels to rect
             int32_t x = r->left;
             if (halign == 1u) x = r->left + (avail_w - measure(txt + ln.first, static_cast<int32_t>(ln.second))) / 2;
             else if (halign == 2u) x = r->right - measure(txt + ln.first, static_cast<int32_t>(ln.second));
@@ -3802,12 +3802,19 @@ void gdi_GetTextMetricsW(CPUContext* c) {
     auto* tm = ptr_of<int32_t>(a2(c));
     if (!tm) { c->gpr[0] = 0; return; }
     std::memset(tm, 0, 60u);
-    tm[0] = 16; // tmHeight
-    tm[1] = 13; // tmAscent
-    tm[2] = 3;  // tmDescent
-    tm[5] = 8;  // tmAveCharWidth
-    tm[6] = 16; // tmMaxCharWidth
-    tm[7] = 400; // tmWeight
+    int32_t cx = 8, cy = 16;
+    static const char16_t kSample[] = {u'A', 0};
+    recomp::gui::GdiManager::instance().get_text_extent_point32_w(a1(c), kSample, 1, &cx, &cy);
+    const int32_t h = std::max<int32_t>(1, cy);
+    const int32_t descent = std::max<int32_t>(1, h / 5);
+    const int32_t ascent = std::max<int32_t>(1, h - descent);
+    const int32_t ave_w = std::max<int32_t>(1, cx);
+    tm[0] = h;                          // tmHeight
+    tm[1] = ascent;                     // tmAscent
+    tm[2] = descent;                    // tmDescent
+    tm[5] = ave_w;                      // tmAveCharWidth
+    tm[6] = std::max<int32_t>(ave_w, h);// tmMaxCharWidth
+    tm[7] = 400;                        // tmWeight
     c->gpr[0] = 1ULL;
 }
 void gdi_GetTextExtentPoint32W(CPUContext* c) {
@@ -4100,7 +4107,6 @@ void imm_ImmNotifyIME(CPUContext* c) {
     recomp::input::ImeBridge::instance().note_imm_call(6);
     c->gpr[0] = 1ULL;
 }
-void imm_ret_one(CPUContext* c) { note_api(3, "imm32!stub_true"); c->gpr[0] = 1ULL; }
 
 void shlw_PathCanonicalizeW(CPUContext* c) {
     note_api(3, "shlwapi!PathCanonicalizeW");

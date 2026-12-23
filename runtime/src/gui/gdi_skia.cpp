@@ -1053,9 +1053,10 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
     std::vector<TextGlyphAdvance> advances;
     std::vector<RasterizedGlyph> raster_glyphs;
     int32_t cx = 0, cy = 0;
+    int32_t ascender_px = std::max<int32_t>(1, h - std::max<int32_t>(1, h / 8));
     const bool native_shaped = (lp_dx == nullptr) &&
         FontRegistry::instance().rasterize_utf16(family, h, w, italic, text, count, &cx, &cy,
-                                                 &raster_glyphs);
+                                                 &raster_glyphs, &ascender_px);
     if (!native_shaped) {
         if (!FontRegistry::instance().measure_utf16(family, h, w, italic, text, count, lp_dx, &cx, &cy,
                                                     &advances)) {
@@ -1164,11 +1165,46 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
 
     if (bmp && native_shaped && !raster_glyphs.empty()) {
         if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
+        // Perceptual gamma LUT tuned for small UI glyphs: full sRGB 2.4 linear
+        // blending thins dark strokes on light panels (especially at 11-13px
+        // under 2x guest_scale). Using gamma 1.45 plus mild coverage contrast
+        // for dark-on-light text preserves stem density without muddying gaps.
+        struct TextBlendLut {
+            std::array<float, 256> to_lin{};
+            std::array<uint8_t, 4096> to_gam{};
+            std::array<uint8_t, 256> alpha_dark_on_light{};
+            TextBlendLut() {
+                constexpr float kGamma = 1.45f;
+                for (int i = 0; i < 256; ++i) {
+                    const float c = static_cast<float>(i) / 255.0f;
+                    to_lin[static_cast<size_t>(i)] = std::pow(c, kGamma);
+                    // Gentle contrast boost on mid/high coverage so thin CJK
+                    // stems remain legible while keeping low fringe soft.
+                    const float boosted = (c <= 0.0f) ? 0.0f
+                        : std::clamp(std::pow(c, 0.78f), 0.0f, 1.0f);
+                    alpha_dark_on_light[static_cast<size_t>(i)] =
+                        static_cast<uint8_t>(std::clamp(std::lround(boosted * 255.0f), 0L, 255L));
+                }
+                for (int i = 0; i < 4096; ++i) {
+                    const float l = static_cast<float>(i) / 4095.0f;
+                    const float s = std::pow(l, 1.0f / kGamma);
+                    to_gam[static_cast<size_t>(i)] =
+                        static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0L, 255L));
+                }
+            }
+        };
+        static const TextBlendLut kBlendLut{};
+
         const uint32_t target = colorref_to_bgra(text_color);
-        const int32_t sr = static_cast<int32_t>((target >> 16) & 0xFFu);
-        const int32_t sg = static_cast<int32_t>((target >> 8) & 0xFFu);
-        const int32_t sb = static_cast<int32_t>(target & 0xFFu);
-        const int32_t baseline = y + oy + std::max<int32_t>(1, h - std::max<int32_t>(1, h / 8));
+        const uint32_t sr_u8 = (target >> 16) & 0xFFu;
+        const uint32_t sg_u8 = (target >> 8) & 0xFFu;
+        const uint32_t sb_u8 = target & 0xFFu;
+        const bool is_dark_text = (sr_u8 * 299u + sg_u8 * 587u + sb_u8 * 114u) < 128000u;
+        const bool use_dark_boost = is_dark_text && (h <= 20);
+        const float sr_lin = kBlendLut.to_lin[sr_u8];
+        const float sg_lin = kBlendLut.to_lin[sg_u8];
+        const float sb_lin = kBlendLut.to_lin[sb_u8];
+        const int32_t baseline = y + oy + ascender_px;
         int32_t pen_x = x + ox;
         int32_t text_unit = 0;
         for (const auto& glyph : raster_glyphs) {
@@ -1181,21 +1217,29 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                         layer.coverage.data() + static_cast<size_t>(row) * static_cast<size_t>(layer.width);
                     for (int32_t col = 0; col < layer.width; ++col) {
                         const int32_t px = pen_x + layer.left + col;
-                        const uint8_t alpha = coverage[col];
-                        if (alpha == 0 || px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
+                        const uint8_t raw_alpha = coverage[col];
+                        if (raw_alpha == 0 || px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
                         uint8_t* base = bmp->topdown_pixels();
                         if (!base) continue;
                         auto* dst = reinterpret_cast<uint32_t*>(
                             base + static_cast<size_t>(py) * static_cast<size_t>(bmp->stride_bytes)) + px;
-                        const int32_t inv = 255 - static_cast<int32_t>(alpha);
-                        const int32_t dr = static_cast<int32_t>((*dst >> 16) & 0xFFu);
-                        const int32_t dg = static_cast<int32_t>((*dst >> 8) & 0xFFu);
-                        const int32_t db = static_cast<int32_t>(*dst & 0xFFu);
-                        const int32_t rr = (sr * alpha + dr * inv + 127) / 255;
-                        const int32_t gg = (sg * alpha + dg * inv + 127) / 255;
-                        const int32_t bb = (sb * alpha + db * inv + 127) / 255;
-                        *dst = 0xFF000000u | (static_cast<uint32_t>(rr) << 16) |
-                               (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(bb);
+                        const uint8_t alpha = use_dark_boost ? kBlendLut.alpha_dark_on_light[raw_alpha] : raw_alpha;
+                        if (alpha == 255) {
+                            *dst = target;
+                            continue;
+                        }
+                        const float a = static_cast<float>(alpha) / 255.0f;
+                        const float inv = 1.0f - a;
+                        const float dr_lin = kBlendLut.to_lin[(*dst >> 16) & 0xFFu];
+                        const float dg_lin = kBlendLut.to_lin[(*dst >> 8) & 0xFFu];
+                        const float db_lin = kBlendLut.to_lin[*dst & 0xFFu];
+                        const int ri = std::clamp(static_cast<int>(std::lround((sr_lin * a + dr_lin * inv) * 4095.0f)), 0, 4095);
+                        const int gi = std::clamp(static_cast<int>(std::lround((sg_lin * a + dg_lin * inv) * 4095.0f)), 0, 4095);
+                        const int bi = std::clamp(static_cast<int>(std::lround((sb_lin * a + db_lin * inv) * 4095.0f)), 0, 4095);
+                        const uint32_t rr = kBlendLut.to_gam[static_cast<size_t>(ri)];
+                        const uint32_t gg = kBlendLut.to_gam[static_cast<size_t>(gi)];
+                        const uint32_t bb = kBlendLut.to_gam[static_cast<size_t>(bi)];
+                        *dst = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
                     }
                 }
             }

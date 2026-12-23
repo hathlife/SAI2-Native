@@ -98,7 +98,8 @@ public:
     // remain attached to their HarfBuzz cluster.
     bool rasterize_utf16(const std::string& win_family, int32_t height_px, int32_t weight, bool italic,
                          const char16_t* text, int32_t count, int32_t* out_cx, int32_t* out_cy,
-                         std::vector<RasterizedGlyph>* out_glyphs) const;
+                         std::vector<RasterizedGlyph>* out_glyphs,
+                         int32_t* out_ascender_px = nullptr) const;
 
     size_t discovered_font_count() const;
     std::vector<SystemFontEntry> snapshot_system_fonts() const;

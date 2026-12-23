@@ -868,12 +868,25 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return false;
         auto& win = *it->second;
+        int32_t cl_w = requested_w;
+        int32_t cl_h = requested_h;
+        if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+            const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
+            const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
+            if (desk_w > 0 && desk_h > 0) {
+                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                cl_w = desk_w + frame_x * 2;
+                cl_h = desk_h;
+                x = -frame_x;
+                y = 0;
+            }
+        }
         pos_changed = (win.x != x || win.y != y);
-        size_changed = (win.w != requested_w || win.h != requested_h);
+        size_changed = (win.w != cl_w || win.h != cl_h);
         win.x = x;
         win.y = y;
-        win.w = requested_w;
-        win.h = requested_h;
+        win.w = cl_w;
+        win.h = cl_h;
         if (!win.maximized && !win.minimized) {
             win.restore_x = win.x;
             win.restore_y = win.y;
@@ -956,8 +969,22 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             win.y = y;
         }
         if ((flags & kSwpNoSize) == 0) {
-            const int32_t cl_w = std::max<int32_t>(0, cx);
-            const int32_t cl_h = std::max<int32_t>(0, cy);
+            int32_t cl_w = std::max<int32_t>(0, cx);
+            int32_t cl_h = std::max<int32_t>(0, cy);
+            if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+                const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
+                const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
+                if (desk_w > 0 && desk_h > 0) {
+                    const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                    cl_w = desk_w + frame_x * 2;
+                    cl_h = desk_h;
+                    if ((flags & kSwpNoMove) == 0) {
+                        x = -frame_x;
+                        y = 0;
+                        pos_changed = (win.x != x || win.y != y);
+                    }
+                }
+            }
             size_changed = (win.w != cl_w || win.h != cl_h);
             win.w = cl_w;
             win.h = cl_h;
