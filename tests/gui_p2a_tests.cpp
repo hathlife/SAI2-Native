@@ -757,9 +757,15 @@ bool test_surface_geometry_generation() {
     ok &= surface1 && surface1 != surface0 && surface1->width == 140 && surface1->height == 90;
     ok &= surface1 && surface1->geometry_generation == gen1;
     if (surface1) {
-        const auto* last_px = reinterpret_cast<const uint32_t*>(
-            surface1->topdown_pixels() + static_cast<size_t>(89) * surface1->stride_bytes + 139u * 4u);
-        ok &= *last_px == colorref_to_bgra(0x000000FFu);
+        const auto pixel = [&](int32_t x, int32_t y) {
+            return *reinterpret_cast<const uint32_t*>(
+                surface1->topdown_pixels() + static_cast<size_t>(y) * surface1->stride_bytes +
+                static_cast<size_t>(x) * 4u);
+        };
+        // Old 100x80 becomes 113x90 uniformly, centered in 140x90: the side
+        // bars stay COLOR_BTNFACE and the circle is not stretched to 140x90.
+        ok &= pixel(70, 45) == colorref_to_bgra(0x000000FFu);
+        ok &= pixel(0, 0) == 0xFFF0F0F0u && pixel(139, 89) == 0xFFF0F0F0u;
     } else {
         ok = false;
     }

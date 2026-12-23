@@ -196,8 +196,11 @@ struct WindowObject {
     bool destroyed = false;
     bool needs_paint = false;
     WinRect dirty_rect{0, 0, 0, 0};
-    // Geometry version. Changes when the outer size changes so a cached
-    // surface from the previous layout cannot be composited.
+    // Backing-surface shape version: advanced only when the outer dimensions
+    // change so an old-size DIB cannot be composited at the new bounds.
+    // Visibility/style/client-origin changes that keep the same outer size
+    // reuse the same pixels and are handled by invalidation + WM_PAINT; they
+    // must not bump this just to request a repaint.
     uint64_t geometry_generation = 1;
     int32_t x = 0, y = 0, w = 0, h = 0;
     // Per-window placement state for ShowWindow's SW_MAXIMIZE / SW_MINIMIZE / SW_RESTORE.

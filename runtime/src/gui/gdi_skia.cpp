@@ -336,31 +336,53 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
             // non-client repaints during resize never flash pitch-black blocks.
             uint8_t* dst_px = fresh->topdown_pixels();
             const size_t total_px = static_cast<size_t>(fresh->width) * static_cast<size_t>(fresh->height);
-            for (size_t i = 0; i < total_px; ++i) {
-                dst_px[i * 4 + 0] = 0xF0u;
-                dst_px[i * 4 + 1] = 0xF0u;
-                dst_px[i * 4 + 2] = 0xF0u;
-                dst_px[i * 4 + 3] = 0xFFu;
-            }
+            auto* dst32 = reinterpret_cast<uint32_t*>(dst_px);
+            std::fill_n(dst32, total_px, 0xFFF0F0F0u);
             fresh->has_pixels = false;
             if (previous && previous->topdown_pixels() && previous->has_pixels &&
                 previous->width > 0 && previous->height > 0) {
-                // Preserve visual continuity during a live resize with an
-                // explicitly resampled snapshot filling the new window rect.
-                // Unlike the old top-left copy, this cannot leave old-layout
-                // strips exposed or show a color wheel at its outdated size.
-                // The Guest still repaints and overwrites this snapshot later.
-                const uint8_t* src_px = previous->topdown_pixels();
-                for (int32_t y = 0; y < fresh->height; ++y) {
+                // Preserve visual continuity during a live resize with a
+                // temporary snapshot, but never change the aspect ratio of
+                // the old UI. Fit it uniformly (contain) into the new window
+                // and center it over the neutral background above. The Guest
+                // repaint replaces this preview with real content at the new
+                // layout. Keep this nearest-neighbour preview cheap: sample
+                // through a precomputed x index and copy whole uint32 pixels,
+                // with the row index calculated only once per output row.
+                const int32_t prev_w = previous->width;
+                const int32_t prev_h = previous->height;
+                int32_t scaled_w = 0, scaled_h = 0;
+                if (static_cast<int64_t>(fresh->width) * prev_h <=
+                    static_cast<int64_t>(fresh->height) * prev_w) {
+                    // Width-limited: use the full width, letterbox vertically.
+                    scaled_w = fresh->width;
+                    scaled_h = static_cast<int32_t>(
+                        (static_cast<int64_t>(prev_h) * fresh->width + prev_w / 2) / prev_w);
+                } else {
+                    // Height-limited: use the full height, pillarbox horizontally.
+                    scaled_h = fresh->height;
+                    scaled_w = static_cast<int32_t>(
+                        (static_cast<int64_t>(prev_w) * fresh->height + prev_h / 2) / prev_h);
+                }
+                scaled_w = std::clamp(scaled_w, 1, fresh->width);
+                scaled_h = std::clamp(scaled_h, 1, fresh->height);
+                const int32_t off_x = (fresh->width - scaled_w) / 2;
+                const int32_t off_y = (fresh->height - scaled_h) / 2;
+                std::vector<int32_t> x_index(static_cast<size_t>(scaled_w));
+                for (int32_t x = 0; x < scaled_w; ++x) {
+                    x_index[static_cast<size_t>(x)] = static_cast<int32_t>(
+                        (static_cast<int64_t>(x) * prev_w + scaled_w / 2) / scaled_w);
+                }
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(previous->topdown_pixels());
+                const size_t src_stride_px = static_cast<size_t>(previous->stride_bytes) / 4u;
+                const size_t dst_stride_px = static_cast<size_t>(fresh->stride_bytes) / 4u;
+                for (int32_t y = 0; y < scaled_h; ++y) {
                     const int32_t sy = static_cast<int32_t>(
-                        static_cast<int64_t>(y) * previous->height / fresh->height);
-                    const uint8_t* src_row = src_px + static_cast<size_t>(sy) * previous->stride_bytes;
-                    uint8_t* dst_row = dst_px + static_cast<size_t>(y) * fresh->stride_bytes;
-                    for (int32_t x = 0; x < fresh->width; ++x) {
-                        const int32_t sx = static_cast<int32_t>(
-                            static_cast<int64_t>(x) * previous->width / fresh->width);
-                        std::memcpy(dst_row + static_cast<size_t>(x) * 4u,
-                                    src_row + static_cast<size_t>(sx) * 4u, 4u);
+                        (static_cast<int64_t>(y) * prev_h + scaled_h / 2) / scaled_h);
+                    const uint32_t* src_row = src32 + static_cast<size_t>(sy) * src_stride_px;
+                    uint32_t* dst_row = dst32 + static_cast<size_t>(off_y + y) * dst_stride_px + off_x;
+                    for (int32_t x = 0; x < scaled_w; ++x) {
+                        dst_row[x] = src_row[x_index[static_cast<size_t>(x)]];
                     }
                 }
                 fresh->has_pixels = true;
