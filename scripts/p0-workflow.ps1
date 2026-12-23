@@ -464,6 +464,10 @@ function Invoke-BuildDebugApk {
         if (Test-Path -LiteralPath $initDir) {
             Copy-Item -LiteralPath $initDir -Destination $appAssetDir -Recurse -Force
         }
+        $profilesDir = Join-Path $tc.RepoRoot "apps\$app\profiles"
+        if (Test-Path -LiteralPath $profilesDir) {
+            Copy-Item -LiteralPath $profilesDir -Destination $appAssetDir -Recurse -Force
+        }
     }
 
     $env:ANDROID_HOME = $tc.AndroidSdkRoot

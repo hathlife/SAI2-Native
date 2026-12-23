@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "app_id": "sai2",
+  "pe_timestamp": "0x6b1540f5",
+  "size_of_image": "0x00534000",
+  "sha256": "d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491",
+  "active_tool_ptr_rva": "0x4a5f30",
+  "text_tool_vma": "0x200541600",
+  "notes": "text_tool_vma is a guest heap VMA snapshot (deterministic for current runtime/target, more fragile than active_tool_ptr_rva). Device snapshot neighbors: RectSelect=0x200540e00, Pencil=0x200542800, AirBrush=0x200543e00."
+}

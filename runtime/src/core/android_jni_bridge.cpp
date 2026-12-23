@@ -58,7 +58,10 @@ extern thread_local recomp::CPUContext* t_current_ctx;
 namespace recomp::apps {
 void register_app_overrides() noexcept;
 void set_sai2_lpk_directory(const std::string& dir);
+void set_sai2_profiles_directory(const std::string& dir);
 const recomp::i18n::LpkApplyResult& get_last_lpk_result() noexcept;
+std::string get_last_sai2_profile_summary();
+bool is_sai2_text_tool_active(uint64_t image_base) noexcept;
 }
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SAI2Native", __VA_ARGS__)
@@ -472,6 +475,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
     if (!sandbox_root.empty()) {
         recomp::apps::set_sai2_lpk_directory(
             sandbox_root + "/Program Files/PaintTool SAI Ver.2/i18n");
+        recomp::apps::set_sai2_profiles_directory(
+            sandbox_root + "/Program Files/PaintTool SAI Ver.2/profiles");
     }
 
     const auto vk = recomp::gfx::get_shared_vulkan_handles();
@@ -1426,11 +1431,9 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeHo
     return env->NewStringUTF(buf);
 }
 
-// Reverse-engineered selected-tool state for this pinned sai2.exe:
-//   image RVA 0x4a5f30 holds the active tool-data object pointer.
-// Device snapshots across restarts: RectSelect=0x200540e00, Text=0x200541600,
-// Pencil=0x200542800, AirBrush=0x200543e00. Guest VMA allocations are
-// deterministic for this target/runtime; the other tools cycle away from Text.
+// Selected-tool state is loaded from apps/sai2/profiles/*.json and validated
+// against the loaded sai2.exe PE fingerprint (TimeDateStamp + SizeOfImage).
+// Fails closed (returns false) when missing or mismatched.
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsSai2TextToolActive(
     JNIEnv* /*env*/, jclass /*cls*/) {
     auto& s = rt();
@@ -1440,10 +1443,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsSai2T
         base = s.sai2_base;
     }
     if (!base) return JNI_FALSE;
-    uint64_t active_tool = 0;
-    std::memcpy(&active_tool, reinterpret_cast<const void*>(static_cast<uintptr_t>(base + 0x4a5f30ULL)),
-                sizeof(active_tool));
-    return active_tool == 0x200541600ULL ? JNI_TRUE : JNI_FALSE;
+    return recomp::apps::is_sai2_text_tool_active(base) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfDiagnostics(
@@ -1541,6 +1541,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadReal
     LOGI("SAI2 LPK: locale=%s status=%u entries=%u pool_bytes=%zu",
          recomp::os::get_active_locale().c_str(), static_cast<unsigned>(lpk.status),
          lpk.patched_entries, lpk.pool_bytes);
+    const std::string profile_summary = recomp::apps::get_last_sai2_profile_summary();
+    LOGI("SAI2 Profile: %s", profile_summary.c_str());
 
     const uint64_t entry_va = base + snap.entry_rva;
     const bool entry_ok = (mm.resolve_code_va(entry_va) != nullptr);
