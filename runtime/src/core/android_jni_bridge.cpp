@@ -616,7 +616,16 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             // surface for a HWND that has just been destroyed by the Guest.
             auto surf = recomp::gui::GdiManager::instance().find_window_surface(ws.hwnd);
             if (!surf || !surf->topdown_pixels() || surf->width <= 0 || surf->height <= 0) continue;
-            if (!surf->has_pixels && !surf->compositor_dirty) continue;
+            // Never present an old-geometry bitmap at a new window rectangle.
+            // A resized surface is allocated with the new generation and gets
+            // a resampled snapshot of the previous generation, so from this
+            // point on its dimensions match the current bounds and later Guest
+            // drawing replaces only pixels belonging to the new layout.
+            if (ws.geometry_generation == 0 || surf->width != ws.w || surf->height != ws.h ||
+                surf->geometry_generation != ws.geometry_generation ||
+                (!surf->has_pixels && !surf->compositor_dirty)) {
+                continue;
+            }
             if (!composited_guest) {
                 // Fill desktop backdrop once before blitting real SAI 2 windows
                 for (int32_t y = 0; y < out_buf.height; ++y) {
@@ -634,8 +643,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             const size_t wstride = static_cast<size_t>(surf->width) * 4u;
             const int32_t dst_x0 = ws.screen_x * sc;
             const int32_t dst_y0 = ws.screen_y * sc + guest_top;
-            const int32_t dst_x1 = (ws.screen_x + surf->width) * sc;
-            const int32_t dst_y1 = (ws.screen_y + surf->height) * sc + guest_top;
+            const int32_t dst_x1 = (ws.screen_x + ws.w) * sc;
+            const int32_t dst_y1 = (ws.screen_y + ws.h) * sc + guest_top;
             const int32_t clip_x0 = ws.clip_x * sc;
             const int32_t clip_y0 = ws.clip_y * sc + guest_top;
             const int32_t clip_x1 = (ws.clip_x + ws.clip_w) * sc;

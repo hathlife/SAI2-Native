@@ -281,20 +281,20 @@ uint64_t GdiManager::create_compatible_dc(uint64_t /*ref_hdc*/) {
 }
 
 std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
-    WinRect rc{};
     // One window DIB covers the entire outer window. Client DCs translate by
     // the WM_NCCALCSIZE inset; GetWindowDC paints the frame in the same DIB.
-    if (!WindowManager::instance().get_window_rect(hwnd, &rc)) return nullptr;
-    const int32_t w = rc.right - rc.left;
-    const int32_t h = rc.bottom - rc.top;
+    int32_t w = 0, h = 0, client_left = 0, client_top = 0;
+    uint64_t geometry_generation = 0;
+    if (!WindowManager::instance().get_window_surface_info(
+            hwnd, &w, &h, &client_left, &client_top, &geometry_generation)) {
+        return nullptr;
+    }
     if (w <= 0 || h <= 0) {
         // Empty windows never own a DIB. In particular SFL's 0x0 menu capture
         // helper must not paint or clear any surface while it owns capture.
         forget_window(hwnd);
         return nullptr;
     }
-    WinRect cur_client{0, 0, w, h};
-    WindowManager::instance().get_client_bounds(hwnd, &cur_client);
 
     uint64_t previous_handle = 0;
     std::shared_ptr<GdiObject> previous;
@@ -305,7 +305,10 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
             previous_handle = it->second;
             auto oit = objs_.find(previous_handle);
             if (oit != objs_.end() && oit->second) {
-                if (oit->second->width == w && oit->second->height == h) return oit->second;
+                if (oit->second->width == w && oit->second->height == h) {
+                    oit->second->geometry_generation = geometry_generation;
+                    return oit->second;
+                }
                 previous = oit->second;
             }
         }
@@ -325,8 +328,9 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         auto fit = objs_.find(hbmp);
         if (fit != objs_.end()) fresh = fit->second;
         if (fresh && fresh->topdown_pixels()) {
-            fresh->client_left = std::clamp(cur_client.left, 0, fresh->width);
-            fresh->client_top = std::clamp(cur_client.top, 0, fresh->height);
+            fresh->client_left = std::clamp(client_left, 0, fresh->width);
+            fresh->client_top = std::clamp(client_top, 0, fresh->height);
+            fresh->geometry_generation = geometry_generation;
             // Initialize newly allocated surfaces to a neutral Win32 UI face
             // (COLOR_BTNFACE light gray) instead of solid black so partial
             // non-client repaints during resize never flash pitch-black blocks.
@@ -338,32 +342,28 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
                 dst_px[i * 4 + 2] = 0xF0u;
                 dst_px[i * 4 + 3] = 0xFFu;
             }
+            fresh->has_pixels = false;
             if (previous && previous->topdown_pixels() && previous->has_pixels &&
                 previous->width > 0 && previous->height > 0) {
-                const bool same_client_origin =
-                    (previous->client_left == fresh->client_left && previous->client_top == fresh->client_top);
-                const int32_t src_x0 = same_client_origin ? 0 : std::clamp(previous->client_left, 0, previous->width);
-                const int32_t src_y0 = same_client_origin ? 0 : std::clamp(previous->client_top, 0, previous->height);
-                const int32_t dst_x0 = same_client_origin ? 0 : fresh->client_left;
-                const int32_t dst_y0 = same_client_origin ? 0 : fresh->client_top;
-                const int32_t copy_w = std::min(previous->width - src_x0, fresh->width - dst_x0);
-                const int32_t copy_h = std::min(previous->height - src_y0, fresh->height - dst_y0);
-                if (copy_w > 0 && copy_h > 0) {
-                    const uint8_t* src_px = previous->topdown_pixels();
-                    const size_t row_bytes = static_cast<size_t>(copy_w) * 4u;
-                    for (int32_t y = 0; y < copy_h; ++y) {
-                        std::memcpy(dst_px + static_cast<size_t>(dst_y0 + y) * fresh->stride_bytes +
-                                        static_cast<size_t>(dst_x0) * 4u,
-                                    src_px + static_cast<size_t>(src_y0 + y) * previous->stride_bytes +
-                                        static_cast<size_t>(src_x0) * 4u,
-                                    row_bytes);
+                // Preserve visual continuity during a live resize with an
+                // explicitly resampled snapshot filling the new window rect.
+                // Unlike the old top-left copy, this cannot leave old-layout
+                // strips exposed or show a color wheel at its outdated size.
+                // The Guest still repaints and overwrites this snapshot later.
+                const uint8_t* src_px = previous->topdown_pixels();
+                for (int32_t y = 0; y < fresh->height; ++y) {
+                    const int32_t sy = static_cast<int32_t>(
+                        static_cast<int64_t>(y) * previous->height / fresh->height);
+                    const uint8_t* src_row = src_px + static_cast<size_t>(sy) * previous->stride_bytes;
+                    uint8_t* dst_row = dst_px + static_cast<size_t>(y) * fresh->stride_bytes;
+                    for (int32_t x = 0; x < fresh->width; ++x) {
+                        const int32_t sx = static_cast<int32_t>(
+                            static_cast<int64_t>(x) * previous->width / fresh->width);
+                        std::memcpy(dst_row + static_cast<size_t>(x) * 4u,
+                                    src_row + static_cast<size_t>(sx) * 4u, 4u);
                     }
                 }
                 fresh->has_pixels = true;
-            } else {
-                // Keep has_pixels false on brand-new surfaces until an actual
-                // draw call writes pixels, avoiding blank flashes.
-                fresh->has_pixels = false;
             }
         }
         // A second allocator may have installed a correctly sized surface
@@ -372,6 +372,7 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
         if (current != hwnd_surfaces_.end() && current->second != previous_handle && current->second != hbmp) {
             auto cit = objs_.find(current->second);
             if (cit != objs_.end() && cit->second && cit->second->width == w && cit->second->height == h) {
+                cit->second->geometry_generation = geometry_generation;
                 auto discard = objs_.find(hbmp);
                 if (discard != objs_.end()) objs_.erase(discard);
                 return cit->second;

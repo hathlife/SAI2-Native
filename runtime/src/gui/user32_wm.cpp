@@ -582,6 +582,21 @@ bool WindowManager::get_client_bounds(uint64_t hwnd, WinRect* out_rect) const {
     return true;
 }
 
+bool WindowManager::get_window_surface_info(uint64_t hwnd, int32_t* out_w, int32_t* out_h,
+                                            int32_t* out_client_left, int32_t* out_client_top,
+                                            uint64_t* out_generation) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    const auto& w = *it->second;
+    if (out_w) *out_w = w.w;
+    if (out_h) *out_h = w.h;
+    if (out_client_left) *out_client_left = w.client_rect.left;
+    if (out_client_top) *out_client_top = w.client_rect.top;
+    if (out_generation) *out_generation = w.geometry_generation;
+    return true;
+}
+
 bool WindowManager::get_window_rect(uint64_t hwnd, WinRect* out_rect) const {
     if (!out_rect) return false;
     std::lock_guard<std::mutex> lk(mu_);
@@ -883,6 +898,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         }
         pos_changed = (win.x != x || win.y != y);
         size_changed = (win.w != cl_w || win.h != cl_h);
+        if (size_changed) ++win.geometry_generation;
         win.x = x;
         win.y = y;
         win.w = cl_w;
@@ -986,6 +1002,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
                 }
             }
             size_changed = (win.w != cl_w || win.h != cl_h);
+            if (size_changed) ++win.geometry_generation;
             win.w = cl_w;
             win.h = cl_h;
         }
@@ -1264,7 +1281,8 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
                 clip_bottom = std::max(clip_top, std::min(clip_bottom, parent_clip->bottom));
             }
             out.push_back(VisibleWindowSnap{h, sx, sy, w.w, w.h, effectively_enabled,
-                                            clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top});
+                                            clip_left, clip_top, clip_right - clip_left, clip_bottom - clip_top,
+                                            w.geometry_generation});
             const int32_t client_left = sx + w.client_rect.left;
             const int32_t client_top = sy + w.client_rect.top;
             const int32_t client_right = sx + w.client_rect.right;

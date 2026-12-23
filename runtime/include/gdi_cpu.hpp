@@ -103,6 +103,11 @@ struct GdiObject {
     bool has_pixels = false;
     int32_t client_left = 0;
     int32_t client_top = 0;
+    // Geometry version of a window surface. When the outer size changes, the
+    // old surface no longer matches the new window bounds and must not be
+    // composited. The replacement is tagged with the new generation and gets
+    // an explicitly resampled snapshot until the Guest repaints it.
+    uint64_t geometry_generation = 0;
 
     uint8_t* topdown_pixels() noexcept {
         return top_down ? guest_bits : (topdown_mirror.empty() ? nullptr : topdown_mirror.data());

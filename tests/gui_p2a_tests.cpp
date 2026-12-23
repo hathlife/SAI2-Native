@@ -710,6 +710,71 @@ bool test_zero_size_window_contracts() {
     return ok;
 }
 
+int64_t surface_generation_probe_wndproc(uint64_t hwnd, uint32_t msg, uint64_t /*wp*/, int64_t /*lp*/) {
+    if (msg == kWmNcCreate) return 1;
+    return WindowManager::instance().def_window_proc_w(hwnd, msg, 0, 0);
+}
+
+bool test_surface_geometry_generation() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& gdi = GdiManager::instance();
+    wm.reset_for_tests();
+    gdi.reset_for_tests();
+    wm.set_desktop_metrics(1600, 1000, 1.0f);
+    wm.register_class_w(u"SurfaceGenerationProbe", wm.register_native_wndproc(&surface_generation_probe_wndproc));
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"SurfaceGenerationProbe", u"SurfaceGeneration", 0x90000000u, 20, 30, 100, 80, 0);
+    bool ok = hwnd != 0;
+    WinMsg64 queued{};
+    while (wm.fetch_message(&queued, 0, 0, 0, false, true)) {}
+
+    auto snap_generation = [&]() {
+        for (const auto& snap : wm.get_visible_windows_in_z_order()) {
+            if (snap.hwnd == hwnd) return snap.geometry_generation;
+        }
+        return uint64_t{0};
+    };
+    const uint64_t gen0 = snap_generation();
+    const uint64_t dc0 = gdi.get_dc(hwnd);
+    auto surface0 = gdi.find_window_surface(hwnd);
+    ok &= gen0 != 0 && dc0 != 0 && surface0 && surface0->width == 100 && surface0->height == 80;
+    ok &= surface0 && surface0->geometry_generation == gen0 && !surface0->has_pixels;
+    const uint64_t red_brush = gdi.create_solid_brush(0x000000FFu);
+    ok &= surface0 && red_brush != 0 && gdi.fill_rect(dc0, WinRect{0, 0, 100, 80}, red_brush);
+    ok &= gdi.release_dc(hwnd, dc0);
+    ok &= surface0 && surface0->has_pixels;
+
+    // A resize must make the old bitmap stale immediately. The replacement
+    // surface belongs to the new geometry but is not publishable until the
+    // matching paint finishes.
+    ok &= wm.move_window(hwnd, 20, 30, 140, 90, true);
+    const uint64_t gen1 = snap_generation();
+    ok &= gen1 > gen0 && surface0 && surface0->geometry_generation == gen0;
+    PaintStruct64 ps{};
+    const uint64_t paint_dc = gdi.begin_paint(hwnd, &ps);
+    auto surface1 = gdi.find_window_surface(hwnd);
+    ok &= surface1 && surface1 != surface0 && surface1->width == 140 && surface1->height == 90;
+    ok &= surface1 && surface1->geometry_generation == gen1;
+    if (surface1) {
+        const auto* last_px = reinterpret_cast<const uint32_t*>(
+            surface1->topdown_pixels() + static_cast<size_t>(89) * surface1->stride_bytes + 139u * 4u);
+        ok &= *last_px == colorref_to_bgra(0x000000FFu);
+    } else {
+        ok = false;
+    }
+    ok &= surface1 && gdi.fill_rect(paint_dc, WinRect{0, 0, 140, 90}, 0x35000002ULL);
+
+    ok &= gdi.end_paint(hwnd, &ps);
+
+    wm.destroy_window(hwnd);
+    gdi.reset_for_tests();
+    wm.reset_for_tests();
+    std::printf("[SURFACE-GEN] old_invalidated_on_resize=true fresh_surface_for_new_generation=true=%s\n",
+                ok ? "true" : "false");
+    return ok;
+}
+
 struct TestNcCalcSizeParams {
     WinRect rgrc[3];
     uint64_t lppos;
@@ -1780,6 +1845,7 @@ int main() {
     if (!test_window_placement_state()) fail_mask |= (1u << 11);
     if (!test_owned_popup_window_semantics()) fail_mask |= (1u << 12);
     if (!test_zero_size_window_contracts()) fail_mask |= (1u << 7);
+    if (!test_surface_geometry_generation()) fail_mask |= (1u << 13);
     if (!test_hit_testing_and_screen_rect_contracts()) fail_mask |= (1u << 8);
     if (!test_wp22_gdi()) fail_mask |= (1u << 1);
     if (!test_wp23_fonts()) fail_mask |= (1u << 2);

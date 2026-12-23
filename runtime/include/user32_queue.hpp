@@ -196,6 +196,9 @@ struct WindowObject {
     bool destroyed = false;
     bool needs_paint = false;
     WinRect dirty_rect{0, 0, 0, 0};
+    // Geometry version. Changes when the outer size changes so a cached
+    // surface from the previous layout cannot be composited.
+    uint64_t geometry_generation = 1;
     int32_t x = 0, y = 0, w = 0, h = 0;
     // Per-window placement state for ShowWindow's SW_MAXIMIZE / SW_MINIMIZE / SW_RESTORE.
     bool minimized = false;
@@ -281,6 +284,11 @@ public:
     bool validate_rect(uint64_t hwnd, const WinRect* rect);
     bool get_client_rect(uint64_t hwnd, WinRect* out_rect) const;
     bool get_client_bounds(uint64_t hwnd, WinRect* out_rect) const;
+    // Atomically read the outer dimensions, client origin and geometry version
+    // used to tag a window surface at allocation time.
+    bool get_window_surface_info(uint64_t hwnd, int32_t* out_w, int32_t* out_h,
+                                 int32_t* out_client_left, int32_t* out_client_top,
+                                 uint64_t* out_generation) const;
     // Screen-coordinate rectangle (Win32 GetWindowRect semantics for both
     // top-level and WS_CHILD windows).
     bool get_window_rect(uint64_t hwnd, WinRect* out_rect) const;
@@ -333,6 +341,7 @@ public:
         int32_t clip_y = 0;
         int32_t clip_w = 0;
         int32_t clip_h = 0;
+        uint64_t geometry_generation = 0;
     };
     std::vector<VisibleWindowSnap> get_visible_windows_in_z_order() const;
     void set_cursor_pos(int32_t x, int32_t y) noexcept {
