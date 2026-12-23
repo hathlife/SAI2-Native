@@ -40,6 +40,7 @@ public:
     void cancel_for_pen();
 
     // Read-only observability and deterministic unit-test reset.
+    bool is_canvas_point(int32_t gx, int32_t gy, bool allow_stale_nc_cache = false);
     bool gesture_active() const noexcept { return mode_ == Mode::Gesture; }
     bool pending_active() const noexcept { return mode_ == Mode::Pending; }
     uint64_t canvas_hwnd() const noexcept { return canvas_hwnd_; }
@@ -56,7 +57,6 @@ private:
 
     CanvasGestureRecognizer() = default;
     uint64_t resolve_canvas_hwnd();
-    bool is_canvas_point(int32_t gx, int32_t gy);
     bool post_mouse(uint32_t message, uint64_t wparam, int32_t gx, int32_t gy) const;
     void release_injected_buttons();
     bool promote_pending(bool ending, const CanvasTouchContact& end_contact, uint64_t time_ms);

@@ -87,6 +87,9 @@ object RecompNativeBridge {
     ): Boolean
 
     @JvmStatic
+    external fun nativeIsCanvasPoint(x: Float, y: Float): Boolean
+
+    @JvmStatic
     external fun nativeOnPointerEvent(
         deviceId: Int,
         pointerId: Int,
@@ -99,6 +102,7 @@ object RecompNativeBridge {
         orient: Float,
         buttons: Int,
         timeMs: Long,
+        historyCount: Int,
         histX: FloatArray?,
         histY: FloatArray?,
         histP: FloatArray?,

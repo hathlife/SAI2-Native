@@ -21,6 +21,7 @@ import android.view.MotionEvent
 import android.view.PointerIcon
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -71,6 +72,24 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var activeInputConnection: Win32InputConnection? = null
     private val presentScheduled = AtomicBoolean(false)
     private val surfaceReady = AtomicBoolean(false)
+    @Volatile
+    private var lifecycleStopping = false
+    private val nullPointerIcon: PointerIcon by lazy(LazyThreadSafetyMode.NONE) {
+        PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+    }
+    // Software presentation runs on its own vsync-driven render thread.
+    // Surface access is serialized with surfaceDestroyed/onDestroy through
+    // renderSurfaceLock so the native buffer is never used after invalidation.
+    private val renderSurfaceLock = Any()
+    @Volatile
+    private var renderSurface: Surface? = null
+    private val renderThread = android.os.HandlerThread(
+        "sai2-render-present",
+        android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY,
+    ).apply { start() }
+    private val renderHandler = android.os.Handler(renderThread.looper)
+    @Volatile
+    private var renderChoreographer: Choreographer? = null
 
     private var latestImeText: String = ""
     private var lastSoftKeyboardRequestGeneration: Long = 0L
@@ -80,13 +99,159 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private val caretAnchorPx = FloatArray(3)
     private var textToolGestureStarted: Boolean = false
     private var pendingTextCanvasRequest: Boolean = false
+    private var stylusPointerHidden: Boolean = false
+    private var stylusStrokeOnCanvas: Boolean = false
+    private class DeferredPointerEvent {
+        var deviceId: Int = 0
+        var pointerId: Int = 0
+        var tool: Int = 0
+        var action: Int = 0
+        var rawAction: Int = 0
+        var x: Float = 0f
+        var y: Float = 0f
+        var pressure: Float = 0f
+        var tilt: Float = 0f
+        var orient: Float = 0f
+        var buttons: Int = 0
+        var eventTime: Long = 0L
+        var historyCount: Int = 0
+        var historyX: FloatArray = FloatArray(0)
+        var historyY: FloatArray = FloatArray(0)
+        var historyP: FloatArray = FloatArray(0)
+        var historyT: LongArray = LongArray(0)
+
+        fun ensureHistory(count: Int) {
+            if (historyX.size < count) {
+                historyX = FloatArray(count)
+                historyY = FloatArray(count)
+                historyP = FloatArray(count)
+                historyT = LongArray(count)
+            }
+        }
+    }
+    private val deferredPointerLock = Any()
+    private val deferredPointerEvents = ArrayDeque<DeferredPointerEvent>()
+    private val deferredPointerPool = ArrayDeque<DeferredPointerEvent>()
+    private val deferredPointerThread = android.os.HandlerThread(
+        "sai2-stylus-input",
+        android.os.Process.THREAD_PRIORITY_DEFAULT,
+    ).apply { start() }
+    private val deferredPointerHandler = android.os.Handler(deferredPointerThread.looper)
+    private var deferredPointerDrainScheduled = false
+    private val deferredPointerKickHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private var deferredPointerKickPending = false
+    private val deferredPointerKick = Runnable {
+        deferredPointerKickPending = false
+        var start = false
+        synchronized(deferredPointerLock) {
+            if (!deferredPointerDrainScheduled && deferredPointerEvents.isNotEmpty()) {
+                deferredPointerDrainScheduled = true
+                start = true
+            }
+        }
+        if (start) deferredPointerHandler.post(deferredPointerDrain)
+    }
+    // Called both after enqueue (so HOVER_EXIT/CANCEL and devices without a
+    // resolve-pointer callback can never strand UP) and from
+    // onResolvePointerIcon(). The kick only posts to the main-looper tail;
+    // resolve, when it happens, is still part of the current event callback.
+    private fun scheduleDeferredPointerDrain() {
+        val hasPending = synchronized(deferredPointerLock) { deferredPointerEvents.isNotEmpty() }
+        if (!hasPending || deferredPointerKickPending) return
+        deferredPointerKickPending = true
+        if (!deferredPointerKickHandler.post(deferredPointerKick)) {
+            deferredPointerKickPending = false
+        }
+    }
+    // Finger/native touch and mouse native calls run on the UI thread. Before
+    // one of those executes, finish all already-enqueued stylus packets so the
+    // Guest sees native input in Android delivery order (important for palm
+    // rejection during stylus proximity). Bounded wait avoids an ANR if the
+    // worker is wedged/destroyed.
+    private fun drainDeferredPointersBeforeSyncPath() {
+        var startWorker = false
+        synchronized(deferredPointerLock) {
+            if (!deferredPointerDrainScheduled && deferredPointerEvents.isNotEmpty()) {
+                deferredPointerDrainScheduled = true
+                startWorker = true
+            }
+        }
+        if (startWorker && !deferredPointerHandler.post(deferredPointerDrain)) {
+            synchronized(deferredPointerLock) { deferredPointerDrainScheduled = false }
+            return
+        }
+        val lock = deferredPointerLock as java.lang.Object
+        synchronized(deferredPointerLock) {
+            val deadline = android.os.SystemClock.uptimeMillis() + 100L
+            while (deferredPointerDrainScheduled || deferredPointerEvents.isNotEmpty()) {
+                val remaining = deadline - android.os.SystemClock.uptimeMillis()
+                if (remaining <= 0L) break
+                lock.wait(remaining)
+            }
+        }
+    }
+    private val deferredPointerDrain = Runnable {
+        while (true) {
+            var next: DeferredPointerEvent? = null
+            synchronized(deferredPointerLock) {
+                next = deferredPointerEvents.removeFirstOrNull()
+                if (next == null) {
+                    deferredPointerDrainScheduled = false
+                    (deferredPointerLock as java.lang.Object).notifyAll()
+                }
+            }
+            val p = next ?: return@Runnable
+            val count = p.historyCount
+            val rawAction = p.rawAction
+            val dirty = RecompNativeBridge.nativeOnPointerEvent(
+                p.deviceId,
+                p.pointerId,
+                p.tool,
+                p.action,
+                p.x,
+                p.y,
+                p.pressure,
+                p.tilt,
+                p.orient,
+                p.buttons,
+                p.eventTime,
+                count,
+                if (count > 0) p.historyX else null,
+                if (count > 0) p.historyY else null,
+                if (count > 0) p.historyP else null,
+                if (count > 0) p.historyT else null,
+            )
+            synchronized(deferredPointerLock) { deferredPointerPool.addLast(p) }
+            if (dirty) {
+                runOnUiThread {
+                    if (lifecycleStopping) return@runOnUiThread
+                    requestPresentFrame()
+                    if (rawAction == MotionEvent.ACTION_UP ||
+                        rawAction == MotionEvent.ACTION_CANCEL
+                    ) {
+                        schedulePointerStatusStripRefresh()
+                    }
+                }
+            }
+        }
+    }
+    private val pointerStatusRefreshHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private var pointerStatusRefreshPending = false
+    private var pointerStatusRefreshLastUptime = 0L
+    private val pointerStatusRefreshRunnable = Runnable {
+        pointerStatusRefreshPending = false
+        pointerStatusRefreshLastUptime = android.os.SystemClock.uptimeMillis()
+        refreshStatusStrip()
+    }
     private var sai2LoadedSummary: String = ""
     private var sai2Booted: Boolean = false
     private var bootSai2Btn: Button? = null
     private lateinit var sai2InstallDir: File
     private val pendingHostDialogRequestId = AtomicLong(0L)
 
-    private val frameCallback = Choreographer.FrameCallback {
+    private val renderFrameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
         if (surfaceReady.get()) {
             onEventDrivenPresent()
@@ -225,6 +390,21 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 return handleCanvasMotionEvent(event)
+            }
+
+            override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+                // handleCanvasMotionEvent has already resolved the hide state
+                // before ViewRootImpl asks for the icon. Keep this hot path
+                // free of native hit-testing and allocation: a drawing-tablet
+                // HOVER_EXIT resets the native icon just before DOWN, so any
+                // delay here can expose the default arrow for a frame.
+                if (stylusPointerHidden) {
+                    scheduleDeferredPointerDrain()
+                    return nullPointerIcon
+                }
+                val resolved = super.onResolvePointerIcon(event, pointerIndex)
+                scheduleDeferredPointerDrain()
+                return resolved
             }
         }
         sv.isFocusable = true
@@ -749,11 +929,62 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         else -> 1
     }
 
+    private fun shouldHideStylusPointer(
+        tool: Int,
+        actionMasked: Int,
+        flags: Int,
+        x: Float,
+        y: Float,
+    ): Boolean {
+        if (tool != 1 && tool != 2) return false
+        if ((flags and MotionEvent.FLAG_CANCELED) != 0) return false
+        if (actionMasked == MotionEvent.ACTION_CANCEL) return false
+        if (stylusStrokeOnCanvas && (
+                actionMasked == MotionEvent.ACTION_MOVE ||
+                    actionMasked == MotionEvent.ACTION_UP ||
+                    actionMasked == MotionEvent.ACTION_POINTER_UP
+                )
+        ) {
+            return true
+        }
+        // The pointer was already hidden while hovering over the canvas.
+        // A pen DOWN is the hot path that follows HOVER_EXIT/reset, so keep
+        // it free of a second JNI hit-test and preserve the known state.
+        if (stylusPointerHidden && actionMasked == MotionEvent.ACTION_DOWN) {
+            return true
+        }
+        // Android fires ACTION_HOVER_EXIT right before ACTION_DOWN when a
+        // hovering stylus touches down (and on pen lift inside the canvas).
+        // Keeping the pointer hidden while the exit coordinate is still over
+        // the canvas prevents the system arrow from flashing on pen down/up;
+        // moving out to UI panels or using a mouse restores it immediately.
+        return RecompNativeBridge.loaded && RecompNativeBridge.nativeIsCanvasPoint(x, y)
+    }
+
+    private fun updateStylusPointerVisibility(hide: Boolean) {
+        if (stylusPointerHidden == hide) return
+        stylusPointerHidden = hide
+    }
+
     private fun handleCanvasMotionEvent(ev: MotionEvent): Boolean {
         if (!RecompNativeBridge.loaded) return false
         val idx = ev.actionIndex.coerceIn(0, (ev.pointerCount - 1).coerceAtLeast(0))
         val ptrId = ev.getPointerId(idx)
         val tool = mapToolType(ev.getToolType(idx))
+        if (tool != 0) {
+            val hide = shouldHideStylusPointer(tool, ev.actionMasked, ev.flags, ev.getX(idx), ev.getY(idx))
+            updateStylusPointerVisibility(hide)
+            if (tool == 1 || tool == 2) {
+                val canceled = (ev.flags and MotionEvent.FLAG_CANCELED) != 0
+                when {
+                    canceled || ev.actionMasked == MotionEvent.ACTION_CANCEL ||
+                        ev.actionMasked == MotionEvent.ACTION_UP -> stylusStrokeOnCanvas = false
+                    ev.actionMasked == MotionEvent.ACTION_DOWN -> stylusStrokeOnCanvas = hide
+                }
+            } else {
+                stylusStrokeOnCanvas = false
+            }
+        }
         // SAI paints its custom text cursor without Win32 caret/IMM32 calls.
         // Its active tool pointer is therefore the additional signal: only a
         // tap that starts and ends in the document workspace while the Text
@@ -766,8 +997,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 val py = ev.getY(idx)
                 val inDocumentWorkspace =
                     w > 0 && h > 0 && px > w * 0.14f && px < w * 0.84f && py > h * 0.10f
-                textToolGestureStarted = inDocumentWorkspace && ev.pointerCount == 1 &&
-                    RecompNativeBridge.nativeIsSai2TextToolActive()
+                // Do not lock the native runtime on every pen-down to inspect
+                // the Guest's active tool. refreshImeUi() validates the live
+                // text-tool state before consuming pendingTextCanvasRequest.
+                textToolGestureStarted = inDocumentWorkspace && ev.pointerCount == 1
             }
             MotionEvent.ACTION_UP -> {
                 if (textToolGestureStarted) pendingTextCanvasRequest = true
@@ -801,6 +1034,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 count++
             }
             val frameAction = if (canceled) MotionEvent.ACTION_CANCEL else ev.actionMasked
+            if (count > 0) drainDeferredPointersBeforeSyncPath()
             if (count > 0 && RecompNativeBridge.nativeOnTouchFrame(
                     ev.deviceId,
                     ids.copyOf(count),
@@ -812,7 +1046,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 )
             ) {
                 requestPresentFrame()
-                refreshStatusStrip()
+                schedulePointerStatusStripRefresh()
                 return true
             }
         }
@@ -824,6 +1058,46 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 (if ((ev.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY) != 0) 2 else 0)
 
         val hCount = if (action == 1) ev.historySize else 0
+        if (tool == 1 || tool == 2) {
+            // ViewRootImpl calls onResolvePointerIcon() only after onTouchEvent
+            // returns. Deliver pen/eraser data to the Guest from a FIFO main-
+            // looper queue so native pointer dispatch cannot delay the icon
+            // reset after a drawing-tablet HOVER_EXIT. The event state and
+            // coalesced sample arrays are owned by a reusable packet.
+            var p: DeferredPointerEvent? = null
+            synchronized(deferredPointerLock) {
+                p = deferredPointerPool.removeLastOrNull()
+            }
+            val packet = p ?: DeferredPointerEvent()
+            packet.deviceId = ev.deviceId
+            packet.pointerId = ptrId
+            packet.tool = tool
+            packet.action = action
+            packet.rawAction = ev.actionMasked
+            packet.x = ev.getX(idx)
+            packet.y = ev.getY(idx)
+            packet.pressure = ev.getPressure(idx)
+            packet.tilt = tilt
+            packet.orient = orient
+            packet.buttons = buttons
+            packet.eventTime = ev.eventTime
+            packet.historyCount = hCount
+            if (hCount > 0) {
+                packet.ensureHistory(hCount)
+                for (h in 0 until hCount) {
+                    packet.historyX[h] = ev.getHistoricalX(idx, h)
+                    packet.historyY[h] = ev.getHistoricalY(idx, h)
+                    packet.historyP[h] = ev.getHistoricalPressure(idx, h)
+                    packet.historyT[h] = ev.getHistoricalEventTime(h)
+                }
+            }
+            synchronized(deferredPointerLock) {
+                deferredPointerEvents.addLast(packet)
+            }
+            scheduleDeferredPointerDrain()
+            return true
+        }
+
         var hx: FloatArray? = null
         var hy: FloatArray? = null
         var hp: FloatArray? = null
@@ -841,6 +1115,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+        drainDeferredPointersBeforeSyncPath()
         val dirty = RecompNativeBridge.nativeOnPointerEvent(
             ev.deviceId,
             ptrId,
@@ -853,6 +1128,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             orient,
             buttons,
             ev.eventTime,
+            hCount,
             hx,
             hy,
             hp,
@@ -860,9 +1136,25 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         )
         if (dirty) {
             requestPresentFrame()
-            refreshStatusStrip()
+            if (ev.actionMasked == MotionEvent.ACTION_UP ||
+                ev.actionMasked == MotionEvent.ACTION_CANCEL
+            ) {
+                schedulePointerStatusStripRefresh()
+            }
         }
         return true
+    }
+
+    // Never query native telemetry / mutate TextView synchronously from a
+    // pointer callback. Coalesce updates and run them after the input frame.
+    private fun schedulePointerStatusStripRefresh() {
+        if (lifecycleStopping) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (pointerStatusRefreshPending) return
+        val due = pointerStatusRefreshLastUptime + 250L
+        val delay = (due - now).coerceAtLeast(0L)
+        pointerStatusRefreshPending = true
+        pointerStatusRefreshHandler.postDelayed(pointerStatusRefreshRunnable, delay)
     }
 
     /**
@@ -870,19 +1162,29 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
      * Guarantees 0% idle render CPU when the desktop canvas is static.
      */
     fun requestPresentFrame() {
-        if (!surfaceReady.get()) return
+        if (lifecycleStopping || !surfaceReady.get()) return
         if (presentScheduled.compareAndSet(false, true)) {
-            runOnUiThread {
-                Choreographer.getInstance().postFrameCallback(frameCallback)
+            val posted = renderHandler.post {
+                if (!surfaceReady.get()) {
+                    presentScheduled.set(false)
+                    return@post
+                }
+                val choreographer = renderChoreographer
+                    ?: Choreographer.getInstance().also { renderChoreographer = it }
+                choreographer.postFrameCallback(renderFrameCallback)
             }
+            if (!posted) presentScheduled.set(false)
         }
     }
 
     protected open fun onEventDrivenPresent() {
-        val surface = hostSurfaceView?.holder?.surface ?: return
-        if (!surface.isValid || !RecompNativeBridge.loaded) return
-        RecompNativeBridge.nativePresentToSurface(surface)
-        refreshStatusStrip()
+        if (!RecompNativeBridge.loaded) return
+        synchronized(renderSurfaceLock) {
+            if (!surfaceReady.get()) return
+            val surface = renderSurface ?: return
+            if (!surface.isValid) return
+            RecompNativeBridge.nativePresentToSurface(surface)
+        }
     }
 
     fun setWin32PointerIcon(androidIconType: Int) {
@@ -900,24 +1202,35 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        surfaceReady.set(true)
         val frame = holder.surfaceFrame
-        if (frame.width() > 0 && frame.height() > 0 && RecompNativeBridge.loaded) {
-            RecompNativeBridge.nativeResizeCanvas(frame.width(), frame.height(), resources.displayMetrics.density)
+        synchronized(renderSurfaceLock) {
+            renderSurface = holder.surface
+            if (frame.width() > 0 && frame.height() > 0 && RecompNativeBridge.loaded) {
+                RecompNativeBridge.nativeResizeCanvas(frame.width(), frame.height(), resources.displayMetrics.density)
+            }
+            surfaceReady.set(true)
         }
         requestPresentFrame()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        surfaceReady.set(true)
-        if (width > 0 && height > 0 && RecompNativeBridge.loaded) {
-            RecompNativeBridge.nativeResizeCanvas(width, height, resources.displayMetrics.density)
+        synchronized(renderSurfaceLock) {
+            renderSurface = holder.surface
+            if (width > 0 && height > 0 && RecompNativeBridge.loaded) {
+                RecompNativeBridge.nativeResizeCanvas(width, height, resources.displayMetrics.density)
+            }
+            surfaceReady.set(true)
         }
         requestPresentFrame()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        surfaceReady.set(false)
+        // Wait for an in-flight nativePresentToSurface(surface) to finish
+        // before returning to SurfaceFlinger, which may then release it.
+        synchronized(renderSurfaceLock) {
+            surfaceReady.set(false)
+            renderSurface = null
+        }
     }
 
     private fun applyEdgeGestureExclusion(view: View) {
@@ -989,7 +1302,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 MotionEvent.ACTION_HOVER_ENTER,
                 MotionEvent.ACTION_HOVER_MOVE,
                 MotionEvent.ACTION_HOVER_EXIT -> {
-                    if (!inside) return super.dispatchGenericMotionEvent(ev)
+                    if (!inside) {
+                        updateStylusPointerVisibility(false)
+                        return super.dispatchGenericMotionEvent(ev)
+                    }
                     val local = MotionEvent.obtain(ev)
                     try {
                         local.offsetLocation(-loc[0].toFloat(), -loc[1].toFloat())
@@ -1022,6 +1338,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        lifecycleStopping = true
+        deferredPointerKickHandler.removeCallbacks(deferredPointerKick)
+        deferredPointerKickPending = false
+        synchronized(renderSurfaceLock) {
+            surfaceReady.set(false)
+            renderSurface = null
+        }
+        renderThread.quitSafely()
+        pointerStatusRefreshHandler.removeCallbacks(pointerStatusRefreshRunnable)
+        pointerStatusRefreshPending = false
+        synchronized(deferredPointerLock) { deferredPointerEvents.clear() }
+        deferredPointerThread.quitSafely()
         // Drop the Activity-bound lambda and release any Guest Open request that
         // was waiting on its picker, so the runtime never holds a dead Activity.
         RecompNativeBridge.hostDialogHandler = null

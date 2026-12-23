@@ -469,7 +469,7 @@ uint64_t CanvasGestureRecognizer::resolve_canvas_hwnd() {
     return 0;
 }
 
-bool CanvasGestureRecognizer::is_canvas_point(int32_t gx, int32_t gy) {
+bool CanvasGestureRecognizer::is_canvas_point(int32_t gx, int32_t gy, bool allow_stale_nc_cache) {
     auto& wm = WindowManager::instance();
     const uint64_t canvas = resolve_canvas_hwnd();
     if (canvas == 0) return false;
@@ -479,11 +479,12 @@ bool CanvasGestureRecognizer::is_canvas_point(int32_t gx, int32_t gy) {
     const uint64_t hit = wm.hit_test_window(gx, gy);
     if (hit == 0) return false;
     // Never interpret a dirty, absent, or incomplete non-client hit map as
-    // HTCLIENT. SFL scrollbars are custom hit-tested regions that can appear
-    // after a page switch without a window resize. The native pointer path may
-    // retain its last-known fallback, but gesture capture must fail open and
-    // leave the event to nativeOnPointerEvent until the Guest-thread rebuild.
-    if (!wm.nonclient_hit_cache_ready(hit)) return false;
+    // HTCLIENT for two-finger gesture capture: SFL scrollbars are custom
+    // hit-tested regions that can appear after a page switch without a window
+    // resize, so gesture capture must fail open until Guest rebuilds the map.
+    // Pointer-icon hiding passes allow_stale_nc_cache = true to reuse the
+    // last-known map across transient InvalidateRect calls on pen down.
+    if (!allow_stale_nc_cache && !wm.nonclient_hit_cache_ready(hit)) return false;
     // A fresh non-client hit (scrollbar, border, caption) also stays on the
     // native NC tracking path.
     if (wm.nonclient_hit_test_cached(hit, gx, gy) != 1 /*HTCLIENT*/) return false;

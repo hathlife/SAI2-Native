@@ -563,17 +563,27 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresentToSurface(
     JNIEnv* env, jclass /*cls*/, jobject j_surface) {
     if (!j_surface) return JNI_FALSE;
+
+    auto& s = rt();
+    int32_t snapshot_width = 0;
+    int32_t snapshot_height = 0;
+    int32_t snapshot_guest_scale = 1;
+    bool snapshot_sai2_boot_started = false;
+    {
+        // Do not hold the global runtime mutex across ANativeWindow buffer
+        // locking or the software compositor. Input/IME/telemetry JNI calls
+        // need this mutex while a frame can take tens of milliseconds.
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.dib_va || s.width <= 0 || s.height <= 0) return JNI_FALSE;
+        snapshot_width = s.width;
+        snapshot_height = s.height;
+        snapshot_guest_scale = s.guest_scale;
+        snapshot_sai2_boot_started = s.sai2_boot_started;
+    }
     ANativeWindow* win = ANativeWindow_fromSurface(env, j_surface);
     if (!win) return JNI_FALSE;
 
-    auto& s = rt();
-    std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.dib_va || s.width <= 0 || s.height <= 0) {
-        ANativeWindow_release(win);
-        return JNI_FALSE;
-    }
-
-    if (ANativeWindow_setBuffersGeometry(win, s.width, s.height, WINDOW_FORMAT_RGBA_8888) != 0) {
+    if (ANativeWindow_setBuffersGeometry(win, snapshot_width, snapshot_height, WINDOW_FORMAT_RGBA_8888) != 0) {
         ANativeWindow_release(win);
         return JNI_FALSE;
     }
@@ -602,8 +612,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     const size_t dst_stride = static_cast<size_t>(out_buf.stride) * 4u;
 
     bool composited_guest = false;
-    if (s.sai2_boot_started) {
-        const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    if (snapshot_sai2_boot_started) {
+        const int32_t sc = std::max<int32_t>(1, snapshot_guest_scale);
         // SAI now renders its own SFL title bar, menu row and non-client frame
         // at desktop origin (0,0). The old in-surface host menu reservation
         // would cover the native title bar and shift all pointer coordinates.
@@ -721,7 +731,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
 
     ANativeWindow_unlockAndPost(win);
     ANativeWindow_release(win);
-    s.present_count++;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.present_count++;
+    }
     return JNI_TRUE;
 }
 
@@ -837,10 +850,27 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnTouch
                : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsCanvasPoint(
+    JNIEnv* /*env*/, jclass /*cls*/, jfloat phys_x, jfloat phys_y) {
+    auto& s = rt();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.initialized || !s.dib_va || !s.sai2_boot_started) {
+        return JNI_FALSE;
+    }
+    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    const int32_t gx = static_cast<int32_t>(std::lround(phys_x / static_cast<float>(sc)));
+    const int32_t gy = static_cast<int32_t>(std::lround(phys_y / static_cast<float>(sc)));
+    return recomp::input::CanvasGestureRecognizer::instance().is_canvas_point(
+               gx, gy, /*allow_stale_nc_cache=*/true)
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPointerEvent(
     JNIEnv* env, jclass /*cls*/,
     jint device_id, jint pointer_id, jint tool_type, jint action_kind,
     jfloat x, jfloat y, jfloat pressure, jfloat tilt, jfloat orient, jint buttons, jlong time_ms,
+    jint history_count,
     jfloatArray j_hist_x, jfloatArray j_hist_y, jfloatArray j_hist_p, jlongArray j_hist_t) {
 
     auto& s = rt();
@@ -869,13 +899,29 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
         recomp::input::CanvasGestureRecognizer::instance().cancel_for_pen();
     }
 
-    std::vector<HistoricalPoint> hist;
+    // Reuse capacity across samples instead of allocating five vectors for
+    // every coalesced move. Kotlin passes its reusable arrays plus the valid
+    // sample count; trailing capacity is intentionally ignored.
+    thread_local std::vector<HistoricalPoint> hist;
+    thread_local std::vector<jfloat> hx;
+    thread_local std::vector<jfloat> hy;
+    thread_local std::vector<jfloat> hp;
+    thread_local std::vector<jlong> ht;
+    // historyCount == 0 is a normal DOWN/UP or history-less MOVE. Clear the
+    // previous packet's history even when Kotlin has no arrays to unpack,
+    // otherwise the router/dispatcher replays the previous stroke's samples.
+    hist.clear();
     if (j_hist_x && j_hist_y && j_hist_p && j_hist_t) {
-        const jsize n = env->GetArrayLength(j_hist_x);
+        const jsize n = std::min(
+            history_count,
+            std::min({env->GetArrayLength(j_hist_x), env->GetArrayLength(j_hist_y),
+                      env->GetArrayLength(j_hist_p), env->GetArrayLength(j_hist_t)}));
         if (n > 0) {
+            hx.resize(static_cast<size_t>(n));
+            hy.resize(static_cast<size_t>(n));
+            hp.resize(static_cast<size_t>(n));
+            ht.resize(static_cast<size_t>(n));
             hist.resize(static_cast<size_t>(n));
-            std::vector<jfloat> hx(n), hy(n), hp(n);
-            std::vector<jlong> ht(n);
             env->GetFloatArrayRegion(j_hist_x, 0, n, hx.data());
             env->GetFloatArrayRegion(j_hist_y, 0, n, hy.data());
             env->GetFloatArrayRegion(j_hist_p, 0, n, hp.data());
@@ -1158,13 +1204,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     // pkt.phys_y is already expressed in the Guest viewport space.
     const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
     const auto dispatched = dispatcher.dispatch(pkt);
-    if (dispatched.posted && (act == InputAction::Down || act == InputAction::Up ||
-                              act == InputAction::Cancel || act == InputAction::HoverEnter ||
-                              act == InputAction::HoverExit)) {
-        LOGI("SAI2 UnifiedPointer tool=%d act=%d phys=(%.0f,%.0f) guest=(%d,%d) hwnd=0x%llx msg=0x%x\n",
-             tool_type, action_kind, x, y, gx, guest_y,
-             static_cast<unsigned long long>(dispatched.hwnd), dispatched.message);
-    }
     return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
 }
 
