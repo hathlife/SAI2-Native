@@ -11,12 +11,15 @@
     <string name="recomp_hud_boot_sai2">SAI2起動</string>
     <string name="recomp_hud_restart_sai2">SAI2再起動</string>
     <string name="recomp_hud_add_cert">証明書を追加</string>
+    <string name="recomp_hud_replace_cert">証明書を変更</string>
     <string name="recomp_diag_title">SAI2-Native ランタイム診断</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_toast_opened">開きました: %1$s</string>
     <string name="recomp_toast_saved">保存しました: %1$s</string>
     <string name="recomp_toast_cert_added">証明書を追加しました: %1$s\n証明書を読み込むにはSAI2を再起動してください</string>
     <string name="recomp_toast_cert_failed">証明書の追加に失敗しました: %1$s</string>
+    <string name="recomp_toast_cert_replaced">証明書を変更しました: %1$s\n証明書を読み込むにはSAI2を再起動してください</string>
+    <string name="recomp_toast_cert_replace_failed">証明書の変更に失敗しました: %1$s</string>
     <string name="recomp_cert_err_cancelled">キャンセルしました</string>
     <string name="recomp_cert_err_invalid">有効な .slc 証明書ファイルを選択してください</string>
     <string name="recomp_cert_err_read">選択した証明書を読み込めません</string>

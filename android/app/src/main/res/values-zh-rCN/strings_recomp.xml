@@ -11,12 +11,15 @@
     <string name="recomp_hud_boot_sai2">启动 SAI2</string>
     <string name="recomp_hud_restart_sai2">重启 SAI2</string>
     <string name="recomp_hud_add_cert">添加证书</string>
+    <string name="recomp_hud_replace_cert">更换证书</string>
     <string name="recomp_diag_title">SAI2-Native 运行时诊断</string>
     <string name="recomp_dialog_ok">确定</string>
     <string name="recomp_toast_opened">已打开: %1$s</string>
     <string name="recomp_toast_saved">已保存: %1$s</string>
     <string name="recomp_toast_cert_added">已添加证书: %1$s\n请重新启动 SAI2 以加载证书</string>
     <string name="recomp_toast_cert_failed">添加证书失败: %1$s</string>
+    <string name="recomp_toast_cert_replaced">已更换证书: %1$s\n请重新启动 SAI2 以加载证书</string>
+    <string name="recomp_toast_cert_replace_failed">更换证书失败: %1$s</string>
     <string name="recomp_cert_err_cancelled">已取消</string>
     <string name="recomp_cert_err_invalid">请选择有效的 .slc 证书文件</string>
     <string name="recomp_cert_err_read">无法读取所选证书</string>

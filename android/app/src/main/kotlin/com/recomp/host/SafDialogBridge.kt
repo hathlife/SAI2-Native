@@ -8,6 +8,10 @@ import android.provider.OpenableColumns
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 
 /**
@@ -147,8 +151,11 @@ class SafDialogBridge(private val activity: Activity) {
      * Pick a SYSTEMAX `.slc` certificate through SAF and copy its bytes into
      * SAI's private program directory (the Guest's C:\Program Files\PaintTool
      * SAI Ver.2), where librecomp_sai2.so scans `*.slc` during acquisition.
-     * The certificate is loaded by SAI on its next boot; this never enables or
-     * edits any licence state itself.
+     * With no installed certificate the selected filename is used. When a
+     * certificate already exists, its original path is kept and the old bytes
+     * are backed up as `<name>.slc.bak` (outside the `*.slc` scan) before an
+     * atomic replacement. The certificate is loaded by SAI on its next boot;
+     * this never enables or edits any licence state itself.
      */
     fun launchCertificateImportDialog(
         targetDir: File,
@@ -346,24 +353,66 @@ class SafDialogBridge(private val activity: Activity) {
             return
         }
         val temp = File(targetDir, ".sai2-cert-import.tmp")
+        var destination: File? = null
+        var replacementDone = false
+        var primaryBackup: File? = null
+        var installed: File? = null
         try {
             if (!targetDir.isDirectory && !targetDir.mkdirs()) throw IllegalStateException("mkdir failed")
-            temp.outputStream().use { it.write(bytes) }
-            val target = File(targetDir, fileName)
-            if (!temp.renameTo(target)) {
-                if (target.exists() && !target.delete()) throw IllegalStateException("replace failed")
-                if (!temp.renameTo(target)) throw IllegalStateException("write failed")
+            FileOutputStream(temp).use { out ->
+                out.write(bytes)
+                out.fd.sync()
             }
-            // SAI scans %s\*.slc. Keep exactly the certificate the user just
-            // selected so an older file with another name cannot shadow it.
-            targetDir.listFiles()?.forEach { old ->
-                if (old.isFile && old != target && old.name.lowercase(Locale.ROOT).endsWith(".slc")) old.delete()
+            val existing = targetDir.listFiles()
+                ?.filter { it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".slc") }
+                ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+                .orEmpty()
+            // Keep one stable slot for an installed certificate. The SAF URI
+            // remains read-only: new bytes replace the app-private original.
+            val target = existing.firstOrNull() ?: File(targetDir, fileName)
+            destination = target
+            for (old in existing) {
+                val backup = File(targetDir, old.name + ".bak")
+                Files.copy(old.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                if (old == target) primaryBackup = backup
             }
-            callback?.invoke(target, null)
+            try {
+                Files.move(
+                    temp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+            replacementDone = true
+            // A second legacy certificate with another name must not shadow
+            // the replacement. Backups use .bak and are outside *.slc scans.
+            for (old in existing) {
+                if (old != target) runCatching { Files.deleteIfExists(old.toPath()) }
+            }
+            installed = target
         } catch (e: Exception) {
+            if (replacementDone && destination != null) {
+                val oldBackup = primaryBackup
+                runCatching {
+                    if (oldBackup != null && oldBackup.isFile) {
+                        Files.move(
+                            oldBackup.toPath(),
+                            destination!!.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                    } else {
+                        Files.deleteIfExists(destination!!.toPath())
+                    }
+                }
+            }
             temp.delete()
             callback?.invoke(null, CERT_ERROR_STORAGE)
+            return
         }
+        callback?.invoke(installed, null)
     }
 
     private fun queryDisplayName(uri: Uri): String? =

@@ -251,6 +251,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     @Volatile
     private var machineIdentityReady: Boolean = false
     private var bootSai2Btn: Button? = null
+    private var certificateButton: Button? = null
     private lateinit var sai2InstallDir: File
     private val pendingHostDialogRequestId = AtomicLong(0L)
 
@@ -800,6 +801,22 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun hasInstalledCertificate(): Boolean =
+        sai2InstallDir.listFiles()?.any {
+            it.isFile && it.name.endsWith(".slc", ignoreCase = true)
+        } == true
+
+    private fun updateCertificateButtonLabel() {
+        val button = certificateButton ?: return
+        button.text = hudContext.getString(
+            if (hasInstalledCertificate()) {
+                R.string.recomp_hud_replace_cert
+            } else {
+                R.string.recomp_hud_add_cert
+            },
+        )
+    }
+
     private fun buildTopToolbar(): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -844,29 +861,38 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         bootSai2Btn = bootBtn
         row.addView(bootBtn)
 
-        row.addView(
-            makeHudButton(hudContext.getString(R.string.recomp_hud_add_cert), "#0E7490") {
-                // SAI scans <SAI install dir>\*.slc. This is the app's private
-                // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
-                // recompiled librecomp_sai2.so Guest image.
-                safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
-                    val message = if (certFile != null) {
-                        hudContext.getString(R.string.recomp_toast_cert_added, certFile.name)
-                    } else {
-                        val reason = when (error) {
-                            SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
-                            SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
-                            SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
-                            SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
-                            SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
-                            else -> R.string.recomp_cert_err_storage
-                        }
-                        hudContext.getString(R.string.recomp_toast_cert_failed, hudContext.getString(reason))
+        val certBtn = makeHudButton("", "#0E7490") {
+            // SAI scans <SAI install dir>\*.slc. This is the app's private
+            // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
+            // recompiled librecomp_sai2.so Guest image.
+            val replacing = hasInstalledCertificate()
+            safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
+                val message = if (certFile != null) {
+                    updateCertificateButtonLabel()
+                    hudContext.getString(
+                        if (replacing) R.string.recomp_toast_cert_replaced else R.string.recomp_toast_cert_added,
+                        certFile.name,
+                    )
+                } else {
+                    val reason = when (error) {
+                        SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
+                        SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
+                        SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
+                        SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
+                        SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
+                        else -> R.string.recomp_cert_err_storage
                     }
-                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    hudContext.getString(
+                        if (replacing) R.string.recomp_toast_cert_replace_failed else R.string.recomp_toast_cert_failed,
+                        hudContext.getString(reason),
+                    )
                 }
-            },
-        )
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }
+        certificateButton = certBtn
+        updateCertificateButtonLabel()
+        row.addView(certBtn)
 
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
