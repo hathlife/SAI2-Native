@@ -109,6 +109,23 @@ public:
     void register_synthetic_font_for_test(const SystemFontEntry& entry);
 
 private:
+    struct ResolveCacheKey {
+        std::string family_lower;
+        int32_t weight = 400;
+        bool italic = false;
+        bool operator==(const ResolveCacheKey& o) const noexcept {
+            return weight == o.weight && italic == o.italic && family_lower == o.family_lower;
+        }
+    };
+    struct ResolveCacheKeyHash {
+        size_t operator()(const ResolveCacheKey& k) const noexcept {
+            size_t h = std::hash<std::string>{}(k.family_lower);
+            h ^= std::hash<int32_t>{}(k.weight) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.italic ? 1u : 0u) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     const SystemFontEntry* find_best_face_locked(const std::string& locale_prefix, bool mono, bool emoji,
                                                  int32_t weight, bool italic) const;
     const SystemFontEntry* find_latin_sans_locked(int32_t weight, bool italic) const;
@@ -118,6 +135,8 @@ private:
     bool scanned_ = false;
     std::vector<SystemFontEntry> fonts_;
     std::vector<VirtualRegFontEntry> virtual_reg_fonts_;
+    mutable UiLocale cached_chain_locale_ = UiLocale::En;
+    mutable std::unordered_map<ResolveCacheKey, ResolvedFontChain, ResolveCacheKeyHash> resolved_chain_cache_;
 };
 
 const char* default_bcp47_for_locale(UiLocale loc) noexcept;

@@ -74,41 +74,176 @@ struct Utf32Unit {
     std::vector<RasterizedGlyphLayer> layers;
 };
 
-// Shape the UTF-16 input with HarfBuzz over real FreeType faces. The face
-// fallback order is the FontRegistry locale chain; a codepoint is assigned to
-// the first face whose cmap actually contains it. The output remains one
-// advance per input codepoint so ExtTextOutW(lpDx) and measurement share the
-// exact same cell sequence.
-bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px, int32_t requested_weight,
-                         const char16_t* text, int32_t count, std::vector<TextGlyphAdvance>* out_advances,
-                         int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr,
-                         int32_t* out_ascender_px = nullptr) {
-    if (chain.empty() || !text || count <= 0) return false;
-    FT_Library library = nullptr;
-    if (FT_Init_FreeType(&library) != 0 || !library) return false;
+struct FaceCacheKey {
+    std::string file_path;
+    uint32_t collection_index = 0;
+    int32_t height_px = 16;
+    int32_t effective_weight = 400;
+    bool operator==(const FaceCacheKey& o) const noexcept {
+        return collection_index == o.collection_index &&
+               height_px == o.height_px &&
+               effective_weight == o.effective_weight &&
+               file_path == o.file_path;
+    }
+};
 
-    struct OwnedFace {
-        FT_Face face = nullptr;
-        hb_font_t* hb_font = nullptr;
-        bool synthetic_bold = false;
-        std::vector<uint32_t> glyph_advances;
-    };
-    std::vector<OwnedFace> faces(std::min<size_t>(chain.size(), 16));
-    auto cleanup = [&]() {
-        for (auto& f : faces) {
-            if (f.hb_font) hb_font_destroy(f.hb_font);
-            if (f.face) FT_Done_Face(f.face);
+struct FaceCacheKeyHash {
+    size_t operator()(const FaceCacheKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.file_path);
+        h ^= std::hash<uint32_t>{}(k.collection_index) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int32_t>{}(k.height_px) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int32_t>{}(k.effective_weight) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedFace {
+    uint64_t face_id = 0;
+    FT_Face face = nullptr;
+    hb_font_t* hb_font = nullptr;
+    bool synthetic_bold = false;
+    bool load_failed = false;
+
+    CachedFace() = default;
+    CachedFace(const CachedFace&) = delete;
+    CachedFace& operator=(const CachedFace&) = delete;
+    CachedFace(CachedFace&& o) noexcept
+        : face_id(o.face_id), face(o.face), hb_font(o.hb_font),
+          synthetic_bold(o.synthetic_bold), load_failed(o.load_failed) {
+        o.face = nullptr;
+        o.hb_font = nullptr;
+    }
+    CachedFace& operator=(CachedFace&& o) noexcept {
+        if (this != &o) {
+            if (hb_font) hb_font_destroy(hb_font);
+            if (face) FT_Done_Face(face);
+            face_id = o.face_id;
+            face = o.face;
+            hb_font = o.hb_font;
+            synthetic_bold = o.synthetic_bold;
+            load_failed = o.load_failed;
+            o.face = nullptr;
+            o.hb_font = nullptr;
         }
-        FT_Done_FreeType(library);
-    };
+        return *this;
+    }
+    ~CachedFace() {
+        if (hb_font) hb_font_destroy(hb_font);
+        if (face) FT_Done_Face(face);
+    }
+};
 
-    size_t opened = 0;
-    for (size_t i = 0; i < chain.size() && i < faces.size(); ++i) {
-        if (chain[i].file_path.empty()) continue;
+struct GlyphCacheKey {
+    uint64_t face_id = 0;
+    uint32_t glyph_id = 0;
+    bool operator==(const GlyphCacheKey& o) const noexcept {
+        return face_id == o.face_id && glyph_id == o.glyph_id;
+    }
+};
+
+struct GlyphCacheKeyHash {
+    size_t operator()(const GlyphCacheKey& k) const noexcept {
+        size_t h = std::hash<uint64_t>{}(k.face_id);
+        h ^= std::hash<uint32_t>{}(k.glyph_id) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct CachedGlyphBitmap {
+    int32_t bitmap_left = 0;
+    int32_t bitmap_top = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    std::vector<uint8_t> coverage;
+    bool has_bitmap = false;
+};
+
+struct MeasureCacheKey {
+    std::string family_lower;
+    int32_t height_px = 16;
+    int32_t weight = 400;
+    bool italic = false;
+    uint8_t locale = 0;
+    std::u16string text;
+    bool operator==(const MeasureCacheKey& o) const noexcept {
+        return height_px == o.height_px && weight == o.weight && italic == o.italic &&
+               locale == o.locale && family_lower == o.family_lower && text == o.text;
+    }
+};
+
+struct MeasureCacheKeyHash {
+    size_t operator()(const MeasureCacheKey& k) const noexcept {
+        size_t h = std::hash<std::string>{}(k.family_lower);
+        h ^= std::hash<std::u16string>{}(k.text) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int32_t>{}(k.height_px) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<int32_t>{}(k.weight) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>((k.locale << 1) | (k.italic ? 1u : 0u));
+        return h;
+    }
+};
+
+class FreeTypeFontCache {
+public:
+    static FreeTypeFontCache& instance() {
+        static FreeTypeFontCache inst;
+        return inst;
+    }
+
+    std::mutex mu;
+    FT_Library library = nullptr;
+    hb_buffer_t* hb_buf = nullptr;
+    uint64_t next_face_id = 1;
+    std::unordered_map<FaceCacheKey, CachedFace, FaceCacheKeyHash> faces;
+    std::unordered_map<GlyphCacheKey, CachedGlyphBitmap, GlyphCacheKeyHash> glyphs;
+    std::unordered_map<MeasureCacheKey, int32_t, MeasureCacheKeyHash> measure_cache;
+
+    bool ensure_init_locked() {
+        if (!library) {
+            if (FT_Init_FreeType(&library) != 0 || !library) {
+                library = nullptr;
+                return false;
+            }
+        }
+        if (!hb_buf) {
+            hb_buf = hb_buffer_create();
+            if (!hb_buf || !hb_buffer_allocation_successful(hb_buf)) {
+                if (hb_buf) {
+                    hb_buffer_destroy(hb_buf);
+                    hb_buf = nullptr;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void invalidate_all() {
+        std::lock_guard<std::mutex> lk(mu);
+        measure_cache.clear();
+        glyphs.clear();
+        faces.clear();
+    }
+
+    CachedFace* get_or_open_face_locked(const SystemFontEntry& entry, int32_t height_px, int32_t requested_weight) {
+        if (entry.file_path.empty()) return nullptr;
+        const int32_t effective_weight = (requested_weight >= 600) ? requested_weight : 400;
+        FaceCacheKey key{entry.file_path, entry.collection_index, height_px, effective_weight};
+        auto it = faces.find(key);
+        if (it != faces.end()) {
+            return it->second.load_failed ? nullptr : &it->second;
+        }
+        if (faces.size() >= 96u) {
+            faces.clear();
+            glyphs.clear();
+        }
+        CachedFace cf{};
+        cf.face_id = next_face_id++;
         FT_Face face = nullptr;
-        if (FT_New_Face(library, chain[i].file_path.c_str(),
-                        static_cast<FT_Long>(chain[i].collection_index), &face) != 0 || !face) {
-            continue;
+        if (FT_New_Face(library, entry.file_path.c_str(),
+                        static_cast<FT_Long>(entry.collection_index), &face) != 0 || !face) {
+            cf.load_failed = true;
+            faces.emplace(std::move(key), std::move(cf));
+            return nullptr;
         }
         bool variable_weight_applied = false;
         if (requested_weight >= 600 && (face->face_flags & FT_FACE_FLAG_MULTIPLE_MASTERS) != 0) {
@@ -122,12 +257,6 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
                     if (axis.tag == FT_MAKE_TAG('w', 'g', 'h', 't')) {
                         const FT_Fixed lo = axis.minimum;
                         const FT_Fixed hi = axis.maximum;
-                        // Clamping to a maximum below the bold threshold would
-                        // silently keep the glyphs at regular weight and also
-                        // suppress synthetic emboldening. Only apply the axis
-                        // when it can actually exceed its default and reach
-                        // the bold threshold; otherwise leave it at default
-                        // so the synthetic-bold path handles the request.
                         if (hi >= static_cast<FT_Fixed>(600) * 65536 && hi > axis.def) {
                             coords[static_cast<size_t>(a)] = std::clamp<FT_Fixed>(
                                 static_cast<FT_Fixed>(requested_weight) * 65536, lo, hi);
@@ -144,29 +273,109 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         }
         if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(height_px)) != 0) {
             FT_Done_Face(face);
-            continue;
+            cf.load_failed = true;
+            faces.emplace(std::move(key), std::move(cf));
+            return nullptr;
         }
         hb_font_t* hb_font = hb_ft_font_create_referenced(face);
         if (!hb_font) {
             FT_Done_Face(face);
-            continue;
+            cf.load_failed = true;
+            faces.emplace(std::move(key), std::move(cf));
+            return nullptr;
         }
-        faces[opened].face = face;
-        faces[opened].hb_font = hb_font;
         const bool face_is_bold = (face->style_flags & FT_STYLE_FLAG_BOLD) != 0;
-        // Android vendors often expose only a variable/default Regular face or
-        // a single Regular file. GDI callers commonly select bold by passing
-        // FW_BOLD=700 to CreateFontIndirectW; without a wght axis or a real
-        // bold face that request used to render identically to weight 400.
-        faces[opened].synthetic_bold = requested_weight >= 600 && !variable_weight_applied &&
-                                        !face_is_bold;
-        opened++;
+        cf.face = face;
+        cf.hb_font = hb_font;
+        cf.synthetic_bold = requested_weight >= 600 && !variable_weight_applied && !face_is_bold;
+        auto [inserted, _] = faces.emplace(std::move(key), std::move(cf));
+        return &inserted->second;
     }
-    faces.resize(opened);
-    if (faces.empty()) {
-        cleanup();
-        return false;
+
+    const CachedGlyphBitmap* get_or_rasterize_glyph_locked(CachedFace& owned, uint32_t glyph_id, int32_t height_px) {
+        GlyphCacheKey gkey{owned.face_id, glyph_id};
+        auto git = glyphs.find(gkey);
+        if (git != glyphs.end()) {
+            return &git->second;
+        }
+        if (glyphs.size() >= 4096u) {
+            glyphs.clear();
+        }
+        CachedGlyphBitmap out{};
+        FT_Int32 load_flags = (height_px <= 24)
+            ? (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT)
+            : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL);
+        if (!owned.synthetic_bold) load_flags |= FT_LOAD_RENDER;
+        if (FT_Load_Glyph(owned.face, glyph_id, load_flags) == 0) {
+            const FT_GlyphSlot slot = owned.face->glyph;
+            bool ok = true;
+            if (owned.synthetic_bold) {
+                FT_GlyphSlot_Embolden(slot);
+                ok = (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) == 0);
+            }
+            if (ok) {
+                const FT_Bitmap& bitmap = slot->bitmap;
+                if (bitmap.width > 0 && bitmap.rows > 0 && bitmap.buffer &&
+                    bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                    out.bitmap_left = slot->bitmap_left;
+                    out.bitmap_top = slot->bitmap_top;
+                    out.width = static_cast<int32_t>(bitmap.width);
+                    out.height = static_cast<int32_t>(bitmap.rows);
+                    out.coverage.resize(static_cast<size_t>(out.width) * static_cast<size_t>(out.height));
+                    const int32_t pitch = bitmap.pitch;
+                    for (int32_t row = 0; row < out.height; ++row) {
+                        const uint8_t* src = pitch >= 0
+                            ? bitmap.buffer + row * pitch
+                            : bitmap.buffer + (out.height - 1 - row) * (-pitch);
+                        std::memcpy(out.coverage.data() +
+                                        static_cast<size_t>(row) * static_cast<size_t>(out.width),
+                                    src, static_cast<size_t>(out.width));
+                    }
+                    out.has_bitmap = true;
+                }
+            }
+        }
+        auto [inserted, _] = glyphs.emplace(gkey, std::move(out));
+        return &inserted->second;
     }
+
+    ~FreeTypeFontCache() {
+        glyphs.clear();
+        faces.clear();
+        if (hb_buf) {
+            hb_buffer_destroy(hb_buf);
+            hb_buf = nullptr;
+        }
+        if (library) {
+            FT_Done_FreeType(library);
+            library = nullptr;
+        }
+    }
+};
+
+// Shape the UTF-16 input with HarfBuzz over persistent cached FreeType faces.
+// The face fallback order is the FontRegistry locale chain; a codepoint is
+// assigned to the first face whose cmap actually contains it. The output
+// remains one advance per input codepoint so ExtTextOutW(lpDx) and measurement
+// share the exact same cell sequence.
+bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px, int32_t requested_weight,
+                         const char16_t* text, int32_t count, std::vector<TextGlyphAdvance>* out_advances,
+                         int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr,
+                         int32_t* out_ascender_px = nullptr) {
+    if (chain.empty() || !text || count <= 0) return false;
+
+    auto& cache = FreeTypeFontCache::instance();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (!cache.ensure_init_locked()) return false;
+
+    std::vector<CachedFace*> faces;
+    const size_t max_faces = std::min<size_t>(chain.size(), 16u);
+    faces.reserve(max_faces);
+    for (size_t i = 0; i < max_faces; ++i) {
+        CachedFace* cf = cache.get_or_open_face_locked(chain[i], height_px, requested_weight);
+        if (cf) faces.push_back(cf);
+    }
+    if (faces.empty()) return false;
 
     std::vector<Utf32Unit> units;
     units.reserve(static_cast<size_t>(std::max(0, count)));
@@ -183,10 +392,7 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         unit.utf16_units = i - start;
         units.push_back(std::move(unit));
     }
-    if (units.empty()) {
-        cleanup();
-        return false;
-    }
+    if (units.empty()) return false;
 
     // Assign each codepoint to a real face. Variation selectors, ZWJ and
     // combining marks stay on the preceding base so emoji sequences and
@@ -204,7 +410,7 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         }
         size_t selected = 0;
         for (size_t f = 0; f < faces.size(); ++f) {
-            if (FT_Get_Char_Index(faces[f].face, cp) != 0) {
+            if (FT_Get_Char_Index(faces[f]->face, cp) != 0) {
                 selected = f;
                 break;
             }
@@ -212,21 +418,21 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         face_for[u] = selected;
     }
 
+    hb_buffer_t* buffer = cache.hb_buf;
+    std::vector<hb_codepoint_t> run_cps;
+    std::vector<int64_t> fixed_advances;
+    std::vector<int32_t> cluster_origin;
+
     for (size_t run_begin = 0; run_begin < units.size();) {
         const size_t face_index = face_for[run_begin];
         size_t run_end = run_begin + 1;
         while (run_end < units.size() && face_for[run_end] == face_index) ++run_end;
         const size_t run_len = run_end - run_begin;
-        auto& owned = faces[face_index];
+        CachedFace& owned = *faces[face_index];
 
-        hb_buffer_t* buffer = hb_buffer_create();
-        if (!hb_buffer_allocation_successful(buffer)) {
-            hb_buffer_destroy(buffer);
-            cleanup();
-            return false;
-        }
+        hb_buffer_clear_contents(buffer);
         hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
-        std::vector<hb_codepoint_t> run_cps(run_len);
+        run_cps.resize(run_len);
         for (size_t i = 0; i < run_len; ++i) run_cps[i] = units[run_begin + i].cp;
         hb_buffer_add_utf32(buffer, run_cps.data(), static_cast<int>(run_len), 0,
                             static_cast<int>(run_len));
@@ -236,14 +442,14 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(buffer, &glyph_count);
         unsigned int info_count = 0;
         const hb_glyph_info_t* glyph_infos = hb_buffer_get_glyph_infos(buffer, &info_count);
-        std::vector<int64_t> fixed_advances(run_len, 0);
+        fixed_advances.assign(run_len, 0);
         for (unsigned int g = 0; g < glyph_count && g < info_count; ++g) {
             const uint32_t cluster = glyph_infos[g].cluster;
             if (cluster < run_len) {
                 fixed_advances[cluster] += positions[g].x_advance;
             }
         }
-        std::vector<int32_t> cluster_origin(run_len, 0);
+        cluster_origin.resize(run_len);
         int32_t accumulating_width = 0;
         for (size_t i = 0; i < run_len; ++i) {
             cluster_origin[i] = accumulating_width;
@@ -255,50 +461,24 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
             int64_t pen_fixed = 0;
             for (unsigned int g = 0; g < glyph_count && g < info_count; ++g) {
                 const uint32_t cluster = glyph_infos[g].cluster;
-                // Android system fonts (e.g. Noto Sans CJK) often lack TrueType
-                // bytecode hints; force FreeType's auto-hinter at small UI sizes
-                // so horizontal and vertical stems snap crisply to pixel edges.
-                FT_Int32 load_flags = (height_px <= 24)
-                    ? (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT)
-                    : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL);
-                // Synthetic bold emboldens the outline before rasterization;
-                // bitmap-only emboldening was too weak and lost hinting.
-                if (!owned.synthetic_bold) load_flags |= FT_LOAD_RENDER;
-                if (cluster < run_len &&
-                    FT_Load_Glyph(owned.face, glyph_infos[g].codepoint, load_flags) == 0) {
-                    const FT_GlyphSlot slot = owned.face->glyph;
-                    if (owned.synthetic_bold) {
-                        FT_GlyphSlot_Embolden(slot);
-                        if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) continue;
-                    }
-                    const FT_Bitmap& bitmap = slot->bitmap;
-                    if (bitmap.width > 0 && bitmap.rows > 0 && bitmap.buffer &&
-                        bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                if (cluster < run_len) {
+                    const CachedGlyphBitmap* cached =
+                        cache.get_or_rasterize_glyph_locked(owned, glyph_infos[g].codepoint, height_px);
+                    if (cached && cached->has_bitmap) {
                         RasterizedGlyphLayer layer{};
                         const int32_t glyph_origin = static_cast<int32_t>(
                             std::llround((pen_fixed + positions[g].x_offset) / 64.0));
-                        layer.left = glyph_origin - cluster_origin[cluster] + slot->bitmap_left;
-                        layer.top = slot->bitmap_top;
-                        layer.width = static_cast<int32_t>(bitmap.width);
-                        layer.height = static_cast<int32_t>(bitmap.rows);
-                        layer.coverage.resize(static_cast<size_t>(layer.width) *
-                                              static_cast<size_t>(layer.height));
-                        const int32_t pitch = bitmap.pitch;
-                        for (int32_t row = 0; row < layer.height; ++row) {
-                            const uint8_t* src = pitch >= 0
-                                ? bitmap.buffer + row * pitch
-                                : bitmap.buffer + (layer.height - 1 - row) * (-pitch);
-                            std::memcpy(layer.coverage.data() +
-                                            static_cast<size_t>(row) * static_cast<size_t>(layer.width),
-                                        src, static_cast<size_t>(layer.width));
-                        }
+                        layer.left = glyph_origin - cluster_origin[cluster] + cached->bitmap_left;
+                        layer.top = cached->bitmap_top;
+                        layer.width = cached->width;
+                        layer.height = cached->height;
+                        layer.coverage = cached->coverage;
                         units[run_begin + cluster].layers.push_back(std::move(layer));
                     }
                 }
                 pen_fixed += positions[g].x_advance;
             }
         }
-        hb_buffer_destroy(buffer);
         run_begin = run_end;
     }
 
@@ -312,7 +492,7 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
     if (out_ascender_px) {
         const int32_t fallback_asc = std::max<int32_t>(1, height_px - std::max<int32_t>(1, height_px / 8));
         const int32_t ft_asc = static_cast<int32_t>(
-            std::llround(faces[0].face->size->metrics.ascender / 64.0));
+            std::llround(faces[0]->face->size->metrics.ascender / 64.0));
         const int32_t max_asc_bound = std::max<int32_t>(1, std::min(fallback_asc, height_px - 1));
         int32_t asc = (ft_asc > 0) ? std::min(ft_asc, max_asc_bound) : max_asc_bound;
 
@@ -351,7 +531,6 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
             out_glyphs->push_back(std::move(glyph));
         }
     }
-    cleanup();
     return true;
 }
 #endif
@@ -379,9 +558,13 @@ uint32_t default_codepage_for_locale(UiLocale loc) noexcept {
 }
 
 size_t FontRegistry::scan_system_fonts() {
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    FreeTypeFontCache::instance().invalidate_all();
+#endif
     std::lock_guard<std::mutex> lk(mu_);
     fonts_.clear();
     virtual_reg_fonts_.clear();
+    resolved_chain_cache_.clear();
 
 #if defined(__ANDROID__) && __ANDROID_API__ >= 29
 #if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
@@ -451,12 +634,18 @@ size_t FontRegistry::scan_system_fonts() {
 }
 
 void FontRegistry::register_synthetic_font_for_test(const SystemFontEntry& entry) {
-    std::lock_guard<std::mutex> lk(mu_);
-    fonts_.push_back(entry);
-    std::string reg_key = entry.file_name;
-    if (!entry.locale.empty()) reg_key += " [" + entry.locale + "]";
-    reg_key += " (TrueType)";
-    virtual_reg_fonts_.push_back(VirtualRegFontEntry{reg_key, entry.file_name, entry.file_path, entry.collection_index});
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        fonts_.push_back(entry);
+        resolved_chain_cache_.clear();
+        std::string reg_key = entry.file_name;
+        if (!entry.locale.empty()) reg_key += " [" + entry.locale + "]";
+        reg_key += " (TrueType)";
+        virtual_reg_fonts_.push_back(VirtualRegFontEntry{reg_key, entry.file_name, entry.file_path, entry.collection_index});
+    }
+#if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
+    FreeTypeFontCache::instance().invalidate_all();
+#endif
 }
 
 size_t FontRegistry::discovered_font_count() const {
@@ -528,6 +717,18 @@ const SystemFontEntry* FontRegistry::find_latin_sans_locked(int32_t weight, bool
 
 ResolvedFontChain FontRegistry::resolve_family(const std::string& win_family, int32_t weight, bool italic) const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (cached_chain_locale_ != active_locale_) {
+        resolved_chain_cache_.clear();
+        cached_chain_locale_ = active_locale_;
+    }
+    const std::string fam = to_lower_ascii(win_family);
+    const ResolveCacheKey cache_key{fam, weight, italic};
+    if (auto cit = resolved_chain_cache_.find(cache_key); cit != resolved_chain_cache_.end()) {
+        ResolvedFontChain cached = cit->second;
+        cached.requested_family = win_family;
+        return cached;
+    }
+
     ResolvedFontChain chain{};
     chain.requested_family = win_family;
     chain.locale = active_locale_;
@@ -539,8 +740,6 @@ ResolvedFontChain FontRegistry::resolve_family(const std::string& win_family, in
         }
         chain.faces.push_back(*f);
     };
-
-    const std::string fam = to_lower_ascii(win_family);
     const SystemFontEntry* latin = find_latin_sans_locked(weight, italic);
     const SystemFontEntry* zh_hans = find_best_face_locked("zh-hans", false, false, weight, italic);
     const SystemFontEntry* zh_hant = find_best_face_locked("zh-hant", false, false, weight, italic);
@@ -571,6 +770,8 @@ ResolvedFontChain FontRegistry::resolve_family(const std::string& win_family, in
         if (!exact_family->is_mono) push_unique(latin);
         push_unique(active_cjk);
         push_unique(emoji);
+        if (resolved_chain_cache_.size() >= 256u) resolved_chain_cache_.clear();
+        resolved_chain_cache_.emplace(cache_key, chain);
         return chain;
     }
 
@@ -616,6 +817,8 @@ ResolvedFontChain FontRegistry::resolve_family(const std::string& win_family, in
     if (chain.faces.empty() && !fonts_.empty()) {
         chain.faces.push_back(fonts_[0]);
     }
+    if (resolved_chain_cache_.size() >= 256u) resolved_chain_cache_.clear();
+    resolved_chain_cache_.emplace(cache_key, chain);
     return chain;
 }
 
@@ -694,9 +897,32 @@ bool FontRegistry::measure_utf16(const std::string& win_family, int32_t height_p
     const int32_t h = (height_px > 0) ? height_px : 16;
 #if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
     if (!lp_dx && text && count > 0) {
+        const bool cacheable = (!out_advances && count <= 128);
+        MeasureCacheKey mkey{};
+        if (cacheable) {
+            mkey.family_lower = to_lower_ascii(win_family);
+            mkey.height_px = h;
+            mkey.weight = weight;
+            mkey.italic = italic;
+            mkey.locale = static_cast<uint8_t>(active_locale());
+            mkey.text.assign(text, static_cast<size_t>(count));
+            auto& cache = FreeTypeFontCache::instance();
+            std::lock_guard<std::mutex> lk(cache.mu);
+            if (auto mit = cache.measure_cache.find(mkey); mit != cache.measure_cache.end()) {
+                if (out_cx) *out_cx = mit->second;
+                if (out_cy) *out_cy = h;
+                return true;
+            }
+        }
         const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
         int32_t shaped_width = 0;
         if (shape_with_freetype(chain.faces, h, weight, text, count, out_advances, &shaped_width)) {
+            if (cacheable) {
+                auto& cache = FreeTypeFontCache::instance();
+                std::lock_guard<std::mutex> lk(cache.mu);
+                if (cache.measure_cache.size() >= 2048u) cache.measure_cache.clear();
+                cache.measure_cache.emplace(std::move(mkey), shaped_width);
+            }
             if (out_cx) *out_cx = shaped_width;
             if (out_cy) *out_cy = h;
             return true;
