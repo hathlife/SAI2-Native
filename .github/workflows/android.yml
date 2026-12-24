@@ -1,234 +1,210 @@
-name: Android APK
+name: SAI2 Android
 
-# Two channels:
-#  * every push to main -> the 'nightly' pre-release (test builds, tag moved to the built commit)
-#  * Actions -> "Android APK" -> Run workflow with a version (e.g. 0.2.0), or a pushed tag vX.Y.Z -> a stable release
-#    'vX.Y.Z' with its own version number and a changelog
+# Always compile the ARM64 runtime and test executables from source.
+# A lifted APK is built only when the repository provides a private payload
+# release. The target executable is user-supplied and is never committed.
+
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Stable version to release, e.g. 0.2.0 (leave empty for a nightly build)'
-        required: false
-        default: ''
   push:
-    branches: [main]
-    tags: ['v*']
-    paths: ['runtime/**', 'tools/**', 'android/**', '.github/workflows/android.yml']
+    branches: [feature/x64-base, main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'cmake/**'
+      - 'runtime/**'
+      - 'apps/sai2/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'scripts/**'
+      - 'third_party/**'
+      - 'android/**'
+      - '.github/workflows/android.yml'
+  pull_request:
+    branches: [feature/x64-base, main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'cmake/**'
+      - 'runtime/**'
+      - 'apps/sai2/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'scripts/**'
+      - 'third_party/**'
+      - 'android/**'
+      - '.github/workflows/android.yml'
 
 concurrency:
-  group: build-${{ github.ref }}-${{ inputs.version || 'nightly' }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  group: sai2-android-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TARGET_APP: sai2
+  NDK_VERSION: 28.2.13676358
+  PYTHON_VERSION: '3.11'
+  CAPSTONE_VERSION: 5.0.9
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }   # tags and history for the changelog
-
-      - name: Channel and version
-        env: { INPUT_VERSION: '${{ inputs.version }}' }
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then V="${INPUT_VERSION#v}"
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"
-          else V=""; fi
-          if [ -n "$V" ]; then
-            [[ "$V" =~ ^[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]] || { echo "bad version '$V'"; exit 1; }
-            echo "CHANNEL=stable" >> $GITHUB_ENV; echo "APP_VERSION=$V" >> $GITHUB_ENV; echo "TAG=v$V" >> $GITHUB_ENV
-          else
-            echo "CHANNEL=nightly" >> $GITHUB_ENV; echo "APP_VERSION=nightly" >> $GITHUB_ENV
-          fi
-
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-
-      # The ubuntu runner already ships the Android SDK/NDK; just accept licences.
-      - name: Accept Android licences
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.9' }
-
-      # The user's own ra3_1.12.game lives in a separate PRIVATE repo (blackorange-sketch/ra3-private, release "game-binary"),
-      # read with the GAME_REPO_TOKEN secret. It is only used inside this job; neither it nor the generated code is published.
-      - name: Fetch ra3_1.12.game
-        env: { GH_TOKEN: '${{ secrets.GAME_REPO_TOKEN }}' }
-        run: |
-          gh release download game-binary -R blackorange-sketch/ra3-private -p ra3_1.12.game -D game
-          # the Steam build (1.13) is optional
-          gh release download game-binary -R blackorange-sketch/ra3-private -p ra3_1.13.game -D game || true
-          sha256sum game/*.game
-
-      # Steam build: the stand-in steam_api (runtime/steam.cpp) needs every Steam interface's method table, generated
-      # from the Steamworks SDK description (steam_api.json, public in the Steamworks.NET / Facepunch.Steamworks repos)
-      - name: Steam interface tables
-        run: |
-          # headers of Steamworks SDK 1.60 - the interface versions ra3_1.13.game asks for (SteamUtils010, UGC020...)
-          git init -q sdkh && git -C sdkh remote add origin https://github.com/rlabrecque/Steamworks.NET \
-            && git -C sdkh fetch -q --depth 1 --filter=blob:none origin 7e5ab1859e30dab8162de2327d7fcfd176ce1064 \
-            && git -C sdkh sparse-checkout set --no-cone '/CodeGen/steam/*.h' && git -C sdkh checkout -q FETCH_HEAD \
-            && python3 tools/steam_gen.py sdkh/CodeGen/steam runtime/steam_ifaces.inc
-          ls -la runtime/steam_ifaces.inc || echo "no Steam interface tables (fake interfaces will pop nothing)"
-          grep -o '{"[^"]*", "ISteam' runtime/steam_ifaces.inc 2>/dev/null | tr '\n' ' ' | head -c 3000; echo
-
-      - name: Build Capstone
-        run: |
-          git clone https://github.com/capstone-engine/capstone
-          git -C capstone checkout 04fd70b5456c20fc27d1f2b62d6ed0820fc6b081
-          for i in 1 2 3 4 5; do sudo apt-get install -y ninja-build >/dev/null && break; sleep 15; sudo apt-get update >/dev/null || true; done; command -v ninja
-          cmake -S capstone -B capstone/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_X86_SUPPORT=ON -DCAPSTONE_BUILD_SHARED_LIBS=OFF -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_BUILD_CSTEST=OFF -DCAPSTONE_BUILD_LEGACY_TESTS=OFF
-          ninja -C capstone/b
-
-      # glslang: GLSL -> SPIR-V inside the app for the Vulkan renderer (built by the app's CMake from this checkout)
-      - name: Fetch glslang
-        run: |
-          git clone -q --depth 1 --branch 15.0.0 https://github.com/KhronosGroup/glslang
-          # SPIRV-Tools and SPIRV-Headers at the commits glslang 15.0.0 lists (known_good.json): spirv-opt in the app
-          fetch() { mkdir -p "$1" && git -C "$1" init -q && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD; }
-          fetch glslang/External/spirv-tools https://github.com/KhronosGroup/SPIRV-Tools 6dcc7e350a0b9871a825414d42329e44b0eb8109
-          fetch glslang/External/spirv-tools/external/spirv-headers https://github.com/KhronosGroup/SPIRV-Headers 2a9b6f951c7d6b04b6c21fe1bf3f475b68b84801
-
-      - name: Analyze and lift
-        run: |
-          g++ -O2 -std=c++17 -Icapstone/include tools/analyze.cpp capstone/b/libcapstone.a -o analyze
-          g++ -O2 -std=c++17 -Icapstone/include tools/lift.cpp tools/lift_pe.cpp capstone/b/libcapstone.a -o lift_pe
-          ./analyze game/ra3_1.12.game game/ra3
-          mkdir -p lifted
-          # RA3_GATES=addr:pop[:eax]: calls the runtime may skip through ra3_gate: af99f0 = resolution list mode check
-          # (wide screen modes accepted)
-          # 99d300 / 4d9620 = camera: set the transform (steady shadows; never skipped, the arguments change)
-          # RA3_HOOKS: debug hooks (log arguments/result of these functions): 9ff320 = archive (BIG) stream open by path
-          RA3_GATES=af99f0:4:1,99d300:4 RA3_HOOKS=afa2a0 ./lift_pe game/ra3_1.12.game game/ra3.functions.txt --emit-dir lifted 96 | head -3
-          if [ -f game/ra3_1.13.game ]; then
-            ./analyze game/ra3_1.13.game game/ra313 | head -30
-            # imports the Steam build uses that 1.12 does not (each needs a runtime implementation)
-            pip install --quiet capstone==5.0.1 || pip install --quiet --break-system-packages capstone==5.0.1
-            echo "steam interfaces:"; strings -n 8 game/ra3_1.13.game | grep -E '^(Steam|STEAM)[A-Za-z_]*[0-9]{3}$|^SteamAPI_|^SteamInternal_' | sort -u | head -60
-            # the Steam start-up glue: the web request and the registry reader it relies on
-            python3 tools/missing_imports.py game/ra3_1.13.game runtime game/ra3_1.12.game || true
-            echo "imports only in 1.13:"; awk '{print $2}' game/ra3.imports_used.txt | sort > /tmp/i12; awk '{print $2}' game/ra313.imports_used.txt | sort > /tmp/i13; comm -13 /tmp/i12 /tmp/i13
-            # the Steam build: its own library (runtime/game_build.h has its addresses); a93130 = resolution list mode check
-            mkdir -p lifted113
-            RA3_GATES=a93130:4:1,4d9620:4 ./lift_pe game/ra3_1.13.game game/ra313.functions.txt --emit-dir lifted113 96 | head -3
-            # addresses the runtime uses in 1.12, translated to the Steam build (only addresses are printed)
-            pip install --quiet capstone==5.0.1 || pip install --quiet --break-system-packages capstone==5.0.1
-            python3 tools/match_builds.py game/ra3_1.12.game game/ra3.functions.txt game/ra3_1.13.game game/ra313.functions.txt \
-              4d398d af99f0 afa2a0 af9790 9c6870 61d660 6297e0 629863 caf9d4 caf9d0 ce2f98 cdb754 cebd54 4cc910 91b040 61c040 61c0d0 4cbbc0 a2b5e0 a2b850 d17d38 cf00b8 || true
-          fi
-
-      # The generated code is identical between runs, so ccache makes rebuilds after runtime-only edits take minutes.
-      - name: Set up ccache
-        run: for i in 1 2 3; do sudo apt-get install -y ccache >/dev/null && break; sleep 20; sudo apt-get update >/dev/null || true; done; true
-      - uses: actions/cache@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          path: ~/.ccache
-          key: ccache-${{ github.sha }}
-          restore-keys: ccache-
+          submodules: recursive
 
-      - name: Stamp build id
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Install Python lifter dependencies
         run: |
-          echo '#define RA3_BUILD_ID "${{ github.sha }}"' > runtime/build_id.h
-          echo "#define RA3_VERSION \"$APP_VERSION\"" >> runtime/build_id.h
-      - name: Build APK
-        working-directory: android
+          python -m pip install --upgrade pip
+          python -m pip install "capstone==${CAPSTONE_VERSION}"
+          python -c 'import capstone; print("capstone", capstone.__version__)'
+          python -m py_compile tools/lifter_x64.py tools/reg_promote_pass.py tools/pe_version.py
+
+      - name: Install Android SDK 36 and NDK 28
+        shell: bash
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "ndk;${NDK_VERSION}"
+          NDK_ROOT="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          test -f "$NDK_ROOT/build/cmake/android.toolchain.cmake"
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
+          cmake --version | head -1
+          ninja --version
+          java -version 2>&1 | head -1
+
+      - name: Configure source-only ARM64 runtime and tests
+        run: |
+          cmake -S . -B build/ci-runtime-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DPython3_EXECUTABLE="$(command -v python3)" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTARGET_APP=sai2 \
+            -DRECOMP_BUILD_CLI=ON -DRECOMP_BUILD_TESTS=ON -DRECOMP_STRIP_APK_SO=OFF \
+            -DRECOMP_ENABLE_TRACE=OFF -DRECOMP_FAST_PMULHRSW=OFF
+          cmake --build build/ci-runtime-arm64 --parallel 2
+          test -f build/ci-runtime-arm64/librecomp_runtime_core.so
+          test -x build/ci-runtime-arm64/p2b_wintab_tests
+
+      # Optional private payload contract for workflow_dispatch/full CI:
+      #   vars.SAI2_PAYLOAD_REPO = owner/private-repo
+      #   vars.SAI2_PAYLOAD_TAG  = release tag containing sai2-payload.tar.gz
+      #   secrets.SAI2_PAYLOAD_TOKEN = token allowed to read that release
+      # The archive root must contain sai2.exe and may also contain sai2.ini,
+      # sai2-cn.ini, sai2-ja.ini and init/. It is extracted only under private/.
+      - name: Fetch private SAI2 payload (optional)
+        id: payload
+        shell: bash
         env:
-          CCACHE_DIR: ~/.ccache
-          CCACHE_NODIRECT: '1'
-          CCACHE_COMPILERCHECK: 'string:ndk'
-          CCACHE_MAXSIZE: 2G
+          GH_TOKEN: ${{ secrets.SAI2_PAYLOAD_TOKEN }}
+          PAYLOAD_REPO: ${{ vars.SAI2_PAYLOAD_REPO }}
+          PAYLOAD_TAG: ${{ vars.SAI2_PAYLOAD_TAG }}
         run: |
-          export CCACHE_DIR=$HOME/.ccache
-          CC_OPT=""; command -v ccache >/dev/null && CC_OPT="-PuseCcache=1"
-          L113=""; [ -d ${{ github.workspace }}/lifted113 ] && L113="-PliftedDir113=${{ github.workspace }}/lifted113"
-          # two apps: RA3 Native (1.12) and, when the Steam build's code is there, RA3 Native Steam (1.13)
-          TASKS="assembleClassicDebug"; [ -n "$L113" ] && TASKS="$TASKS assembleSteamDebug"
-          gradle $TASKS -PbuildId=${{ github.sha }} -PversionName=$APP_VERSION -PversionCode=${{ github.run_number }} -PliftedDir=${{ github.workspace }}/lifted -PglslangDir=${{ github.workspace }}/glslang $L113 $CC_OPT --no-daemon
-          cp app/build/outputs/apk/classic/debug/app-classic-debug.apk ../ra3-native.apk
-          [ -f app/build/outputs/apk/steam/debug/app-steam-debug.apk ] && cp app/build/outputs/apk/steam/debug/app-steam-debug.apk ../ra3-native-steam.apk
-          ls -la ../ra3-native*.apk
-          command -v ccache >/dev/null && ccache -s | head -8 || echo "built without ccache"
+          if [ -z "$PAYLOAD_REPO" ] || [ -z "$PAYLOAD_TAG" ] || [ -z "$GH_TOKEN" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Private SAI2 payload not configured::Compiled runtime and tests only. Set SAI2_PAYLOAD_REPO/SAI2_PAYLOAD_TAG vars and SAI2_PAYLOAD_TOKEN secret to build the lifted APK."
+            exit 0
+          fi
+          mkdir -p private/payload
+          gh release download "$PAYLOAD_TAG" --repo "$PAYLOAD_REPO" \
+            --pattern 'sai2-payload.tar.gz' --dir private/payload --clobber
+          tar -xzf private/payload/sai2-payload.tar.gz -C private/payload
+          PE="$(find "$GITHUB_WORKSPACE/private/payload" -maxdepth 1 -type f -iname 'sai2*.exe' -print -quit)"
+          if [ -z "$PE" ]; then
+            echo "sai2-payload.tar.gz did not contain a top-level sai2*.exe" >&2
+            exit 1
+          fi
+          echo "pe=$PE" >> "$GITHUB_OUTPUT"
+          echo "dir=$GITHUB_WORKSPACE/private/payload" >> "$GITHUB_OUTPUT"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+          echo "Using private target PE: $PE"
+          sha256sum "$PE"
 
-      # Symbols of the runtime (static functions have no dynamic symbol): the profiler (/sdcard/ra3_prof) logs raw
-      # offsets that are resolved with this list. Lifted game functions (f_<address>) are left out, they are exported.
-      - name: Runtime symbol list
+      # CMake configure invokes tools/lifter_x64.py for RECOMP_EXTRA_PE_MODULES.
+      # The generated C++ stays in build/ci-apk-arm64/gen_sai2 and is never committed.
+      - name: Configure lifted ARM64 APK module
+        if: steps.payload.outputs.available == 'true'
+        shell: bash
         run: |
-          NM=$(ls $ANDROID_HOME/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm | head -1)
-          for lib in ra3native ra3native113; do
-            SO=$(find android/app/build/intermediates -path '*arm64-v8a*' -name lib$lib.so -size +1M | xargs -r ls -S | head -1)
-            [ -n "$SO" ] || continue
-            "$NM" -n -S -C --defined-only "$SO" | grep -iv ' f_00[0-9a-f]*(CPU\*)' | grep -i ' [tw] ' > $lib-symbols.txt || true
-            wc -l $lib-symbols.txt; echo "from $SO"
+          PE="${{ steps.payload.outputs.pe }}"
+          cmake -S . -B build/ci-apk-arm64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DPython3_EXECUTABLE="$(command -v python3)" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-34 -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTARGET_APP=sai2 \
+            -DRECOMP_BUILD_CLI=OFF -DRECOMP_BUILD_TESTS=OFF -DRECOMP_STRIP_APK_SO=ON \
+            -DRECOMP_ENABLE_TRACE=OFF -DRECOMP_FAST_PMULHRSW=OFF \
+            "-DRECOMP_EXTRA_PE_MODULES=sai2|${PE}"
+          cmake --build build/ci-apk-arm64 --target recomp_runtime_core recomp_sai2 --parallel 2
+          test -f build/ci-apk-arm64/librecomp_runtime_core.so
+          test -f build/ci-apk-arm64/librecomp_sai2.so
+          test -f build/ci-apk-arm64/gen_sai2/chunk_manifest.cmake
+          test -f build/ci-apk-arm64/gen_sai2/dispatch_table.cpp
+
+      - name: Stage JNI libraries and SAI2 assets
+        if: steps.payload.outputs.available == 'true'
+        shell: bash
+        run: |
+          JNI_DIR="$GITHUB_WORKSPACE/build/ci-jniLibs/arm64-v8a"
+          ASSET_DIR="$GITHUB_WORKSPACE/build/ci-assets/sai2"
+          mkdir -p "$JNI_DIR" "$ASSET_DIR"
+          cp build/ci-apk-arm64/librecomp_runtime_core.so "$JNI_DIR/"
+          cp build/ci-apk-arm64/librecomp_sai2.so "$JNI_DIR/"
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$JNI_DIR/"
+          PAYLOAD_DIR="${{ steps.payload.outputs.dir }}"
+          cp "${{ steps.payload.outputs.pe }}" "$ASSET_DIR/sai2.exe"
+          cp -R apps/sai2/profiles "$ASSET_DIR/profiles"
+          for ini in sai2.ini sai2-cn.ini sai2-ja.ini; do
+            if [ -f "$PAYLOAD_DIR/$ini" ]; then cp "$PAYLOAD_DIR/$ini" "$ASSET_DIR/$ini"; fi
           done
+          if [ -d "$PAYLOAD_DIR/init" ]; then cp -R "$PAYLOAD_DIR/init" "$ASSET_DIR/init"; fi
+          ls -lh "$JNI_DIR" "$ASSET_DIR"
 
-      # The APK is published as a release asset (does not count against the Actions artifact quota).
-      - name: Changelog
+      - name: Assemble debug APK
+        if: steps.payload.outputs.available == 'true'
+        shell: bash
         run: |
-          PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "${TAG:-none}" HEAD 2>/dev/null || true)
-          echo "PREV=$PREV" >> $GITHUB_ENV
-          if [ -n "$PREV" ]; then git log --no-merges --pretty='- %s' "$PREV..HEAD" > changes.md; else git log --no-merges --pretty='- %s' -n 40 > changes.md; fi
+          gradle --no-daemon -p android :app:assembleDebug \
+            -PtargetApp=sai2 \
+            -PpeFile="${{ steps.payload.outputs.pe }}" \
+            -PbuildId="${GITHUB_SHA}" \
+            -PprebuiltJniLibsDir="$GITHUB_WORKSPACE/build/ci-jniLibs" \
+            -PprebuiltAssetsDir="$GITHUB_WORKSPACE/build/ci-assets"
+          APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          sha256sum "$APK" | tee build/ci-apk-arm64/app-debug.apk.sha256
 
-      - name: Publish nightly
-        if: env.CHANNEL == 'nightly'
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          git tag -f nightly "$GITHUB_SHA" && git push -f origin refs/tags/nightly
-          {
-            echo "**Test build** of \`${GITHUB_SHA::7}\` ($(date -u +%F\ %H:%M) UTC). It may be broken — stable versions are on the [releases page](https://github.com/$GITHUB_REPOSITORY/releases/latest)."
-            echo
-            echo "Android 10+, arm64. Two apps, they install side by side:"
-            echo
-            for a in ra3-native.apk ra3-native-steam.apk; do
-              [ -f $a ] || continue
-              case $a in *steam*) what="**RA3 Native Steam** — the Steam release (ra3_1.13.game)";; *) what="**RA3 Native** — retail / EA app (ra3_1.12.game)";; esac
-              echo "- $what: \`$a\`, $(stat -c %s $a) bytes, SHA-256 \`$(sha256sum $a | cut -d' ' -f1)\`"
-            done
-            echo
-            echo "If the installer says the file is invalid, the download was incomplete: download it again and compare."
-            echo
-            echo "### Changes since ${PREV:-the first commit}"
-            cat changes.md
-          } > notes.md
-          gh release view nightly >/dev/null 2>&1 || gh release create nightly --title "Nightly build" --notes "Nightly" --prerelease --target "$GITHUB_SHA"
-          touch -a lift-stats.txt
-          gh release upload nightly ra3-native*.apk ra3native*-symbols.txt lift-stats.txt --clobber
-          gh release edit nightly --notes-file notes.md --prerelease
-
-      - name: Publish stable release
-        if: env.CHANNEL == 'stable'
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          APK="ra3-native-$TAG.apk"; SAPK="ra3-native-steam-$TAG.apk"
-          cp ra3-native.apk "$APK"
-          [ -f ra3-native-steam.apk ] && cp ra3-native-steam.apk "$SAPK"
-          {
-            echo "Android 10+, arm64. You need your own copy of Red Alert 3 — see the [installation guide](https://github.com/$GITHUB_REPOSITORY#installation)."
-            echo
-            echo "- **$APK** — RA3 Native, for the retail / EA app game (1.12): $(stat -c %s "$APK") bytes, SHA-256 \`$(sha256sum "$APK" | cut -d' ' -f1)\`"
-            [ -f "$SAPK" ] && echo "- **$SAPK** — RA3 Native Steam, for the Steam release (1.13): $(stat -c %s "$SAPK") bytes, SHA-256 \`$(sha256sum "$SAPK" | cut -d' ' -f1)\`"
-            echo
-            echo "The two apps install side by side. If the installer says a file is invalid, the download was incomplete: download it again and compare."
-            echo
-            # hand-written notes in docs/releases/<tag>.md when present, the commit list below them
-            if [ -f "docs/releases/$TAG.md" ]; then
-              cat "docs/releases/$TAG.md"; echo
-              echo "<details><summary>All changes since ${PREV:-the first commit}</summary>"; echo; cat changes.md; echo; echo "</details>"
-            else
-              echo "### Changes since ${PREV:-the first commit}"
-              cat changes.md
-            fi
-          } > notes.md
-          gh release create "$TAG" ra3-native-*$TAG.apk ra3native*-symbols.txt --title "RA3 Native $TAG" --notes-file notes.md --target "$GITHUB_SHA"
-          # the old single 'latest' pre-release shadows GitHub's /releases/latest link
-          gh release delete latest --cleanup-tag -y 2>/dev/null || true
-
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
+      - name: Upload debug APK
+        if: steps.payload.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
         with:
-          name: ra3-native-apk
-          path: ra3-native*.apk
-          retention-days: 1
-
+          name: sai2-native-debug-${{ github.sha }}
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            build/ci-apk-arm64/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
