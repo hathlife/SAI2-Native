@@ -1992,6 +1992,132 @@ bool run() {
 
 } // namespace wp24
 
+bool test_queue_coalescing_and_nc_hit_cache() {
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(800, 600, 1.0f);
+
+    static int g_nchittest_calls = 0;
+    g_nchittest_calls = 0;
+
+    // Register a custom top-level class with a 40px top caption bar, 8px
+    // left/right/bottom borders, a 4px top resize edge, and a 24x24 close
+    // button at [368, 392) x [8, 32).
+    const uint64_t nc_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            auto& wmgr = WindowManager::instance();
+            if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                auto* rc = reinterpret_cast<WinRect*>(static_cast<uintptr_t>(lp));
+                rc->left += 8;
+                rc->top += 40;
+                rc->right -= 8;
+                rc->bottom -= 8;
+                return 0;
+            }
+            if (msg == kWmNcHitTest) {
+                ++g_nchittest_calls;
+                WinRect wr{};
+                if (!wmgr.get_window_rect(hwnd, &wr)) return 1;
+                const int32_t sx = static_cast<int16_t>(static_cast<uint16_t>(lp & 0xFFFF));
+                const int32_t sy = static_cast<int16_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
+                const int32_t lx = sx - wr.left;
+                const int32_t ly = sy - wr.top;
+                const int32_t w = wr.right - wr.left;
+                const int32_t h = wr.bottom - wr.top;
+                if (ly < 4) return 12; // HTTOP
+                if (lx < 8) return 10; // HTLEFT
+                if (lx >= w - 8) return 11; // HTRIGHT
+                if (ly >= h - 8) return 15; // HTBOTTOM
+                if (ly < 40) {
+                    if (lx >= 368 && lx < 392 && ly >= 8 && ly < 32) return 20; // HTCLOSE
+                    return 2; // HTCAPTION
+                }
+                return 1; // HTCLIENT
+            }
+            return wmgr.def_window_proc_w(hwnd, msg, wp, lp);
+        });
+
+    wm.register_class_w(u"NcCoalesceHost", nc_proc);
+    const uint64_t w1 = wm.create_window_ex_w(
+        0, u"NcCoalesceHost", u"Host", recomp::win32::kWsVisible, 100, 50, 400, 200, 0);
+    const uint64_t child = wm.create_window_ex_w(
+        0, u"NcCoalescePlain", u"Child",
+        recomp::win32::kWsChild | recomp::win32::kWsVisible, 10, 10, 120, 60, w1);
+    bool ok = (w1 != 0 && child != 0);
+
+    // 1. WM_NCMOUSEMOVE tail coalescing
+    for (int i = 0; i < 5; ++i) {
+        wm.post_message_hwnd(w1, kWmNcMouseMove, 2ULL, static_cast<int64_t>(100 + i));
+    }
+    WinMsg64 m{};
+    ok &= wm.fetch_message(&m, w1, kWmNcMouseMove, kWmNcMouseMove, false, true);
+    ok &= (m.message == kWmNcMouseMove && m.lParam == 104LL);
+    ok &= !wm.fetch_message(&m, w1, kWmNcMouseMove, kWmNcMouseMove, false, true);
+
+    // 2. WM_MOVE coalescing across interleaved unrelated-window message
+    wm.post_message_hwnd(w1, kWmMove, 0ULL, 10LL);
+    wm.post_message_hwnd(child, kWmUser + 1u, 0ULL, 77LL);
+    wm.post_message_hwnd(w1, kWmMove, 0ULL, 20LL);
+    wm.post_message_hwnd(w1, kWmMove, 0ULL, 30LL);
+    ok &= wm.fetch_message(&m, w1, kWmMove, kWmMove, false, true);
+    ok &= (m.message == kWmMove && m.lParam == 30LL);
+    ok &= !wm.fetch_message(&m, w1, kWmMove, kWmMove, false, true);
+    ok &= wm.fetch_message(&m, child, kWmUser + 1u, kWmUser + 1u, false, true);
+
+    // 3. WM_MOUSEWHEEL same-direction delta accumulation & opposite-direction separation
+    const uint64_t wp_pos = (static_cast<uint64_t>(static_cast<uint16_t>(int16_t{120})) << 16) | 0x0008ULL;
+    const uint64_t wp_neg = (static_cast<uint64_t>(static_cast<uint16_t>(int16_t{-120})) << 16) | 0x0008ULL;
+    wm.post_message_hwnd(w1, kWmMouseWheel, wp_pos, 1000LL);
+    wm.post_message_hwnd(w1, kWmMouseWheel, wp_pos, 1005LL);
+    wm.post_message_hwnd(w1, kWmMouseWheel, wp_neg, 1010LL);
+    ok &= wm.fetch_message(&m, w1, kWmMouseWheel, kWmMouseWheel, false, true);
+    ok &= (static_cast<int16_t>((m.wParam >> 16) & 0xFFFFULL) == 240 &&
+           (m.wParam & 0xFFFFULL) == 0x0008ULL && m.lParam == 1005LL);
+    ok &= wm.fetch_message(&m, w1, kWmMouseWheel, kWmMouseWheel, false, true);
+    ok &= (static_cast<int16_t>((m.wParam >> 16) & 0xFFFFULL) == -120 && m.lParam == 1010LL);
+    ok &= !wm.fetch_message(&m, w1, kWmMouseWheel, kWmMouseWheel, false, true);
+
+    // 4. WM_POINTERUPDATE must NEVER be coalesced (preserves stylus stroke fidelity)
+    for (int i = 0; i < 3; ++i) {
+        wm.post_message_hwnd(w1, kWmPointerUpdate, 1ULL, static_cast<int64_t>(500 + i));
+    }
+    for (int i = 0; i < 3; ++i) {
+        ok &= wm.fetch_message(&m, w1, kWmPointerUpdate, kWmPointerUpdate, false, true);
+        ok &= (m.lParam == static_cast<int64_t>(500 + i));
+    }
+    ok &= !wm.fetch_message(&m, w1, kWmPointerUpdate, kWmPointerUpdate, false, true);
+
+    // 5. All-HTCLIENT child window stays ready across InvalidateRect & request_nonclient_paint
+    wm.rebuild_nonclient_hit_cache(child);
+    ok &= wm.nonclient_hit_cache_ready(child);
+    wm.invalidate_rect(child, nullptr);
+    ok &= wm.nonclient_hit_cache_ready(child);
+    wm.request_nonclient_paint(child, false);
+    ok &= wm.nonclient_hit_cache_ready(child);
+
+    // 6. Coarse-to-fine NC hit-test cache: exact 4px hit codes with far fewer WM_NCHITTEST calls
+    g_nchittest_calls = 0;
+    wm.invalidate_nonclient_hit_cache(w1);
+    wm.rebuild_nonclient_hit_cache(w1);
+    const int calls = g_nchittest_calls;
+    ok &= wm.nonclient_hit_cache_ready(w1);
+    // Brute-force 4px non-client cells for 400x200 with (8,40,392,192) client is ~1440 calls.
+    ok &= (calls > 0 && calls < 750);
+    // Verify exact hit codes in screen coordinates (window at 100, 50):
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 200, 50 + 2) == 12);   // HTTOP
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 200, 50 + 20) == 2);   // HTCAPTION
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 378, 50 + 20) == 20);  // HTCLOSE
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 4, 50 + 100) == 10);   // HTLEFT
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 396, 50 + 100) == 11); // HTRIGHT
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 200, 50 + 196) == 15); // HTBOTTOM
+    ok &= (wm.nonclient_hit_test_cached(w1, 100 + 200, 50 + 100) == 1);  // HTCLIENT
+
+    std::printf("[QUEUE-COALESCE-NCHIT] nchittest_calls=%d ok=%s\n", calls, ok ? "true" : "false");
+    wm.destroy_window(w1);
+    wm.reset_for_tests();
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2010,6 +2136,7 @@ int main() {
     if (!test_wp23_fonts()) fail_mask |= (1u << 2);
     if (!test_gdi_dc_clip_all_primitives()) fail_mask |= (1u << 9);
     if (!wp24::run()) fail_mask |= (1u << 3);
+    if (!test_queue_coalescing_and_nc_hit_cache()) fail_mask |= (1u << 14);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

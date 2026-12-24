@@ -551,21 +551,68 @@ public:
         }
     }
 
-    // Asynchronous post with WM_MOUSEMOVE tail coalescing and extra-info propagation.
+    // Asynchronous post with tail coalescing for high-rate motion/move/wheel
+    // messages and extra-info propagation. Never coalesces WM_POINTERUPDATE so
+    // stylus stroke packets retain full pressure/tilt fidelity.
     void post_message(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0,
                       uint32_t pointer_generation = 0, bool recompute_client_lparam = false) {
         auto q = get_or_create_queue(target_tid);
         {
             std::lock_guard<std::mutex> lk(q->mu);
-            if (msg.message == kWmMouseMove && !q->posted_queue.empty() &&
-                q->posted_queue.back().msg.message == kWmMouseMove &&
-                q->posted_queue.back().msg.hwnd == msg.hwnd &&
-                q->posted_queue.back().msg.wParam == msg.wParam &&
-                q->posted_queue.back().extra_info == extra_info) {
-                q->posted_queue.back().msg = msg;
-                q->posted_queue.back().pointer_generation = pointer_generation;
-                q->posted_queue.back().recompute_client_lparam = recompute_client_lparam;
-            } else {
+            bool coalesced = false;
+            if (!q->posted_queue.empty()) {
+                auto& back = q->posted_queue.back();
+                if ((msg.message == kWmMouseMove || msg.message == kWmNcMouseMove) &&
+                    back.msg.message == msg.message &&
+                    back.msg.hwnd == msg.hwnd &&
+                    back.msg.wParam == msg.wParam &&
+                    back.extra_info == extra_info) {
+                    back.msg = msg;
+                    back.pointer_generation = pointer_generation;
+                    back.recompute_client_lparam = recompute_client_lparam;
+                    coalesced = true;
+                } else if (msg.message == kWmMove && msg.hwnd != 0) {
+                    // Coalesce consecutive WM_MOVE updates for the same window,
+                    // scanning past unrelated windows' messages without crossing
+                    // any other message targeted at this same hwnd.
+                    int scanned = 0;
+                    for (auto rit = q->posted_queue.rbegin();
+                         rit != q->posted_queue.rend() && scanned < 16; ++rit, ++scanned) {
+                        if (rit->msg.hwnd != msg.hwnd) continue;
+                        if (rit->msg.message == kWmMove && rit->msg.wParam == msg.wParam &&
+                            rit->extra_info == extra_info) {
+                            rit->msg = msg;
+                            rit->pointer_generation = pointer_generation;
+                            rit->recompute_client_lparam = recompute_client_lparam;
+                            coalesced = true;
+                        }
+                        break;
+                    }
+                } else if ((msg.message == kWmMouseWheel || msg.message == kWmMouseHWheel) &&
+                           back.msg.message == msg.message &&
+                           back.msg.hwnd == msg.hwnd &&
+                           (back.msg.wParam & 0xFFFFULL) == (msg.wParam & 0xFFFFULL) &&
+                           back.extra_info == extra_info) {
+                    const int32_t prev_delta =
+                        static_cast<int16_t>((back.msg.wParam >> 16) & 0xFFFFULL);
+                    const int32_t add_delta =
+                        static_cast<int16_t>((msg.wParam >> 16) & 0xFFFFULL);
+                    const bool same_dir =
+                        (prev_delta > 0 && add_delta > 0) || (prev_delta < 0 && add_delta < 0);
+                    const int32_t sum = prev_delta + add_delta;
+                    if (same_dir && sum >= -32768 && sum <= 32767) {
+                        const uint64_t merged_wp =
+                            (static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(sum))) << 16) |
+                            (msg.wParam & 0xFFFFULL);
+                        back.msg = msg;
+                        back.msg.wParam = merged_wp;
+                        back.pointer_generation = pointer_generation;
+                        back.recompute_client_lparam = recompute_client_lparam;
+                        coalesced = true;
+                    }
+                }
+            }
+            if (!coalesced) {
                 q->posted_queue.push_back(QueuedWinMsg{msg, extra_info, pointer_generation, recompute_client_lparam});
             }
         }
@@ -622,10 +669,11 @@ public:
                 // Level 2: asynchronously posted & input messages
                 for (auto it = q->posted_queue.begin(); it != q->posted_queue.end(); ++it) {
                     if (matches_filter(it->msg, filter_hwnd, min_msg, max_msg)) {
-                        // Prevent continuous high-rate WM_MOUSEMOVE streams from
-                        // starving Level 4 WM_PAINT during interactive splitter drags.
+                        // Prevent continuous high-rate WM_MOUSEMOVE / WM_NCMOUSEMOVE /
+                        // WM_MOVE streams from starving Level 4 WM_PAINT during
+                        // interactive splitter, scrollbar, or caption drags.
                         // Never defer button down/up, key events, or WM_QUIT.
-                        if (unfiltered && it->msg.message == kWmMouseMove) {
+                        if (unfiltered && is_fair_paint_yield_msg(it->msg.message)) {
                             const auto now = std::chrono::steady_clock::now();
                             if (q->paint_drain_count >= 64u) {
                                 q->draining_paints = false;
@@ -644,7 +692,7 @@ public:
                             t_last_msg_extra_info = it->extra_info;
                             t_current_pointer_generation = it->pointer_generation;
                             sync_pointer_button_key_state(it->msg.message);
-                            if (it->msg.message != kWmMouseMove) {
+                            if (!is_fair_paint_yield_msg(it->msg.message)) {
                                 q->draining_paints = false;
                                 q->paint_drain_count = 0;
                             }
@@ -693,7 +741,7 @@ public:
                 continue;
             }
             if (found_posted) {
-                if (remove_msg && out_msg->message != kWmMouseMove) {
+                if (remove_msg && !is_fair_paint_yield_msg(out_msg->message)) {
                     set_paint_batch_active(false);
                 }
                 if (recompute_client && out_msg->hwnd != 0) {
@@ -750,6 +798,9 @@ public:
     void reset_for_tests();
 
 private:
+    static bool is_fair_paint_yield_msg(uint32_t msg) noexcept {
+        return msg == kWmMouseMove || msg == kWmNcMouseMove || msg == kWmMove;
+    }
     static bool matches_filter(const WinMsg64& m, uint64_t f_hwnd, uint32_t lo, uint32_t hi) noexcept {
         if (f_hwnd != 0 && m.hwnd != f_hwnd) return false;
         if ((lo != 0 || hi != 0) && (m.message < lo || m.message > hi)) return false;

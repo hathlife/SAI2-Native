@@ -549,11 +549,17 @@ bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
         // SFL draws custom scrollbars/hit regions whose shape depends on the
         // active page. A full-window invalidation or any rect touching the
         // non-client margin can change WM_NCHITTEST even when the window size
-        // is unchanged. Mark only; the Guest thread rebuilds before dispatch.
-        const bool touches_nc_margin = !rect ||
-            add.left < w.client_rect.left || add.top < w.client_rect.top ||
-            add.right > w.client_rect.right || add.bottom > w.client_rect.bottom;
-        if (touches_nc_margin) w.nc_hit_dirty = true;
+        // is unchanged. Skip dirtying pure all-HTCLIENT controls that have no
+        // non-client margin at all (WM_NCCALCSIZE still dirties on margin changes).
+        const bool has_nc_margin =
+            w.client_rect.left > 0 || w.client_rect.top > 0 ||
+            w.client_rect.right < w.w || w.client_rect.bottom < w.h;
+        if (has_nc_margin) {
+            const bool touches_nc_margin = !rect ||
+                add.left < w.client_rect.left || add.top < w.client_rect.top ||
+                add.right > w.client_rect.right || add.bottom > w.client_rect.bottom;
+            if (touches_nc_margin) w.nc_hit_dirty = true;
+        }
         owner_tid = w.owner_tid;
     }
     if (owner_tid != 0) {
@@ -759,6 +765,18 @@ void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
     }
 }
 
+namespace {
+
+bool nc_hit_cache_ready_locked(const WindowObject& w) noexcept {
+    if (w.nc_hit_dirty) return false;
+    // An empty, zero-dimensional map is the intentional all-HTCLIENT cache.
+    if (w.nc_hit_map.empty()) return w.nc_cols == 0 && w.nc_rows == 0;
+    return w.nc_cols > 0 && w.nc_rows > 0 &&
+           w.nc_hit_map.size() == static_cast<size_t>(w.nc_cols) * static_cast<size_t>(w.nc_rows);
+}
+
+} // namespace
+
 void WindowManager::invalidate_nonclient_hit_cache(uint64_t hwnd) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
@@ -769,82 +787,173 @@ bool WindowManager::nonclient_hit_cache_ready(uint64_t hwnd) const {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second) return false;
-    const auto& w = *it->second;
-    if (w.nc_hit_dirty) return false;
-    // An empty, zero-dimensional map is the intentional all-HTCLIENT cache.
-    if (w.nc_hit_map.empty()) return w.nc_cols == 0 && w.nc_rows == 0;
-    return w.nc_cols > 0 && w.nc_rows > 0 &&
-           w.nc_hit_map.size() == static_cast<size_t>(w.nc_cols) * static_cast<size_t>(w.nc_rows);
+    return nc_hit_cache_ready_locked(*it->second);
 }
 
 void WindowManager::rebuild_nonclient_hit_cache(uint64_t hwnd) {
-    // Fast-fail hidden or invalid-sized windows before walking the full Z-order
-    // snapshot tree. Keep nc_hit_dirty true so gesture capture fails open until
-    // the window is actually visible and rebuildable.
+    // Compute effective visibility, screen origin, size, and client rect in a
+    // single O(depth) parent-chain walk under mu_, avoiding a full Z-order
+    // snapshot allocation across all windows.
+    int32_t screen_x = 0;
+    int32_t screen_y = 0;
+    int32_t win_w = 0;
+    int32_t win_h = 0;
+    WinRect client{};
+    constexpr int32_t cell = 4;
+    int32_t cols = 0;
+    int32_t rows = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return;
-        const auto& w = *it->second;
-        constexpr int32_t kCell = 4;
-        const int32_t cols = (w.w + kCell - 1) / kCell;
-        const int32_t rows = (w.h + kCell - 1) / kCell;
-        if (!w.visible || cols <= 0 || rows <= 0 || cols > 2048 || rows > 2048) {
-            it->second->nc_hit_map.clear();
-            it->second->nc_cols = 0;
-            it->second->nc_rows = 0;
-            it->second->nc_hit_dirty = true;
+        auto& w = *it->second;
+        win_w = w.w;
+        win_h = w.h;
+        cols = (win_w + cell - 1) / cell;
+        rows = (win_h + cell - 1) / cell;
+        if (w.destroyed || !w.visible || cols <= 0 || rows <= 0 || cols > 2048 || rows > 2048) {
+            w.nc_hit_map.clear();
+            w.nc_cols = 0;
+            w.nc_rows = 0;
+            w.nc_hit_dirty = true;
+            return;
+        }
+        screen_x = w.x;
+        screen_y = w.y;
+        if ((w.style & recomp::win32::kWsChild) != 0) {
+            uint64_t cur = w.parent_hwnd;
+            for (int depth = 0; cur != 0 && depth < 32; ++depth) {
+                auto pit = windows_.find(cur);
+                if (pit == windows_.end() || !pit->second || pit->second->destroyed || !pit->second->visible) {
+                    w.nc_hit_map.clear();
+                    w.nc_cols = 0;
+                    w.nc_rows = 0;
+                    w.nc_hit_dirty = true;
+                    return;
+                }
+                screen_x += pit->second->x + pit->second->client_rect.left;
+                screen_y += pit->second->y + pit->second->client_rect.top;
+                cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
+            }
+        }
+        client = w.client_rect;
+        if (client.left == 0 && client.top == 0 && client.right == win_w && client.bottom == win_h) {
+            w.nc_hit_map.clear();
+            w.nc_cols = 0;
+            w.nc_rows = 0;
+            w.nc_hit_dirty = false;
             return;
         }
     }
-    const auto vis = get_visible_windows_in_z_order();
-    const VisibleWindowSnap* snap = nullptr;
-    for (const auto& v : vis) {
-        if (v.hwnd == hwnd) { snap = &v; break; }
+
+    // Two-level coarse-to-fine sampling on the 4px grid. Coarse tiles share
+    // corner samples at stride kCoarseStep (16px); uniform non-client tiles
+    // fill without interior WM_NCHITTEST calls, while any tile with disagreeing
+    // corners or overlapping client_rect subdivides to exact 4px resolution.
+    constexpr uint8_t kUnsampled = 0xFFu;
+    constexpr int32_t kCoarseStep = 4;
+    std::vector<uint8_t> map(static_cast<size_t>(cols) * static_cast<size_t>(rows), kUnsampled);
+
+    auto cell_x = [&](int32_t col) noexcept -> int32_t {
+        return std::min(win_w - 1, col * cell + cell / 2);
+    };
+    auto cell_y = [&](int32_t row) noexcept -> int32_t {
+        return std::min(win_h - 1, row * cell + cell / 2);
+    };
+    auto sample_cell = [&](int32_t row, int32_t col) -> uint8_t {
+        uint8_t& slot = map[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)];
+        if (slot != kUnsampled) return slot;
+        const int32_t lx = cell_x(col);
+        const int32_t ly = cell_y(row);
+        if (lx >= client.left && lx < client.right && ly >= client.top && ly < client.bottom) {
+            slot = 1u; // HTCLIENT
+            return slot;
+        }
+        const int32_t sx = screen_x + lx;
+        const int32_t sy = screen_y + ly;
+        const int64_t lp = static_cast<int64_t>(
+            (static_cast<uint32_t>(sy & 0xFFFF) << 16) | static_cast<uint32_t>(sx & 0xFFFF));
+        const int64_t code = send_message(hwnd, kWmNcHitTest, 0ULL, lp);
+        slot = (code >= 0 && code < 255) ? static_cast<uint8_t>(code) : 1u;
+        return slot;
+    };
+
+    for (int32_t r0 = 0; r0 < rows; r0 += kCoarseStep) {
+        const int32_t r1 = std::min(rows - 1, r0 + kCoarseStep);
+        const int32_t ly0 = cell_y(r0);
+        const int32_t ly1 = cell_y(r1);
+        for (int32_t c0 = 0; c0 < cols; c0 += kCoarseStep) {
+            const int32_t c1 = std::min(cols - 1, c0 + kCoarseStep);
+            const int32_t lx0 = cell_x(c0);
+            const int32_t lx1 = cell_x(c1);
+
+            // Fast-fill tiles strictly inside client_rect with HTCLIENT.
+            if (lx0 >= client.left && lx1 < client.right && ly0 >= client.top && ly1 < client.bottom) {
+                for (int32_t r = r0; r <= r1; ++r) {
+                    std::memset(&map[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c0)],
+                                1u, static_cast<size_t>(c1 - c0 + 1));
+                }
+                continue;
+            }
+
+            // Tiles strictly outside client_rect can use 4-corner agreement,
+            // falling back to 1D row endpoint agreement before full 4px fill.
+            const bool disjoint_from_client =
+                (lx1 < client.left || lx0 >= client.right || ly1 < client.top || ly0 >= client.bottom);
+            if (disjoint_from_client && (r1 > r0 || c1 > c0)) {
+                const uint8_t v00 = sample_cell(r0, c0);
+                const uint8_t v01 = sample_cell(r0, c1);
+                const uint8_t v10 = sample_cell(r1, c0);
+                const uint8_t v11 = sample_cell(r1, c1);
+                if (v00 == v01 && v00 == v10 && v00 == v11) {
+                    for (int32_t r = r0; r <= r1; ++r) {
+                        std::memset(&map[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c0)],
+                                    v00, static_cast<size_t>(c1 - c0 + 1));
+                    }
+                    continue;
+                }
+                // 1D row fallback: catches horizontal bands (e.g. 4px top resize
+                // edge above HTCAPTION) at 1/4 the cost of full 2D subdivision.
+                for (int32_t r = r0; r <= r1; ++r) {
+                    const uint8_t vl = sample_cell(r, c0);
+                    const uint8_t vr = sample_cell(r, c1);
+                    if (vl == vr && c1 > c0 + 1) {
+                        std::memset(&map[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c0)],
+                                    vl, static_cast<size_t>(c1 - c0 + 1));
+                    } else {
+                        for (int32_t c = c0 + 1; c < c1; ++c) {
+                            sample_cell(r, c);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Straddling tiles: fill client interior with HTCLIENT and apply
+            // 1D row agreement on rows that lie completely outside client_rect.
+            for (int32_t r = r0; r <= r1; ++r) {
+                const int32_t ly = cell_y(r);
+                const bool row_outside_y = (ly < client.top || ly >= client.bottom);
+                if (row_outside_y && c1 > c0 + 1) {
+                    const uint8_t vl = sample_cell(r, c0);
+                    const uint8_t vr = sample_cell(r, c1);
+                    if (vl == vr) {
+                        std::memset(&map[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c0)],
+                                    vl, static_cast<size_t>(c1 - c0 + 1));
+                        continue;
+                    }
+                }
+                for (int32_t c = c0; c <= c1; ++c) {
+                    sample_cell(r, c);
+                }
+            }
+        }
     }
-    if (!snap) return;
-    WinRect client{};
+
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
-        if (it == windows_.end() || !it->second) return;
-        client = it->second->client_rect;
-    }
-    constexpr int32_t cell = 4;
-    const int32_t cols = (snap->w + cell - 1) / cell;
-    const int32_t rows = (snap->h + cell - 1) / cell;
-    if (cols <= 0 || rows <= 0 || cols > 2048 || rows > 2048) return;
-    if (client.left == 0 && client.top == 0 && client.right == snap->w && client.bottom == snap->h) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = windows_.find(hwnd);
-        if (it != windows_.end() && it->second) {
-            it->second->nc_hit_map.clear();
-            it->second->nc_cols = 0;
-            it->second->nc_rows = 0;
-            it->second->nc_hit_dirty = false;
-        }
-        return;
-    }
-    std::vector<uint8_t> map(static_cast<size_t>(cols) * rows, 1u); // HTCLIENT
-    for (int32_t row = 0; row < rows; ++row) {
-        const int32_t ly = std::min(snap->h - 1, row * cell + cell / 2);
-        for (int32_t col = 0; col < cols; ++col) {
-            const int32_t lx = std::min(snap->w - 1, col * cell + cell / 2);
-            // Cached hit testing only samples the non-client margin; every
-            // client-interior cell is HTCLIENT and never enters Guest code.
-            if (lx >= client.left && lx < client.right && ly >= client.top && ly < client.bottom) continue;
-            const int32_t sx = snap->screen_x + lx;
-            const int32_t sy = snap->screen_y + ly;
-            const int64_t lp = static_cast<int64_t>(
-                (static_cast<uint32_t>(sy & 0xFFFF) << 16) | static_cast<uint32_t>(sx & 0xFFFF));
-            const int64_t code = send_message(hwnd, kWmNcHitTest, 0ULL, lp);
-            if (code >= 0 && code <= 255) map[static_cast<size_t>(row) * cols + col] = static_cast<uint8_t>(code);
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = windows_.find(hwnd);
-        if (it == windows_.end() || !it->second || it->second->w != snap->w || it->second->h != snap->h) return;
+        if (it == windows_.end() || !it->second || it->second->w != win_w || it->second->h != win_h) return;
         it->second->nc_hit_map = std::move(map);
         it->second->nc_cell = cell;
         it->second->nc_cols = cols;
@@ -896,7 +1005,7 @@ void WindowManager::request_nonclient_paint(uint64_t hwnd, bool activate) {
             it->second->nc_hit_dirty = false;
             return;
         }
-        dirty = it->second->nc_hit_dirty || it->second->nc_hit_map.empty();
+        dirty = !nc_hit_cache_ready_locked(*it->second);
     }
     if (dirty) rebuild_nonclient_hit_cache(hwnd);
     if (activate) send_message(hwnd, kWmNcActivate, 1ULL, 0LL);
