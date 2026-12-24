@@ -11,6 +11,9 @@
 namespace recomp::i18n {
 struct LpkApplyResult;
 }
+namespace recomp::input {
+class CanvasGesturePolicy;
+}
 
 namespace recomp::os {
 
@@ -78,6 +81,7 @@ struct ApplicationInputPolicy {
 
 ApplicationInputPolicy get_application_input_policy();
 const StylusSlotLayout* get_application_stylus_slot_layout() noexcept;
+recomp::input::CanvasGesturePolicy* get_application_canvas_gesture_policy() noexcept;
 
 // Application-specific override/profile services used by the Android shell.
 void register_application_overrides() noexcept;

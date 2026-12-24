@@ -65,7 +65,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
 
 # Application-owned sources are collected here. Generic runtime code depends
 # only on runtime/include/application_runtime.hpp, never on SAI2 headers.
-foreach(_app_source IN ITEMS overrides.cpp application_runtime.cpp sai2_win32_iat_hle.cpp)
+foreach(_app_source IN ITEMS overrides.cpp application_runtime.cpp sai2_win32_iat_hle.cpp sai2_canvas_gesture.cpp)
     if(EXISTS "${TARGET_APP_DIR}/${_app_source}")
         list(APPEND RECOMP_RUNTIME_CORE_SRCS "${TARGET_APP_DIR}/${_app_source}")
     endif()

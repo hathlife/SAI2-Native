@@ -15,6 +15,7 @@ void set_sai2_profiles_directory(const std::string& dir);
 const recomp::i18n::LpkApplyResult& get_last_lpk_result() noexcept;
 std::string get_last_sai2_profile_summary();
 bool is_sai2_text_tool_active(uint64_t image_base) noexcept;
+recomp::input::CanvasGesturePolicy* get_sai2_canvas_gesture_policy() noexcept;
 }
 
 namespace recomp::os {
@@ -67,6 +68,10 @@ namespace recomp::apps {
 ApplicationInputPolicy get_application_input_policy() {
     const auto state = recomp::wintab::StylusSlotOverride::instance().snapshot();
     return ApplicationInputPolicy{!(state.enabled && state.applied)};
+}
+
+recomp::input::CanvasGesturePolicy* get_application_canvas_gesture_policy() noexcept {
+    return get_sai2_canvas_gesture_policy();
 }
 
 void register_application_overrides() noexcept {
