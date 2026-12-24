@@ -26,4 +26,20 @@
     <string name="recomp_cert_err_too_large">証明書ファイルが 1 MiB の上限を超えています</string>
     <string name="recomp_cert_err_empty">証明書ファイルが空です</string>
     <string name="recomp_cert_err_storage">SAI の専用フォルダーに書き込めません</string>
+    <string name="recomp_dialog_cancel">キャンセル</string>
+    <string name="recomp_hud_stylus">ペン</string>
+    <string name="recomp_stylus_title">ペンボタンの割り当て</string>
+    <string name="recomp_stylus_primary">サイドボタン 1</string>
+    <string name="recomp_stylus_secondary">サイドボタン 2</string>
+    <string name="recomp_stylus_eraser_tip">消しゴム側</string>
+    <string name="recomp_stylus_action_default">デバイスの既定値</string>
+    <string name="recomp_stylus_action_disabled">無効</string>
+    <string name="recomp_stylus_action_eraser">消しゴム</string>
+    <string name="recomp_stylus_action_right_click">右クリック</string>
+    <string name="recomp_stylus_action_middle_click">中クリック</string>
+    <string name="recomp_stylus_action_keyboard">キー／ショートカット</string>
+    <string name="recomp_stylus_saved">保存しました。次のペン接触から適用されます。</string>
+    <string name="recomp_stylus_failed">ペンの割り当てを保存できませんでした。</string>
+    <string name="recomp_stylus_slot_override">SAI の予備ツールスロットを Eraser にする（POC）</string>
+    <string name="recomp_stylus_slot_override_note">メモリ内のみで上書きします。ペン／マウスの予備ツール切替に影響する可能性があります。オフで保存した元のスロット値へ戻します。</string>
 </resources>

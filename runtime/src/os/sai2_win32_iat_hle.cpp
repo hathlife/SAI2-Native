@@ -26,6 +26,7 @@
 #include "private_profile_ini.hpp"
 #include "sai2_base_abi.hpp"
 #include "sai2_owned_window_policy.hpp"
+#include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -2603,6 +2604,14 @@ void u32_GetMessageW(CPUContext* c) {
     if (!msg) { c->gpr[0] = static_cast<uint64_t>(-1LL); return; }
     recomp::gui::WindowManager::instance().fetch_message(
         msg, a2(c), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)), true, true);
+    if (recomp::wintab::StylusSlotOverride::instance().apply_if_needed()) {
+        const auto state = recomp::wintab::StylusSlotOverride::instance().snapshot();
+        SAI2_LOGI("StylusSlotOverride supported=%d enabled=%d applied=%d backup=%d bid=%u ref=0x%x slots=[%u/%u,%u/%u,%u/%u]",
+                  state.supported ? 1 : 0, state.enabled ? 1 : 0, state.applied ? 1 : 0,
+                  state.has_backup ? 1 : 0,
+                  state.eraser_bid, state.eraser_ref, state.current[0], state.current[1],
+                  state.current[2], state.current[3], state.current[4], state.current[5]);
+    }
     c->gpr[0] = (msg->message == recomp::gui::kWmQuit) ? 0ULL : 1ULL;
 }
 void u32_PeekMessageW(CPUContext* c) {
@@ -2610,8 +2619,17 @@ void u32_PeekMessageW(CPUContext* c) {
     auto* msg = ptr_of<recomp::gui::WinMsg64>(a1(c));
     if (!msg) { c->gpr[0] = 0; return; }
     const bool remove_m = (a5(c) & 1u /*PM_REMOVE*/) != 0;
-    c->gpr[0] = recomp::gui::WindowManager::instance().fetch_message(
-        msg, a2(c), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)), false, remove_m) ? 1ULL : 0ULL;
+    const bool got = recomp::gui::WindowManager::instance().fetch_message(
+        msg, a2(c), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)), false, remove_m);
+    c->gpr[0] = got ? 1ULL : 0ULL;
+    if (got && recomp::wintab::StylusSlotOverride::instance().apply_if_needed()) {
+        const auto state = recomp::wintab::StylusSlotOverride::instance().snapshot();
+        SAI2_LOGI("StylusSlotOverride supported=%d enabled=%d applied=%d backup=%d bid=%u ref=0x%x slots=[%u/%u,%u/%u,%u/%u]",
+                  state.supported ? 1 : 0, state.enabled ? 1 : 0, state.applied ? 1 : 0,
+                  state.has_backup ? 1 : 0,
+                  state.eraser_bid, state.eraser_ref, state.current[0], state.current[1],
+                  state.current[2], state.current[3], state.current[4], state.current[5]);
+    }
 }
 void u32_WaitMessage(CPUContext* c) {
     note_api(1, "user32!WaitMessage");

@@ -6,6 +6,7 @@
 #include "lpk_patcher.hpp"
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
+#include "sai2_runtime_profile.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -34,6 +35,7 @@ struct Sai2RuntimeProfile {
     uint32_t size_of_image = 0;
     uint64_t active_tool_ptr_rva = 0;
     uint64_t text_tool_vma = 0;
+    std::string stylus_slot_status = "unavailable";
     std::string profile_name;
     std::string status = "unloaded";
 };
@@ -43,6 +45,7 @@ static std::string g_lpk_dir;
 static std::string g_profiles_dir;
 static recomp::i18n::LpkApplyResult g_last_lpk_result{};
 static Sai2RuntimeProfile g_active_profile{};
+static Sai2StylusSlotProfile g_stylus_slot_profile{};
 
 namespace {
 
@@ -121,9 +124,127 @@ bool parse_u64_field(const std::string& text, uint64_t& out) noexcept {
     return true;
 }
 
+bool bool_field(const std::string& json, const char* key, bool& out, bool& present) {
+    std::string text;
+    present = extract_json_string(json, key, text);
+    if (!present) return true;
+    uint64_t value = 0;
+    if (!parse_u64_field(text, value) || value > 1) return false;
+    out = value != 0;
+    return true;
+}
+
+bool u64_field(const std::string& json, const char* key, uint64_t& out) {
+    std::string text;
+    return extract_json_string(json, key, text) && parse_u64_field(text, out);
+}
+
+bool sha256_matches(const std::string& expected_hex, const std::vector<uint8_t>& raw_pe) {
+    if (expected_hex.size() != 64) return false;
+    const auto actual = recomp::i18n::sha256_bytes(raw_pe.data(), raw_pe.size());
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < actual.size(); ++i) {
+        char hi = expected_hex[i * 2];
+        char lo = expected_hex[i * 2 + 1];
+        if (hi >= 'A' && hi <= 'F') hi = static_cast<char>(hi - 'A' + 'a');
+        if (lo >= 'A' && lo <= 'F') lo = static_cast<char>(lo - 'A' + 'a');
+        if (hi != kHex[actual[i] >> 4] || lo != kHex[actual[i] & 0xF]) return false;
+    }
+    return true;
+}
+
+// Parse and validate the optional SAI2 tool-slot layout. Missing fields mean
+// the POC capability is unavailable on this build; malformed or unsafe values
+// reject the layout without disabling the existing text-tool profile.
+bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
+                               uint64_t image_size, Sai2StylusSlotProfile& out) {
+    out = Sai2StylusSlotProfile{};
+    bool present = false;
+    bool enabled = false;
+    if (!bool_field(json, "tool_slot_override_supported", enabled, present)) return false;
+    if (!present || !enabled) return true;
+
+    uint64_t slots_rva = 0, ws_index_rva = 0, ws_table_rva = 0;
+    uint64_t ws_stride = 0, ws_tools_off = 0, ws_count_off = 0, ws_capacity = 0;
+    uint64_t inner_off = 0, bid_off = 0, name_off = 0, name_capacity = 0;
+    uint64_t ref_tag = 0, max_raw_bid = 0, slot_count64 = 0, slot_mask64 = 0;
+    if (!u64_field(json, "tool_slot_slots_rva", slots_rva) ||
+        !u64_field(json, "tool_slot_workspace_index_rva", ws_index_rva) ||
+        !u64_field(json, "tool_slot_workspace_table_rva", ws_table_rva) ||
+        !u64_field(json, "tool_slot_workspace_stride", ws_stride) ||
+        !u64_field(json, "tool_slot_workspace_tools_offset", ws_tools_off) ||
+        !u64_field(json, "tool_slot_workspace_count_offset", ws_count_off) ||
+        !u64_field(json, "tool_slot_workspace_capacity", ws_capacity) ||
+        !u64_field(json, "tool_slot_inner_offset", inner_off) ||
+        !u64_field(json, "tool_slot_bid_offset", bid_off) ||
+        !u64_field(json, "tool_slot_name_offset", name_off) ||
+        !u64_field(json, "tool_slot_name_capacity", name_capacity) ||
+        !u64_field(json, "tool_slot_ref_tag", ref_tag) ||
+        !u64_field(json, "tool_slot_max_bid", max_raw_bid) ||
+        !u64_field(json, "tool_slot_count", slot_count64) ||
+        !u64_field(json, "tool_slot_override_mask", slot_mask64)) {
+        return false;
+    }
+    std::string eraser_name;
+    if (!extract_json_string(json, "tool_slot_eraser_name", eraser_name) ||
+        eraser_name.empty() || eraser_name.size() >= out.eraser_name.size() ||
+        eraser_name.size() >= name_capacity) {
+        return false;
+    }
+    if (slot_count64 == 0 || slot_count64 > 3) return false;
+    if (slot_mask64 == 0 || (slot_mask64 & ~((1ULL << slot_count64) - 1ULL)) != 0) return false;
+    if (ws_stride == 0 || ws_stride > 0x10000 || ws_capacity == 0 || ws_capacity > 256 ||
+        ws_tools_off > ws_stride || ws_stride - ws_tools_off < 8 ||
+        ws_count_off > ws_stride || ws_stride - ws_count_off < 4) {
+        return false;
+    }
+    if (inner_off == 0 || inner_off > 0x10000 || bid_off > 0x10000 || name_off > 0x10000 ||
+        name_capacity == 0 || name_capacity > 32) {
+        return false;
+    }
+    if (max_raw_bid == 0 || max_raw_bid > 0x0FFFFFFFULL || ref_tag > 0xFFFFFFFFULL ||
+        (ref_tag & max_raw_bid) != 0) {
+        return false;
+    }
+
+    auto range_ok = [image_size](uint64_t rva, uint64_t bytes) {
+        return rva != 0 && rva <= image_size && bytes <= image_size - rva;
+    };
+    const uint64_t slot_bytes = slot_count64 * 2ULL * sizeof(uint32_t);
+    const uint64_t ws_table_bytes = ws_capacity * ws_stride;
+    if (!range_ok(slots_rva, slot_bytes) || !range_ok(ws_index_rva, sizeof(uint32_t)) ||
+        !range_ok(ws_table_rva, ws_table_bytes)) {
+        return false;
+    }
+    if (image_base == 0 || slots_rva > UINT64_MAX - image_base ||
+        ws_index_rva > UINT64_MAX - image_base || ws_table_rva > UINT64_MAX - image_base) {
+        return false;
+    }
+
+    out.supported = true;
+    out.slots_va = static_cast<uint64_t>(image_base) + slots_rva;
+    out.workspace_index_va = static_cast<uint64_t>(image_base) + ws_index_rva;
+    out.workspace_table_va = static_cast<uint64_t>(image_base) + ws_table_rva;
+    out.workspace_stride = ws_stride;
+    out.workspace_tools_offset = ws_tools_off;
+    out.workspace_count_offset = ws_count_off;
+    out.workspace_capacity = ws_capacity;
+    out.tool_inner_offset = inner_off;
+    out.tool_bid_offset = bid_off;
+    out.tool_name_offset = name_off;
+    out.tool_name_capacity = name_capacity;
+    out.ref_tag = ref_tag;
+    out.max_raw_bid = max_raw_bid;
+    out.slot_count = static_cast<uint32_t>(slot_count64);
+    out.override_slot_mask = static_cast<uint32_t>(slot_mask64);
+    for (size_t i = 0; i < eraser_name.size(); ++i) out.eraser_name[i] = eraser_name[i];
+    return true;
+}
+
 void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
                               const std::vector<uint8_t>& raw_pe) {
     g_active_profile = Sai2RuntimeProfile{};
+    g_stylus_slot_profile = Sai2StylusSlotProfile{};
 
     uint32_t pe_ts = 0;
     uint32_t pe_soi = 0;
@@ -176,11 +297,24 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
         }
 
         if (ts != pe_ts || soi != pe_soi) continue;
+        g_active_profile.profile_name = path.filename().string();
+        std::string sha_str;
+        if (extract_json_string(content, "sha256", sha_str) &&
+            !sha256_matches(sha_str, raw_pe)) {
+            g_active_profile.status = "pe_sha256_mismatch";
+            return;
+        }
         if (rva == 0 || vma == 0 || rva > pe_soi ||
             pe_soi - rva < sizeof(uint64_t)) {
             g_active_profile.status = "profile_rva_oob";
-            g_active_profile.profile_name = path.filename().string();
             return;
+        }
+        Sai2StylusSlotProfile slot_profile{};
+        if (!parse_stylus_slot_profile(content, mod.base, pe_soi, slot_profile)) {
+            g_active_profile.stylus_slot_status = "invalid";
+        } else if (slot_profile.supported) {
+            g_stylus_slot_profile = slot_profile;
+            g_active_profile.stylus_slot_status = "matched";
         }
 
         g_active_profile.enabled = true;
@@ -188,7 +322,6 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
         g_active_profile.size_of_image = static_cast<uint32_t>(soi);
         g_active_profile.active_tool_ptr_rva = rva;
         g_active_profile.text_tool_vma = vma;
-        g_active_profile.profile_name = path.filename().string();
         g_active_profile.status = "matched";
         return;
     }
@@ -223,14 +356,15 @@ std::string get_last_sai2_profile_summary() {
     if (!g_active_profile.enabled) {
         return "disabled(" + g_active_profile.status + ")";
     }
-    char buf[192];
+    char buf[256];
     std::snprintf(buf, sizeof(buf),
-                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx)",
+                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s)",
                   g_active_profile.profile_name.c_str(),
                   g_active_profile.pe_timestamp,
                   g_active_profile.size_of_image,
                   static_cast<unsigned long long>(g_active_profile.active_tool_ptr_rva),
-                  static_cast<unsigned long long>(g_active_profile.text_tool_vma));
+                  static_cast<unsigned long long>(g_active_profile.text_tool_vma),
+                  g_active_profile.stylus_slot_status.c_str());
     return buf;
 }
 
@@ -242,6 +376,10 @@ bool is_sai2_text_tool_active(uint64_t image_base) noexcept {
                     static_cast<uintptr_t>(image_base + g_active_profile.active_tool_ptr_rva)),
                 sizeof(active_tool));
     return active_tool == g_active_profile.text_tool_vma;
+}
+
+const Sai2StylusSlotProfile* get_sai2_stylus_slot_profile() noexcept {
+    return g_stylus_slot_profile.supported ? &g_stylus_slot_profile : nullptr;
 }
 
 void register_app_overrides() noexcept {

@@ -2,6 +2,7 @@
 #include "canvas_gesture.hpp"
 #include "ime_bridge.hpp"
 #include "pointer_hle.hpp"
+#include "stylus_slot_override.hpp"
 
 #include "user32_queue.hpp"
 
@@ -17,6 +18,49 @@ namespace {
 constexpr uint64_t kMkLButton = 0x0001u;
 constexpr uint64_t kMkRButton = 0x0002u;
 constexpr uint64_t kMkMButton = 0x0010u;
+
+uint8_t keyboard_scancode(uint8_t vk, bool& extended) noexcept {
+    extended = false;
+    static constexpr uint8_t kLetterScancodes[26] = {
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    };
+    if (vk >= 'A' && vk <= 'Z') return kLetterScancodes[vk - 'A'];
+    if (vk == '0') return 0x0B;
+    if (vk >= '1' && vk <= '9') return static_cast<uint8_t>(vk - '1' + 0x02);
+    if (vk >= 0x70 && vk <= 0x79) return static_cast<uint8_t>(vk - 0x70 + 0x3B);
+    switch (vk) {
+    case 0x08: return 0x0E; // Backspace
+    case 0x09: return 0x0F; // Tab
+    case 0x0D: return 0x1C; // Enter
+    case 0x10: return 0x2A; // Shift
+    case 0x11: return 0x1D; // Ctrl
+    case 0x12: return 0x38; // Alt
+    case 0x1B: return 0x01; // Escape
+    case 0x20: return 0x39; // Space
+    case 0x25: extended = true; return 0x4B; // Left
+    case 0x26: extended = true; return 0x48; // Up
+    case 0x27: extended = true; return 0x4D; // Right
+    case 0x28: extended = true; return 0x50; // Down
+    case 0x2D: extended = true; return 0x52; // Insert
+    case 0x2E: extended = true; return 0x53; // Delete
+    case 0x5B: extended = true; return 0x5B; // Left Windows
+    case 0xBA: return 0x27; // ;
+    case 0xBB: return 0x0D; // =
+    case 0xBC: return 0x33; // ,
+    case 0xBD: return 0x0C; // -
+    case 0xBE: return 0x34; // .
+    case 0xBF: return 0x35; // /
+    case 0xC0: return 0x29; // `
+    case 0xDB: return 0x1A; // [
+    case 0xDC: return 0x2B; // backslash
+    case 0xDD: return 0x1B; // ]
+    case 0xDE: return 0x28; // '
+    case 0x7A: return 0x57; // F11
+    case 0x7B: return 0x58; // F12
+    default: return 0;
+    }
+}
 
 int64_t pack_xy_lparam(int32_t x, int32_t y) noexcept {
     return static_cast<int64_t>((static_cast<uint32_t>(y & 0xFFFF) << 16) |
@@ -49,6 +93,12 @@ void GuestPointerDispatcher::reset_for_tests() noexcept {
     last_left_down_ms_ = 0;
     last_left_down_x_ = 0;
     last_left_down_y_ = 0;
+    mapped_mouse_buttons_ = 0;
+    mapped_mouse_hwnd_ = 0;
+    mapped_mouse_x_ = 0;
+    mapped_mouse_y_ = 0;
+    mapped_keyboard_chords_.fill(0);
+    mapped_keyboard_refs_.fill(0);
 }
 
 bool GuestPointerDispatcher::pen_mouse_messages_allowed() const noexcept {
@@ -56,8 +106,183 @@ bool GuestPointerDispatcher::pen_mouse_messages_allowed() const noexcept {
     return !ctx || ((ctx->lc.lcOptions & kCxoSystem) != 0);
 }
 
+GuestPointerDispatchResult GuestPointerDispatcher::dispatch_mapped_mouse(
+    const NormalizedMotionPacket& pkt) {
+    GuestPointerDispatchResult result{};
+    auto& wm = WindowManager::instance();
+    const uint32_t old_buttons = mapped_mouse_buttons_;
+    const uint32_t wanted = pkt.mapped_mouse_buttons & 0x3u;
+    if (old_buttons == 0 && wanted == 0) return result;
+
+    const int32_t scale = std::max<int32_t>(1, guest_scale_);
+    const int32_t gx = std::clamp(
+        static_cast<int32_t>(std::lround(pkt.phys_x / static_cast<float>(scale))), 0,
+        std::max<int32_t>(0, wm.get_system_metrics(kSmCxScreen) - 1));
+    const int32_t gy = std::clamp(
+        static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(scale))), 0,
+        std::max<int32_t>(0, wm.get_system_metrics(kSmCyScreen) - 1));
+    wm.set_cursor_pos(gx, gy);
+    auto state_for = [](uint32_t buttons) -> uint64_t {
+        uint64_t state = 0;
+        if ((buttons & 0x1u) != 0) state |= kMkRButton;
+        if ((buttons & 0x2u) != 0) state |= kMkMButton;
+        return state;
+    };
+    auto button_down = [](uint32_t bit) -> uint32_t {
+        return (bit & 0x1u) != 0 ? kWmRButtonDown : kWmMButtonDown;
+    };
+    auto button_up = [](uint32_t bit) -> uint32_t {
+        return (bit & 0x1u) != 0 ? kWmRButtonUp : kWmMButtonUp;
+    };
+    auto post = [&](uint64_t hwnd, uint32_t message, uint64_t wparam) {
+        if (hwnd == 0) return false;
+        if (!wm.post_client_mouse_message(hwnd, message, wparam, gx, gy, 0ULL)) return false;
+        result.consumed = true;
+        result.posted = true;
+        result.hwnd = hwnd;
+        result.message = message;
+        return true;
+    };
+    auto alive = [&](uint64_t hwnd) {
+        WinRect rect{};
+        return hwnd != 0 && wm.get_window_rect(hwnd, &rect);
+    };
+
+    // Release edges first, matching Win32 ordering when a chord is broken.
+    bool pressed_edge = false;
+    for (uint32_t bit = 0x1u; bit <= 0x2u; bit <<= 1) {
+        const bool was_down = (old_buttons & bit) != 0;
+        const bool is_down = (wanted & bit) != 0;
+        if (was_down && !is_down) {
+            if (alive(mapped_mouse_hwnd_)) {
+                post(mapped_mouse_hwnd_, button_up(bit), 0ULL);
+            }
+            mapped_mouse_buttons_ &= ~bit;
+        }
+    }
+    if (mapped_mouse_buttons_ == 0) mapped_mouse_hwnd_ = 0;
+
+    for (uint32_t bit = 0x1u; bit <= 0x2u; bit <<= 1) {
+        const bool is_down = (wanted & bit) != 0;
+        if (!is_down || (mapped_mouse_buttons_ & bit) != 0) continue;
+        const uint64_t target = wm.hit_test_window(gx, gy);
+        if (target == 0) continue;
+        if (mapped_mouse_hwnd_ == 0) {
+            // Prime hover hit-testing like the ordinary mouse path does.
+            post(target, kWmMouseMove, 0ULL);
+            mapped_mouse_hwnd_ = target;
+        }
+        if (mapped_mouse_hwnd_ == target && alive(target) &&
+            post(target, button_down(bit), state_for(wanted))) {
+            mapped_mouse_buttons_ |= bit;
+            mapped_mouse_x_ = gx;
+            mapped_mouse_y_ = gy;
+            pressed_edge = true;
+        }
+    }
+
+    if (mapped_mouse_buttons_ != 0) {
+        if (!pressed_edge && alive(mapped_mouse_hwnd_)) {
+            post(mapped_mouse_hwnd_, kWmMouseMove, state_for(mapped_mouse_buttons_));
+            mapped_mouse_x_ = gx;
+            mapped_mouse_y_ = gy;
+        } else if (!alive(mapped_mouse_hwnd_)) {
+            mapped_mouse_buttons_ = 0;
+            mapped_mouse_hwnd_ = 0;
+        }
+        result.consumed = true;
+    } else {
+        mapped_mouse_hwnd_ = 0;
+    }
+    if (old_buttons != 0 && wanted == 0) result.consumed = true;
+    return result;
+}
+
+void GuestPointerDispatcher::dispatch_mapped_keyboard(
+    const NormalizedMotionPacket& pkt) noexcept {
+    std::array<uint16_t, 2> wanted{};
+    if ((pkt.mapped_keyboard_mask & 0x1u) != 0) wanted[0] = pkt.mapped_primary_chord;
+    if ((pkt.mapped_keyboard_mask & 0x2u) != 0) wanted[1] = pkt.mapped_secondary_chord;
+    if (wanted[0] == mapped_keyboard_chords_[0] && wanted[1] == mapped_keyboard_chords_[1]) {
+        return;
+    }
+    auto& wm = WindowManager::instance();
+    uint64_t target = wm.get_focus();
+    if (target == 0) {
+        const auto visible = wm.get_visible_windows_in_z_order();
+        if (!visible.empty()) target = visible.back().hwnd;
+    }
+    auto emit = [&](uint8_t vk, bool down) {
+        if (vk == 0 || vk >= mapped_keyboard_refs_.size()) return;
+        uint8_t& refs = mapped_keyboard_refs_[vk];
+        if (down) {
+            if (refs++ != 0) return;
+        } else {
+            if (refs == 0 || --refs != 0) return;
+        }
+        bool extended = false;
+        const uint8_t scan = keyboard_scancode(vk, extended);
+        recomp::input::ImeBridge::instance().on_key_event(target, vk, scan, down, extended);
+    };
+    auto apply_chord = [&](uint16_t chord, bool down) {
+        const uint8_t vk = static_cast<uint8_t>(chord & 0xFFu);
+        const uint8_t mods = static_cast<uint8_t>(chord >> 8);
+        if (down) {
+            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(0x11, true);
+            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(0x12, true);
+            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(0x10, true);
+            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(0x5B, true);
+            emit(vk, true);
+        } else {
+            emit(vk, false);
+            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(0x5B, false);
+            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(0x10, false);
+            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(0x12, false);
+            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(0x11, false);
+        }
+    };
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        if (wanted[i] == mapped_keyboard_chords_[i]) continue;
+        if (mapped_keyboard_chords_[i] != 0) apply_chord(mapped_keyboard_chords_[i], false);
+        if (wanted[i] != 0) apply_chord(wanted[i], true);
+        mapped_keyboard_chords_[i] = wanted[i];
+    }
+}
+
+void GuestPointerDispatcher::release_mapped_keyboard() noexcept {
+    if (mapped_keyboard_chords_[0] == 0 && mapped_keyboard_chords_[1] == 0) return;
+    NormalizedMotionPacket none{};
+    none.mapped_keyboard_mask = 0;
+    dispatch_mapped_keyboard(none);
+    mapped_keyboard_chords_.fill(0);
+    mapped_keyboard_refs_.fill(0);
+}
+
 void GuestPointerDispatcher::cancel_active_pointer() noexcept {
     auto& wm = WindowManager::instance();
+    if (mapped_mouse_buttons_ != 0 && mapped_mouse_hwnd_ != 0) {
+        WinRect rect{};
+        if (wm.get_window_rect(mapped_mouse_hwnd_, &rect)) {
+            int32_t lx = mapped_mouse_x_;
+            int32_t ly = mapped_mouse_y_;
+            if (wm.screen_to_client_coords(mapped_mouse_hwnd_, mapped_mouse_x_, mapped_mouse_y_,
+                                           &lx, &ly)) {
+                if ((mapped_mouse_buttons_ & 0x1u) != 0) {
+                    wm.post_message_hwnd(mapped_mouse_hwnd_, kWmRButtonUp, 0ULL,
+                                         pack_xy_lparam(lx, ly));
+                }
+                if ((mapped_mouse_buttons_ & 0x2u) != 0) {
+                    wm.post_message_hwnd(mapped_mouse_hwnd_, kWmMButtonUp, 0ULL,
+                                         pack_xy_lparam(lx, ly));
+                }
+            }
+        }
+    }
+    mapped_mouse_buttons_ = 0;
+    mapped_mouse_hwnd_ = 0;
+    mapped_mouse_x_ = 0;
+    mapped_mouse_y_ = 0;
+    release_mapped_keyboard();
     if (pressed_button_ != 0 && pressed_hwnd_ != 0) {
         WinRect rect{};
         if (wm.get_window_rect(pressed_hwnd_, &rect)) {
@@ -111,11 +336,18 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     }
 
     const bool pen_tool = pkt.tool == InputToolType::Stylus || pkt.tool == InputToolType::Eraser;
-    // Publish every pen sample through Windows Ink. Windows itself also
-    // raises WM_POINTER alongside WinTab; SAI consumes whichever API its
-    // driver option selected. This keeps WinTab available for high-precision
-    // strokes while Windows Ink works out of the box without switching APIs.
-    if (pen_tool) {
+    // SAI retains both a WinTab context and normal pen WM_POINTER updates in
+    // WinTab mode. Without the alternate-slot POC, keep the earlier mitigation
+    // that hides eraser WM_POINTER so inverted cannot enter RectSelect and
+    // grant a rectangle drag. With the POC active, inverted must flow through
+    // WM_POINTER again: it now resolves to Eraser and this is the channel that
+    // delivers the actual erasing stroke.
+    const bool win_tab_active = WinTabManager::instance().active_context() != nullptr;
+    const auto slot_state = recomp::wintab::StylusSlotOverride::instance().snapshot();
+    const bool slot_override_active = slot_state.enabled && slot_state.applied;
+    const bool win_tab_only_eraser =
+        win_tab_active && pkt.tool == InputToolType::Eraser && !slot_override_active;
+    if (pen_tool && !win_tab_only_eraser) {
         // A pen entering proximity owns the input stream immediately. Cancel
         // any finger-emulated mouse stroke before publishing the hover/DOWN
         // point, otherwise SAI extends the held palm stroke toward the pen.
@@ -145,6 +377,7 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
             return result;
         }
     }
+    if (win_tab_only_eraser) return result;
     if (pen_tool && !pen_mouse_messages_allowed()) return result;
     // Pen/eraser pressure and tilt travel through the WinTab ring. The mouse
     // messages synthesized here carry ordinary (zero) extra info: SAI's SFL

@@ -6,6 +6,7 @@
 #include "canvas_gesture.hpp"
 #include "guest_pointer_dispatch.hpp"
 #include "pointer_hle.hpp"
+#include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 
@@ -1516,6 +1517,369 @@ bool test_nonclient_hit_cache_rebuilds_before_guest_dispatch() {
     return wm.nonclient_hit_cache_ready(hwnd) && wm.nonclient_hit_test_cached(hwnd, 102, 102) == 6;
 }
 
+bool test_stylus_mapping_engine() {
+    StylusMappingEngine engine;
+    auto m = engine.map(false, 0x3u, StylusMappingPhase::Move);
+    if (m.suppress_pen || m.eraser || m.pen_buttons != 0x3u || m.mouse_buttons != 0 ||
+        !engine.configure(kStylusActionEraser, kStylusActionPassThrough,
+                          kStylusActionPassThrough)) {
+        std::fprintf(stderr, "stylus mapping default or configuration failed\n");
+        return false;
+    }
+    // Primary side button mapped to Eraser must latch for the whole contact,
+    // even if the physical button is released before the pen tip lifts.
+    m = engine.map(false, 0x1u, StylusMappingPhase::Down);
+    if (m.suppress_pen || !m.eraser || m.pen_buttons != 0 || m.mouse_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping primary-to-eraser down failed\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Move);
+    if (!m.eraser) {
+        std::fprintf(stderr, "stylus mapping eraser did not latch across contact\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Up);
+    if (!m.eraser) {
+        std::fprintf(stderr, "stylus mapping eraser missing on up\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Hover);
+    if (m.eraser) {
+        std::fprintf(stderr, "stylus mapping eraser leaked after contact\n");
+        return false;
+    }
+
+    // Right/middle edges are represented by held-button masks. A mapping
+    // change is snapshotted at Down and does not alter the active contact.
+    if (!engine.configure(kStylusActionPassThrough, kStylusActionRightClick,
+                          kStylusActionPassThrough)) {
+        return false;
+    }
+    m = engine.map(false, 0x2u, StylusMappingPhase::Down);
+    if (m.mouse_buttons != 0x1u || m.pen_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping right click down failed\n");
+        return false;
+    }
+    if (!engine.configure(kStylusActionMiddleClick, kStylusActionPassThrough,
+                          kStylusActionPassThrough)) {
+        return false;
+    }
+    m = engine.map(false, 0x2u, StylusMappingPhase::Move);
+    if (m.mouse_buttons != 0x1u || m.pen_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping contact snapshot failed\n");
+        return false;
+    }
+    m = engine.map(false, 0x2u, StylusMappingPhase::Up);
+    if (m.mouse_buttons != 0x1u) {
+        std::fprintf(stderr, "stylus mapping right click released before physical button\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Hover);
+    if (m.mouse_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping right click release edge failed\n");
+        return false;
+    }
+    m = engine.map(false, 0x1u, StylusMappingPhase::Hover);
+    if (m.mouse_buttons != 0x2u || m.pen_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping next-contact middle click failed\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Cancel);
+    if (m.mouse_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping cancel did not release mouse mask\n");
+        return false;
+    }
+
+    // Side buttons mapped to keyboard shortcuts report the source-held mask
+    // and the exact VK/modifier chord selected for that contact.
+    StylusMappingConfig keyboard{};
+    keyboard.primary = StylusAction::KeyboardShortcut;
+    keyboard.secondary = StylusAction::KeyboardShortcut;
+    keyboard.eraser_tip = StylusAction::Disabled;
+    keyboard.primary_chord = stylus_key_chord('Z', kStylusModifierCtrl);
+    keyboard.secondary_chord = stylus_key_chord(' ', 0);
+    if (!engine.configure(keyboard)) {
+        std::fprintf(stderr, "stylus mapping keyboard configuration failed\n");
+        return false;
+    }
+    m = engine.map(false, 0x1u, StylusMappingPhase::Down);
+    if (m.keyboard_mask != 0x1u || m.primary_chord != keyboard.primary_chord ||
+        m.secondary_chord != 0 || m.mouse_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping keyboard primary down failed\n");
+        return false;
+    }
+    m = engine.map(false, 0x3u, StylusMappingPhase::Move);
+    if (m.keyboard_mask != 0x3u || m.primary_chord != keyboard.primary_chord ||
+        m.secondary_chord != keyboard.secondary_chord) {
+        std::fprintf(stderr, "stylus mapping keyboard chord selection failed\n");
+        return false;
+    }
+    auto& keyboard_dispatcher = GuestPointerDispatcher::instance();
+    keyboard_dispatcher.reset_for_tests();
+    NormalizedMotionPacket keyboard_pkt{};
+    keyboard_pkt.mapped_keyboard_mask = m.keyboard_mask;
+    keyboard_pkt.mapped_primary_chord = m.primary_chord;
+    keyboard_pkt.mapped_secondary_chord = m.secondary_chord;
+    keyboard_dispatcher.dispatch_mapped_keyboard(keyboard_pkt);
+    auto key_down = [](uint32_t vk) {
+        return (recomp::input::ImeBridge::instance().get_key_state(vk) & 0x8000) != 0;
+    };
+    if (!key_down(0x11) || !key_down('Z') || !key_down(0x20)) {
+        std::fprintf(stderr, "stylus mapping keyboard chord was not injected\n");
+        return false;
+    }
+    keyboard_pkt.mapped_keyboard_mask = 0;
+    keyboard_dispatcher.dispatch_mapped_keyboard(keyboard_pkt);
+    if (key_down(0x11) || key_down('Z') || key_down(0x20)) {
+        std::fprintf(stderr, "stylus mapping keyboard chord stuck after release\n");
+        return false;
+    }
+    keyboard_dispatcher.reset_for_tests();
+    m = engine.map(false, 0x2u, StylusMappingPhase::Up);
+    if (m.keyboard_mask != 0x2u || m.secondary_chord != keyboard.secondary_chord) {
+        std::fprintf(stderr, "stylus mapping keyboard held-source mask failed\n");
+        return false;
+    }
+    m = engine.map(false, 0u, StylusMappingPhase::Cancel);
+    if (m.keyboard_mask != 0) {
+        std::fprintf(stderr, "stylus mapping keyboard cancel did not release\n");
+        return false;
+    }
+    StylusMappingConfig missing_chord{};
+    missing_chord.primary = StylusAction::KeyboardShortcut;
+    if (engine.configure(missing_chord)) {
+        std::fprintf(stderr, "stylus mapping accepted empty keyboard chord\n");
+        return false;
+    }
+    if (!engine.configure(kStylusActionPassThrough, kStylusActionPassThrough,
+                          kStylusActionPassThrough)) {
+        return false;
+    }
+
+    // Physical eraser tip stays an eraser by default, can be suppressed, and
+    // can be turned into an ordinary held right-button drag.
+    if (!engine.configure(kStylusActionPassThrough, kStylusActionPassThrough,
+                          kStylusActionPassThrough)) {
+        return false;
+    }
+    m = engine.map(true, 0u, StylusMappingPhase::Down);
+    if (m.suppress_pen || !m.eraser || m.mouse_buttons != 0) {
+        std::fprintf(stderr, "stylus mapping eraser passthrough failed\n");
+        return false;
+    }
+    engine.map(true, 0u, StylusMappingPhase::Up);
+    if (!engine.configure(kStylusActionPassThrough, kStylusActionPassThrough,
+                          kStylusActionRightClick)) {
+        return false;
+    }
+    m = engine.map(true, 0u, StylusMappingPhase::Down);
+    const bool right_down = m.suppress_pen && !m.eraser && m.mouse_buttons == 0x1u;
+    m = engine.map(true, 0u, StylusMappingPhase::Move);
+    const bool right_held = m.suppress_pen && m.mouse_buttons == 0x1u;
+    m = engine.map(true, 0u, StylusMappingPhase::Up);
+    const bool right_up = m.suppress_pen && m.mouse_buttons == 0;
+    if (!right_down || !right_held || !right_up) {
+        std::fprintf(stderr, "stylus mapping eraser-to-right failed\n");
+        return false;
+    }
+    if (!engine.configure(kStylusActionPassThrough, kStylusActionPassThrough,
+                          kStylusActionDisabled)) {
+        return false;
+    }
+    m = engine.map(true, 0u, StylusMappingPhase::Down);
+    if (!m.suppress_pen || m.eraser) {
+        std::fprintf(stderr, "stylus mapping eraser-disable failed\n");
+        return false;
+    }
+    engine.map(true, 0u, StylusMappingPhase::Up);
+    if (engine.configure(9, 0, 0)) {
+        std::fprintf(stderr, "stylus mapping accepted invalid action\n");
+        return false;
+    }
+    std::printf("[P2B-STYLUS-MAP] default=ok eraser_latch=ok right_middle=ok snapshot=ok "
+                "keyboard_chords=ok eraser_tip_remap=ok disabled=ok action_validation=ok\n");
+    return true;
+}
+
+bool test_wintab_eraser_skips_windows_pointer() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+    dispatcher.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiEraserCanvas", kHleDefWindowProcRip);
+    const uint64_t hwnd =
+        wm.create_window_ex_w(0, u"SaiEraserCanvas", u"EraserCanvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoSystem | kCxoMessages;
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    NormalizedMotionPacket eraser{};
+    eraser.tool = InputToolType::Eraser;
+    eraser.action = InputAction::Down;
+    eraser.device_id = 7;
+    eraser.pointer_id = 3;
+    eraser.phys_x = 500.0f;
+    eraser.phys_y = 400.0f;
+    eraser.pressure = 0.5f;
+    eraser.time_ms = 700;
+    router.process_packet(eraser);
+    dispatcher.dispatch(eraser);
+    bool saw_pointer = false;
+    bool saw_legacy_mouse = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.message >= 0x0245u && msg.message <= 0x024Fu) saw_pointer = true;
+        if (msg.message == kWmMouseMove || msg.message == kWmLButtonDown ||
+            msg.message == kWmLButtonUp) {
+            saw_legacy_mouse = true;
+        }
+    }
+    std::vector<uint8_t> raw(64u * 4u, 0);
+    const uint32_t packets = wt.wt_packets_get(hctx, 4, raw.data());
+    if (saw_pointer || saw_legacy_mouse || packets != 1u) {
+        std::fprintf(stderr, "WinTab eraser wrong channel: pointer=%d mouse=%d packets=%u\n",
+                     saw_pointer ? 1 : 0, saw_legacy_mouse ? 1 : 0, packets);
+        return false;
+    }
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+    dispatcher.reset_for_tests();
+    return true;
+}
+
+bool test_mapped_mouse_cross_window_and_cursor_pos() {
+    auto& wm = WindowManager::instance();
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    wm.reset_for_tests();
+    dispatcher.reset_for_tests();
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    dispatcher.set_guest_scale(1);
+    wm.register_class_w(u"SaiMappedA", kHleDefWindowProcRip);
+    wm.register_class_w(u"SaiMappedB", kHleDefWindowProcRip);
+    const uint64_t hwnd_a =
+        wm.create_window_ex_w(0, u"SaiMappedA", u"A", 0x10000000u, 0, 0, 800, 1080, 0);
+    const uint64_t hwnd_b =
+        wm.create_window_ex_w(0, u"SaiMappedB", u"B", 0x10000000u, 900, 0, 800, 1080, 0);
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+
+    NormalizedMotionPacket pkt{};
+    pkt.tool = InputToolType::Eraser;
+    pkt.suppress_pen = true;
+    pkt.phys_x = 200.0f;
+    pkt.phys_y = 300.0f;
+    pkt.mapped_mouse_buttons = 0x1u; // right button down on A
+    dispatcher.dispatch_mapped_mouse(pkt);
+    int32_t cx = 0, cy = 0;
+    wm.get_cursor_pos(&cx, &cy);
+    if (cx != 200 || cy != 300) {
+        std::fprintf(stderr, "mapped mouse did not update cursor pos on A: (%d,%d)\n", cx, cy);
+        return false;
+    }
+    bool saw_a_down = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.hwnd == hwnd_a && msg.message == kWmRButtonDown) saw_a_down = true;
+    }
+    if (!saw_a_down) {
+        std::fprintf(stderr, "mapped mouse did not post WM_RBUTTONDOWN to A\n");
+        return false;
+    }
+
+    // Release on A must clear mapped_mouse_hwnd_ so B can receive the next press.
+    pkt.mapped_mouse_buttons = 0u;
+    dispatcher.dispatch_mapped_mouse(pkt);
+    bool saw_a_up = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.hwnd == hwnd_a && msg.message == kWmRButtonUp) saw_a_up = true;
+    }
+    if (!saw_a_up) {
+        std::fprintf(stderr, "mapped mouse did not post WM_RBUTTONUP to A\n");
+        return false;
+    }
+
+    pkt.phys_x = 1100.0f;
+    pkt.phys_y = 450.0f;
+    pkt.mapped_mouse_buttons = 0x1u; // right button down on B
+    dispatcher.dispatch_mapped_mouse(pkt);
+    wm.get_cursor_pos(&cx, &cy);
+    bool saw_b_down = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.hwnd == hwnd_b && msg.message == kWmRButtonDown) saw_b_down = true;
+    }
+    if (!saw_b_down || cx != 1100 || cy != 450) {
+        std::fprintf(stderr, "mapped mouse failed on B after A release: down=%d cursor=(%d,%d)\n",
+                     saw_b_down ? 1 : 0, cx, cy);
+        return false;
+    }
+
+    wm.reset_for_tests();
+    dispatcher.reset_for_tests();
+    return true;
+}
+
+bool test_wintab_eraser_requires_applied_override() {
+    auto& wm = WindowManager::instance();
+    auto& wt = WinTabManager::instance();
+    auto& router = StylusInputRouter::instance();
+    auto& dispatcher = GuestPointerDispatcher::instance();
+    auto& slot_override = StylusSlotOverride::instance();
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+    dispatcher.reset_for_tests();
+    slot_override.request(true, nullptr); // enabled=true, applied=false
+
+    wm.set_desktop_metrics(1920, 1080, 1.0f);
+    router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
+    wm.register_class_w(u"SaiEraserGated", kHleDefWindowProcRip);
+    const uint64_t hwnd =
+        wm.create_window_ex_w(0, u"SaiEraserGated", u"EraserGated", 0x10000000u, 0, 0, 1920, 1080, 0);
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    LogContextW lc{};
+    wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
+    lc.lcOptions = kCxoSystem | kCxoMessages;
+    const uint64_t hctx = wt.wt_open_w(hwnd, current_guest_tid(), &lc, true);
+
+    NormalizedMotionPacket eraser{};
+    eraser.tool = InputToolType::Eraser;
+    eraser.action = InputAction::Down;
+    eraser.device_id = 7;
+    eraser.pointer_id = 4;
+    eraser.phys_x = 500.0f;
+    eraser.phys_y = 400.0f;
+    eraser.pressure = 0.5f;
+    eraser.time_ms = 800;
+    router.process_packet(eraser);
+    dispatcher.dispatch(eraser);
+    bool saw_pointer = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.message >= 0x0245u && msg.message <= 0x024Fu) saw_pointer = true;
+    }
+    std::vector<uint8_t> raw(64u * 4u, 0);
+    const uint32_t packets = wt.wt_packets_get(hctx, 4, raw.data());
+    slot_override.request(false, nullptr);
+    wm.reset_for_tests();
+    wt.reset_for_tests();
+    router.reset_for_tests();
+    dispatcher.reset_for_tests();
+    if (saw_pointer || packets != 1u) {
+        std::fprintf(stderr, "WinTab eraser leaked WM_POINTER before override applied: ptr=%d pkt=%u\n",
+                     saw_pointer ? 1 : 0, packets);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1532,7 +1896,11 @@ int main() {
     if (!test_pointer_defwndproc_promotion_and_msg_time()) fail_mask |= (1u << 9);
     if (!test_canvas_touch_gesture_disambiguation_and_injection()) fail_mask |= (1u << 10);
     if (!test_nonclient_hit_cache_rebuilds_before_guest_dispatch()) fail_mask |= (1u << 11);
-    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s canvas_gesture=%s nc_cache=%s)\n",
+    if (!test_stylus_mapping_engine()) fail_mask |= (1u << 12);
+    if (!test_wintab_eraser_skips_windows_pointer()) fail_mask |= (1u << 13);
+    if (!test_mapped_mouse_cross_window_and_cursor_pos()) fail_mask |= (1u << 14);
+    if (!test_wintab_eraser_requires_applied_override()) fail_mask |= (1u << 15);
+    std::printf("[P2B-WINTAB] fail_mask=0x%x (info_win10=%s hist_dual=%s anti_dbl=%s palm_ring=%s cancel_recovery=%s menu_capture=%s win_ink=%s grip_palm=%s snapshot_ring=%s defwnd_promo=%s canvas_gesture=%s nc_cache=%s stylus_map=%s wt_eraser=%s map_mouse=%s wt_applied=%s)\n",
                 fail_mask,
                 (fail_mask & 1u) ? "FAIL" : "PASS",
                 (fail_mask & 2u) ? "FAIL" : "PASS",
@@ -1545,6 +1913,10 @@ int main() {
                 (fail_mask & 256u) ? "FAIL" : "PASS",
                 (fail_mask & 512u) ? "FAIL" : "PASS",
                 (fail_mask & 1024u) ? "FAIL" : "PASS",
-                (fail_mask & 2048u) ? "FAIL" : "PASS");
+                (fail_mask & 2048u) ? "FAIL" : "PASS",
+                (fail_mask & 4096u) ? "FAIL" : "PASS",
+                (fail_mask & 8192u) ? "FAIL" : "PASS",
+                (fail_mask & 16384u) ? "FAIL" : "PASS",
+                (fail_mask & 32768u) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

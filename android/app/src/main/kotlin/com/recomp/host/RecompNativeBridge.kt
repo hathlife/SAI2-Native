@@ -182,4 +182,28 @@ object RecompNativeBridge {
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
     @JvmStatic
     external fun nativeOnMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float): Boolean
+
+    /** Values use StylusMappingSettings.ACTION_* and encodeChord(); applies from the next pen contact. */
+    @JvmStatic
+    external fun nativeSetStylusMapping(
+        primary: Int,
+        secondary: Int,
+        eraserTip: Int,
+        primaryChord: Int,
+        secondaryChord: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeGetStylusMapping(): IntArray
+
+    /**
+     * POC: [nativeSetStylusSlotOverride] returns 19 ints:
+     * [enabled, applied, hasBackup, restorePending, eraserBid, eraserRef,
+     *  backup cur/prv x3, current cur/prv x3, supported].
+     */
+    @JvmStatic
+    external fun nativeSetStylusSlotOverride(enabled: Boolean, backup: IntArray?): IntArray
+
+    @JvmStatic
+    external fun nativeGetStylusSlotOverrideState(): IntArray
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stylus_mapping.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -713,6 +715,16 @@ struct NormalizedMotionPacket {
     uint64_t time_ms = 0;
     const HistoricalPoint* history = nullptr;
     size_t history_count = 0;
+    // Host action-mapping result, populated at the JNI boundary. A physical
+    // eraser tip remapped to RightClick/MiddleClick suppresses the pen packet
+    // and delivers held mouse actions through GuestPointerDispatcher instead.
+    // Kept after the original aggregate members so existing packet fixtures
+    // remain source-compatible.
+    uint32_t mapped_mouse_buttons = 0; // bit0=right, bit1=middle
+    bool suppress_pen = false;
+    uint32_t mapped_keyboard_mask = 0; // bit0=primary, bit1=secondary
+    uint16_t mapped_primary_chord = 0;
+    uint16_t mapped_secondary_chord = 0;
 };
 
 // Implemented in runtime/src/input/agdk_stylus_bridge.cpp

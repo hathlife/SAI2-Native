@@ -29,6 +29,7 @@
 #include "recomp_neon_fixed.hpp"
 #include "saf_lease_table.hpp"
 #include "sai2_win32_iat_hle.hpp"
+#include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wgl_angle_proxy.hpp"
 #include "wintab_hle.hpp"
@@ -958,13 +959,44 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t sc = std::max<int32_t>(1, s.guest_scale);
     const int32_t gx = static_cast<int32_t>(std::lround(x / static_cast<float>(sc)));
     const int32_t gy_frame = static_cast<int32_t>(std::lround(y / static_cast<float>(sc)));
+    if (tt == InputToolType::Stylus || tt == InputToolType::Eraser) {
+        StylusMappingPhase phase = StylusMappingPhase::Move;
+        if (act == InputAction::Down) phase = StylusMappingPhase::Down;
+        else if (act == InputAction::Up) phase = StylusMappingPhase::Up;
+        else if (act == InputAction::Cancel || act == InputAction::HoverExit)
+            phase = StylusMappingPhase::Cancel;
+        else if (act == InputAction::HoverEnter || act == InputAction::HoverMove)
+            phase = StylusMappingPhase::Hover;
+        const StylusMappedInput mapped =
+            StylusMappingEngine::instance().map(tt == InputToolType::Eraser, buttons, phase);
+        pkt.mapped_mouse_buttons = mapped.mouse_buttons;
+        pkt.mapped_keyboard_mask = mapped.keyboard_mask;
+        pkt.mapped_primary_chord = mapped.primary_chord;
+        pkt.mapped_secondary_chord = mapped.secondary_chord;
+        pkt.suppress_pen = mapped.suppress_pen;
+        pkt.android_buttons = mapped.pen_buttons;
+        if (!mapped.suppress_pen) {
+            pkt.tool = mapped.eraser ? InputToolType::Eraser : InputToolType::Stylus;
+            s.last_tool = mapped.eraser ? "Eraser" : "Stylus";
+        }
+    }
     if (s.sai2_boot_started) {
         auto& wm = recomp::gui::WindowManager::instance();
         auto screen_lparam = [&]() -> int64_t {
             return static_cast<int64_t>(
                 (static_cast<uint32_t>(gy_frame & 0xFFFF) << 16) | static_cast<uint32_t>(gx & 0xFFFF));
         };
-        if (s.nc_mouse_active) {
+        const bool is_stylus_tool = (tt == InputToolType::Stylus || tt == InputToolType::Eraser);
+        auto& mapped_dispatcher = recomp::input::GuestPointerDispatcher::instance();
+        recomp::input::GuestPointerDispatchResult mapped_mouse{};
+        if (is_stylus_tool) {
+            mapped_mouse = mapped_dispatcher.dispatch_mapped_mouse(pkt);
+            mapped_dispatcher.dispatch_mapped_keyboard(pkt);
+            if (pkt.suppress_pen) return JNI_TRUE;
+        }
+        const bool mapped_mouse_owned =
+            mapped_mouse.consumed || mapped_dispatcher.has_mapped_mouse_pressed();
+        if (!mapped_mouse_owned && s.nc_mouse_active) {
             if (s.primary_chrome_suppressed) {
                 if (pointer_id != s.primary_chrome_pointer_id) return JNI_TRUE;
                 if (act == InputAction::Up || act == InputAction::Cancel) {
@@ -1080,7 +1112,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             }
             return JNI_TRUE;
         }
-        const uint64_t nc_target = wm.hit_test_window(gx, gy_frame);
+        const uint64_t nc_target = mapped_mouse_owned ? 0 : wm.hit_test_window(gx, gy_frame);
         if (nc_target != 0) {
             int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
             const uint32_t target_style = static_cast<uint32_t>(
@@ -1187,6 +1219,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             }
         }
     }
+    if (pkt.suppress_pen) return JNI_FALSE;
 
     auto& router = StylusInputRouter::instance();
     auto& dispatcher = recomp::input::GuestPointerDispatcher::instance();
@@ -1212,6 +1245,111 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
     const int32_t guest_y = static_cast<int32_t>(std::lround(pkt.phys_y / static_cast<float>(sc)));
     const auto dispatched = dispatcher.dispatch(pkt);
     return dispatched.consumed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetStylusMapping(
+    JNIEnv* /*env*/, jclass /*cls*/, jint primary, jint secondary, jint eraser_tip,
+    jint primary_chord, jint secondary_chord) {
+    if (primary < 0 || primary > recomp::wintab::kStylusActionKeyboardShortcut || secondary < 0 ||
+        secondary > recomp::wintab::kStylusActionKeyboardShortcut || eraser_tip < 0 ||
+        eraser_tip > recomp::wintab::kStylusActionMiddleClick) {
+        return JNI_FALSE;
+    }
+    recomp::wintab::StylusMappingConfig cfg{};
+    cfg.primary = static_cast<recomp::wintab::StylusAction>(primary);
+    cfg.secondary = static_cast<recomp::wintab::StylusAction>(secondary);
+    cfg.eraser_tip = static_cast<recomp::wintab::StylusAction>(eraser_tip);
+    cfg.primary_chord = primary_chord < 0 || primary_chord > 0xFFFF ? 0
+                                                                      : static_cast<uint16_t>(primary_chord);
+    cfg.secondary_chord =
+        secondary_chord < 0 || secondary_chord > 0xFFFF ? 0 : static_cast<uint16_t>(secondary_chord);
+    if (primary_chord < 0 || primary_chord > 0xFFFF || secondary_chord < 0 ||
+        secondary_chord > 0xFFFF) {
+        return JNI_FALSE;
+    }
+    return recomp::wintab::StylusMappingEngine::instance().configure(cfg)
+               ? JNI_TRUE
+               : JNI_FALSE;
+}
+
+JNIEXPORT jintArray JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetStylusMapping(
+    JNIEnv* env, jclass /*cls*/) {
+    const recomp::wintab::StylusMappingConfig cfg =
+        recomp::wintab::StylusMappingEngine::instance().config();
+    const jint values[5] = {static_cast<jint>(cfg.primary), static_cast<jint>(cfg.secondary),
+                            static_cast<jint>(cfg.eraser_tip),
+                            static_cast<jint>(cfg.primary_chord),
+                            static_cast<jint>(cfg.secondary_chord)};
+    jintArray out = env->NewIntArray(5);
+    if (out) env->SetIntArrayRegion(out, 0, 5, values);
+    return out;
+}
+
+static jintArray stylus_slot_override_to_java(
+    JNIEnv* env, const recomp::wintab::StylusSlotOverride::State& state) {
+    jint values[19] = {};
+    values[0] = state.enabled ? 1 : 0;
+    values[1] = state.applied ? 1 : 0;
+    values[2] = state.has_backup ? 1 : 0;
+    values[3] = state.restore_pending ? 1 : 0;
+    values[4] = static_cast<jint>(state.eraser_bid);
+    values[5] = static_cast<jint>(state.eraser_ref);
+    for (size_t i = 0; i < state.backup.size(); ++i) {
+        values[6 + i] = static_cast<jint>(state.backup[i]);
+        values[12 + i] = static_cast<jint>(state.current[i]);
+    }
+    values[18] = state.supported ? 1 : 0;
+    jintArray out = env->NewIntArray(19);
+    if (out) env->SetIntArrayRegion(out, 0, 19, values);
+    return out;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_recomp_host_RecompNativeBridge_nativeSetStylusSlotOverride(
+    JNIEnv* env, jclass /*cls*/, jboolean enabled, jintArray j_backup) {
+    recomp::wintab::StylusSlotOverride::Slots backup{};
+    const recomp::wintab::StylusSlotOverride::Slots* backup_ptr = nullptr;
+    if (j_backup && env->GetArrayLength(j_backup) >= 6) {
+        jint values[6] = {};
+        env->GetIntArrayRegion(j_backup, 0, 6, values);
+        for (size_t i = 0; i < backup.size(); ++i) backup[i] = static_cast<uint32_t>(values[i]);
+        backup_ptr = &backup;
+    } else if (enabled == JNI_TRUE) {
+        // First enable from the HUD: capture the original alternate slots
+        // synchronously. This is read-only on the UI thread; all writes happen
+        // later on the guest HLE message-loop thread.
+        auto& s = rt();
+        std::lock_guard<std::mutex> lk(s.mu);
+        const auto* layout = recomp::apps::get_sai2_stylus_slot_profile();
+        if (s.sai2_boot_started && layout != nullptr) {
+            const size_t count =
+                std::min<size_t>(backup.size(), static_cast<size_t>(layout->slot_count) * 2u);
+            if (count != 0 && layout->slots_va >= 0x10000ULL &&
+                layout->slots_va < recomp::kGuestVaLimit &&
+                count * sizeof(uint32_t) <= recomp::kGuestVaLimit - layout->slots_va) {
+                for (size_t i = 0; i < count; ++i) {
+                    backup[i] = recomp::mem_r<uint32_t>(layout->slots_va + i * sizeof(uint32_t));
+                }
+                if (backup[0] != 0) backup_ptr = &backup;
+            }
+        }
+        // Never arm the override without a captured backup; otherwise SAI2 could
+        // persist overridden slots with no recovery path on the next launch.
+        if (backup_ptr == nullptr) {
+            return stylus_slot_override_to_java(
+                env, recomp::wintab::StylusSlotOverride::instance().snapshot());
+        }
+    }
+    const auto state =
+        recomp::wintab::StylusSlotOverride::instance().request(enabled == JNI_TRUE, backup_ptr);
+    return stylus_slot_override_to_java(env, state);
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_recomp_host_RecompNativeBridge_nativeGetStylusSlotOverrideState(
+    JNIEnv* env, jclass /*cls*/) {
+    return stylus_slot_override_to_java(
+        env, recomp::wintab::StylusSlotOverride::instance().snapshot());
 }
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouseWheel(

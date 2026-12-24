@@ -26,4 +26,20 @@
     <string name="recomp_cert_err_too_large">憑證檔案超過 1 MiB 限制</string>
     <string name="recomp_cert_err_empty">憑證檔案為空</string>
     <string name="recomp_cert_err_storage">無法寫入 SAI 私有目錄</string>
+    <string name="recomp_dialog_cancel">取消</string>
+    <string name="recomp_hud_stylus">手寫筆</string>
+    <string name="recomp_stylus_title">手寫筆按鍵對應</string>
+    <string name="recomp_stylus_primary">主側鍵</string>
+    <string name="recomp_stylus_secondary">副側鍵</string>
+    <string name="recomp_stylus_eraser_tip">實體橡皮擦端</string>
+    <string name="recomp_stylus_action_default">保持裝置預設</string>
+    <string name="recomp_stylus_action_disabled">停用</string>
+    <string name="recomp_stylus_action_eraser">橡皮擦</string>
+    <string name="recomp_stylus_action_right_click">右鍵</string>
+    <string name="recomp_stylus_action_middle_click">中鍵</string>
+    <string name="recomp_stylus_action_keyboard">鍵盤按鍵／組合鍵</string>
+    <string name="recomp_stylus_saved">已儲存；對應從下一次落筆或接觸開始生效。</string>
+    <string name="recomp_stylus_failed">無法儲存手寫筆對應。</string>
+    <string name="recomp_stylus_slot_override">將 SAI 備用工具槽設為 Eraser（POC）</string>
+    <string name="recomp_stylus_slot_override_note">僅在記憶體中覆寫；可能影響筆／滑鼠的備用工具切換。關閉後會還原儲存的原始槽值。</string>
 </resources>

@@ -30,9 +30,12 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import org.ra3native.R
@@ -323,6 +326,22 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             Log.i(TAG, "Init: $initSummary")
             machineIdentityReady = initSummary.startsWith("runtime=ok")
             if (machineIdentityReady) {
+                val stylusMapping = StylusMappingSettings.load(this)
+                if (!RecompNativeBridge.nativeSetStylusMapping(
+                        stylusMapping.primary,
+                        stylusMapping.secondary,
+                        stylusMapping.eraserTip,
+                        stylusMapping.primaryChord,
+                        stylusMapping.secondaryChord,
+                    )
+                ) {
+                    Log.w(TAG, "Could not install saved stylus mapping")
+                }
+                val slotOverride = StylusSlotOverrideSettings.load(this)
+                RecompNativeBridge.nativeSetStylusSlotOverride(
+                    slotOverride.enabled,
+                    slotOverride.backup,
+                )
                 configureDisplayColorProfile()
                 val sai2Pe = File(sai2InstallDir, "sai2.exe")
                 if (sai2Pe.isFile) {
@@ -572,7 +591,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 extractBundledAssetsIfPresent(childAsset, File(destDir, name))
             } else {
                 val outFile = File(destDir, name)
-                if (!outFile.isFile || outFile.length() == 0L) {
+                // Build-specific profiles are read-only bundled JSON. Refresh
+                // them on every launch so a corrected profile actually updates
+                // an existing sandbox (legacy extraction only filled missing files).
+                val refreshBundledProfile = childAsset.contains("/profiles/")
+                if (!outFile.isFile || outFile.length() == 0L || refreshBundledProfile) {
                     try {
                         assets.open(childAsset).use { inp ->
                             outFile.outputStream().use { out -> inp.copyTo(out) }
@@ -840,6 +863,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             },
         )
 
+        row.addView(
+            makeHudButton(hudContext.getString(R.string.recomp_hud_stylus), "#6D28D9") {
+                showStylusMappingDialog()
+            },
+        )
+
         val locBtn = makeHudButton(
             hudContext.getString(R.string.recomp_hud_locale, localeController.resolveEffectiveLocale().tag.uppercase()),
             "#4338CA",
@@ -945,6 +974,188 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             .setTitle(hudContext.getString(R.string.recomp_diag_title))
             .setMessage(report)
             .setPositiveButton(hudContext.getString(R.string.recomp_dialog_ok), null)
+            .show()
+    }
+
+    private fun showStylusMappingDialog() {
+        val current = StylusMappingSettings.load(this)
+        if (RecompNativeBridge.loaded) {
+            val state = RecompNativeBridge.nativeGetStylusSlotOverrideState()
+            Log.i(TAG, "StylusSlotOverride state=${state.joinToString(",")}")
+        }
+        data class Choice(val action: Int, val chord: Int, val label: String)
+
+        val actionLabels = listOf(
+            hudContext.getString(R.string.recomp_stylus_action_default),
+            hudContext.getString(R.string.recomp_stylus_action_disabled),
+            hudContext.getString(R.string.recomp_stylus_action_eraser),
+            hudContext.getString(R.string.recomp_stylus_action_right_click),
+            hudContext.getString(R.string.recomp_stylus_action_middle_click),
+        )
+        val baseChoices = actionLabels.mapIndexed { action, label ->
+            Choice(action, 0, label)
+        }
+        val keyboardChoices = ArrayList<Choice>()
+        fun shortcut(label: String, vk: Int, modifiers: Int = 0) {
+            keyboardChoices.add(
+                Choice(
+                    StylusMappingSettings.ACTION_KEYBOARD_SHORTCUT,
+                    StylusMappingSettings.encodeChord(vk, modifiers),
+                    label,
+                ),
+            )
+        }
+        val ctrl = StylusMappingSettings.MODIFIER_CTRL
+        val shift = StylusMappingSettings.MODIFIER_SHIFT
+        shortcut("Ctrl+Z", 'Z'.code, ctrl)
+        shortcut("Ctrl+Y", 'Y'.code, ctrl)
+        shortcut("Ctrl+Shift+Z", 'Z'.code, ctrl or shift)
+        shortcut("Ctrl+X", 'X'.code, ctrl)
+        shortcut("Ctrl+C", 'C'.code, ctrl)
+        shortcut("Ctrl+V", 'V'.code, ctrl)
+        shortcut("Ctrl+A", 'A'.code, ctrl)
+        shortcut("Ctrl+D", 'D'.code, ctrl)
+        shortcut("Ctrl+S", 'S'.code, ctrl)
+        shortcut("Ctrl+Shift+S", 'S'.code, ctrl or shift)
+        shortcut("Alt", 0, StylusMappingSettings.MODIFIER_ALT)
+        shortcut("Ctrl", 0, ctrl)
+        shortcut("Shift", 0, shift)
+        shortcut("Space", 0x20)
+        shortcut("Enter", 0x0D)
+        shortcut("Esc", 0x1B)
+        shortcut("Tab", 0x09)
+        shortcut("Backspace", 0x08)
+        shortcut("Delete", 0x2E)
+        shortcut("←", 0x25)
+        shortcut("↑", 0x26)
+        shortcut("→", 0x27)
+        shortcut("↓", 0x28)
+        shortcut("[", 0xDB)
+        shortcut("]", 0xDD)
+        shortcut("-", 0xBD)
+        shortcut("=", 0xBB)
+        shortcut(";", 0xBA)
+        shortcut("'", 0xDE)
+        shortcut(",", 0xBC)
+        shortcut(".", 0xBE)
+        shortcut("/", 0xBF)
+        shortcut("\\", 0xDC)
+        shortcut("`", 0xC0)
+        for (ch in 'A'..'Z') shortcut(ch.toString(), ch.code)
+        for (ch in '0'..'9') shortcut(ch.toString(), ch.code)
+        for (i in 1..12) shortcut("F$i", 0x70 + i - 1)
+        val primaryChoices = baseChoices + keyboardChoices
+        val eraserChoices = baseChoices
+        val titles = arrayOf(
+            hudContext.getString(R.string.recomp_stylus_primary),
+            hudContext.getString(R.string.recomp_stylus_secondary),
+            hudContext.getString(R.string.recomp_stylus_eraser_tip),
+        )
+        val choiceLists = listOf(primaryChoices, primaryChoices, eraserChoices)
+        val initialActions = intArrayOf(current.primary, current.secondary, current.eraserTip)
+        val initialChords = intArrayOf(current.primaryChord, current.secondaryChord, 0)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(8), dp(22), dp(4))
+        }
+        val selectors = ArrayList<Spinner>(titles.size)
+        for (i in titles.indices) {
+            val choices = choiceLists[i]
+            content.addView(TextView(this).apply {
+                text = titles[i]
+                textSize = 15f
+                setPadding(0, dp(10), 0, dp(2))
+            })
+            val spinner = Spinner(this).apply {
+                adapter = ArrayAdapter(
+                    this@RecompGameActivity,
+                    android.R.layout.simple_spinner_item,
+                    choices.map { it.label },
+                )
+                    .apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+                val matched = choices.indexOfFirst {
+                    it.action == initialActions[i] &&
+                        (it.action != StylusMappingSettings.ACTION_KEYBOARD_SHORTCUT ||
+                            it.chord == initialChords[i])
+                }
+                setSelection(if (matched >= 0) matched else 0)
+            }
+            selectors.add(spinner)
+            content.addView(spinner)
+        }
+        val overrideState = StylusSlotOverrideSettings.load(this)
+        val slotState = if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeGetStylusSlotOverrideState()
+        } else {
+            IntArray(0)
+        }
+        val slotSupported = slotState.size >= 19 && slotState[18] != 0
+        val overrideBox = CheckBox(this).apply {
+            text = hudContext.getString(R.string.recomp_stylus_slot_override)
+            textSize = 14f
+            isChecked = overrideState.enabled
+            isEnabled = slotSupported || overrideState.enabled
+            setPadding(0, dp(16), 0, 0)
+        }
+        content.addView(overrideBox)
+        content.addView(TextView(this).apply {
+            text = hudContext.getString(R.string.recomp_stylus_slot_override_note)
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(4))
+        })
+        AlertDialog.Builder(this)
+            .setTitle(R.string.recomp_stylus_title)
+            .setView(content)
+            .setNegativeButton(R.string.recomp_dialog_cancel, null)
+            .setPositiveButton(R.string.recomp_dialog_ok) { _, _ ->
+                val primaryChoice = primaryChoices[selectors[0].selectedItemPosition]
+                val secondaryChoice = primaryChoices[selectors[1].selectedItemPosition]
+                val eraserChoice = eraserChoices[selectors[2].selectedItemPosition]
+                val config = StylusMappingSettings.Config(
+                    primary = primaryChoice.action,
+                    secondary = secondaryChoice.action,
+                    eraserTip = eraserChoice.action,
+                    primaryChord = primaryChoice.chord,
+                    secondaryChord = secondaryChoice.chord,
+                )
+                val applied = RecompNativeBridge.loaded &&
+                    RecompNativeBridge.nativeSetStylusMapping(
+                        config.primary, config.secondary, config.eraserTip,
+                        config.primaryChord, config.secondaryChord,
+                    )
+                val mappingSaved = applied && StylusMappingSettings.save(this, config)
+                val overrideSaved = if (mappingSaved) {
+                    val previousOverride = StylusSlotOverrideSettings.load(this)
+                    val wantOverride = overrideBox.isChecked
+                    val returned = RecompNativeBridge.nativeSetStylusSlotOverride(
+                        wantOverride,
+                        previousOverride.backup,
+                    )
+                    var backup = previousOverride.backup
+                    if (returned.size >= 12 && returned[2] != 0) {
+                        backup = IntArray(6) { returned[6 + it] }
+                    }
+                    if (!wantOverride && returned.size >= 4 && returned[0] == 0 && returned[3] == 0) {
+                        backup = null
+                    }
+                    if (wantOverride && backup == null) {
+                        false
+                    } else {
+                        StylusSlotOverrideSettings.save(
+                            this,
+                            StylusSlotOverrideSettings.State(wantOverride, backup),
+                        )
+                    }
+                } else {
+                    false
+                }
+                val saved = mappingSaved && overrideSaved
+                Toast.makeText(
+                    this,
+                    if (saved) R.string.recomp_stylus_saved else R.string.recomp_stylus_failed,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
             .show()
     }
 

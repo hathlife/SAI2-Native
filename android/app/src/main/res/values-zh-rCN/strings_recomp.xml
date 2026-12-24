@@ -26,4 +26,20 @@
     <string name="recomp_cert_err_too_large">证书文件超过 1 MiB 限制</string>
     <string name="recomp_cert_err_empty">证书文件为空</string>
     <string name="recomp_cert_err_storage">无法写入 SAI 私有目录</string>
+    <string name="recomp_dialog_cancel">取消</string>
+    <string name="recomp_hud_stylus">手写笔</string>
+    <string name="recomp_stylus_title">手写笔按键映射</string>
+    <string name="recomp_stylus_primary">主侧键</string>
+    <string name="recomp_stylus_secondary">副侧键</string>
+    <string name="recomp_stylus_eraser_tip">物理橡皮擦端</string>
+    <string name="recomp_stylus_action_default">保持设备默认</string>
+    <string name="recomp_stylus_action_disabled">禁用</string>
+    <string name="recomp_stylus_action_eraser">橡皮擦</string>
+    <string name="recomp_stylus_action_right_click">右键</string>
+    <string name="recomp_stylus_action_middle_click">中键</string>
+    <string name="recomp_stylus_action_keyboard">键盘键位／组合键</string>
+    <string name="recomp_stylus_saved">已保存；映射从下一次落笔或接触开始生效。</string>
+    <string name="recomp_stylus_failed">无法保存手写笔映射。</string>
+    <string name="recomp_stylus_slot_override">将 SAI 备用工具槽设为 Eraser（POC）</string>
+    <string name="recomp_stylus_slot_override_note">仅在内存中覆盖；可能影响笔/鼠标的备用工具切换。关闭后会恢复保存的原始槽值。</string>
 </resources>
