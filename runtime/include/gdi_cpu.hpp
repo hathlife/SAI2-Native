@@ -101,6 +101,7 @@ struct GdiObject {
     bool guest_dirty = false;
     bool compositor_dirty = false;
     bool has_pixels = false;
+    bool has_full_paint = false;
     int32_t client_left = 0;
     int32_t client_top = 0;
     // Geometry version of a window surface. When the outer size changes, the
@@ -144,6 +145,12 @@ struct GdiDc {
     uint64_t hwnd = 0; // Non-zero for window DCs, 0 for memory DCs
     GdiDcState state{};
     std::vector<GdiDcState> saved_states;
+    // Device-space origin of this DC inside the shared window surface
+    // (client.left/top for client DCs, 0/0 for GetWindowDC and memory DCs).
+    // Kept separate from clip_left/clip_top so BeginPaint partial-rect clipping
+    // never shifts SelectClipRgn's device-coordinate origin.
+    int32_t device_org_x = 0;
+    int32_t device_org_y = 0;
     // Surface-space clip bounds. Client DCs exclude the non-client frame;
     // GetWindowDC covers the whole window surface. Memory DCs stay unbounded.
     int32_t clip_left = -0x3fffffff;
@@ -198,7 +205,7 @@ public:
     uint64_t create_solid_brush(uint32_t colorref);
     uint64_t create_pen(int32_t style, int32_t width, uint32_t colorref);
     uint64_t create_font_w(int32_t height_px, int32_t weight, bool italic, const char16_t* face_name);
-    uint64_t create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits);
+    uint64_t create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits, bool zero_init = true);
 
     uint64_t select_object(uint64_t hdc, uint64_t hobj);
     bool delete_object(uint64_t hobj);

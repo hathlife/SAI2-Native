@@ -7,6 +7,9 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace recomp::gui {
 
@@ -320,7 +323,7 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
     bmi.biPlanes = 1;
     bmi.biBitCount = 32;
     uint64_t bits_va = 0;
-    const uint64_t hbmp = create_dib_section(bmi, &bits_va);
+    const uint64_t hbmp = create_dib_section(bmi, &bits_va, /*zero_init=*/false);
     if (hbmp == 0) return previous;
     std::shared_ptr<GdiObject> fresh;
     {
@@ -343,6 +346,7 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
             // back into the mutable Guest DIB creates recursive ghost trails
             // across incremental repaints during live splitter drags.
             fresh->has_pixels = false;
+            fresh->has_full_paint = false;
         }
         // A second allocator may have installed a correctly sized surface
         // while we released mu_ to allocate. Keep that one and discard ours.
@@ -415,6 +419,8 @@ uint64_t GdiManager::get_dc(uint64_t hwnd) {
     dc->state.selected_pen = 0x35000003ULL;
     WinRect client{};
     if (WindowManager::instance().get_client_bounds(hwnd, &client)) {
+        dc->device_org_x = client.left;
+        dc->device_org_y = client.top;
         dc->state.viewport_org_x = client.left;
         dc->state.viewport_org_y = client.top;
         dc->clip_left = client.left;
@@ -435,6 +441,8 @@ uint64_t GdiManager::get_window_dc(uint64_t hwnd) {
     if (it != dcs_.end() && it->second) {
         it->second->nonclient_only_dc =
             (it->second->clip_right > it->second->clip_left && it->second->clip_bottom > it->second->clip_top);
+        it->second->device_org_x = 0;
+        it->second->device_org_y = 0;
         it->second->state.viewport_org_x = 0;
         it->second->state.viewport_org_y = 0;
         it->second->clip_left = 0;
@@ -515,12 +523,40 @@ bool GdiManager::delete_dc(uint64_t hdc) {
 
 uint64_t GdiManager::begin_paint(uint64_t hwnd, PaintStruct64* out_ps) {
     const uint64_t hdc = get_dc(hwnd);
+    WinRect paint_rect{0, 0, 0, 0};
+    bool allow_partial_paint = false;
+    if (hdc != 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) {
+            auto bmp = resolve_dc_bitmap_locked(*dit->second);
+            allow_partial_paint = (bmp && bmp->has_full_paint); // Require at least one full BeginPaint on fresh/resized surfaces
+        }
+    }
+    if (allow_partial_paint) {
+        WindowManager::instance().get_paint_rect(hwnd, &paint_rect);
+    } else {
+        WindowManager::instance().get_client_rect(hwnd, &paint_rect);
+    }
+    // Clip the BeginPaint DC to rcPaint before WM_ERASEBKGND so background
+    // erasing never wipes pixels outside the dirty region.
+    if (hdc != 0 && paint_rect.right > paint_rect.left && paint_rect.bottom > paint_rect.top) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) {
+            auto& dc = *dit->second;
+            const int32_t ox = dc.device_org_x;
+            const int32_t oy = dc.device_org_y;
+            dc.clip_left = std::max(dc.clip_left, ox + paint_rect.left);
+            dc.clip_top = std::max(dc.clip_top, oy + paint_rect.top);
+            dc.clip_right = std::min(dc.clip_right, ox + paint_rect.right);
+            dc.clip_bottom = std::min(dc.clip_bottom, oy + paint_rect.bottom);
+        }
+    }
     const int64_t erased = hdc ? WindowManager::instance().send_message(hwnd, kWmEraseBkgnd, hdc, 0LL) : 0;
     if (out_ps) {
         std::memset(out_ps, 0, sizeof(*out_ps));
         out_ps->hdc = hdc;
         out_ps->fErase = (erased != 0) ? 0 : 1;
-        WindowManager::instance().get_client_rect(hwnd, &out_ps->rcPaint);
+        out_ps->rcPaint = paint_rect;
     }
     return hdc;
 }
@@ -529,12 +565,20 @@ bool GdiManager::end_paint(uint64_t hwnd, const PaintStruct64* ps) {
     if (ps && ps->hdc != 0) {
         release_dc(hwnd, ps->hdc);
     }
+    WinRect client{};
+    const bool has_client = WindowManager::instance().get_client_rect(hwnd, &client);
+    const bool covered_full_client = !ps || !has_client ||
+        (ps->rcPaint.left <= 0 && ps->rcPaint.top <= 0 &&
+         ps->rcPaint.right >= client.right && ps->rcPaint.bottom >= client.bottom);
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto sit = hwnd_surfaces_.find(hwnd);
         if (sit != hwnd_surfaces_.end()) {
             auto oit = objs_.find(sit->second);
             if (oit != objs_.end() && oit->second && oit->second->has_pixels) {
+                if (covered_full_client) {
+                    oit->second->has_full_paint = true;
+                }
                 hwnd_committed_surfaces_[hwnd] = oit->second;
             }
         }
@@ -609,7 +653,7 @@ uint64_t GdiManager::create_font_w(int32_t height_px, int32_t weight, bool itali
     return obj->handle;
 }
 
-uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits) {
+uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* out_ppv_bits, bool zero_init) {
     if (bmi.biWidth <= 0 || bmi.biHeight == 0) return 0;
     const int32_t w = bmi.biWidth;
     const int32_t h = (bmi.biHeight < 0) ? -bmi.biHeight : bmi.biHeight;
@@ -618,7 +662,7 @@ uint64_t GdiManager::create_dib_section(const BitmapInfoHeader& bmi, uint64_t* o
     const size_t total_bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
 
     // B.2.2 Critical Invariant #1: pixels MUST come from low-39-bit no-TBI Guest heap!
-    void* raw = mem::hle_calloc(1, total_bytes);
+    void* raw = zero_init ? mem::hle_calloc(1, total_bytes) : mem::hle_malloc(total_bytes);
     if (!raw) return 0;
     const uint64_t va = reinterpret_cast<uintptr_t>(raw);
     if ((va >> kGuestVaBits) != 0) {
@@ -707,8 +751,8 @@ bool GdiManager::select_clip_region(uint64_t hdc, const GdiRegionRects& region, 
     // SelectClipRgn/ExtSelectClipRgn take regions in the DC's device space.
     // A client DC starts at the client origin of the shared window surface,
     // so translate into the surface coordinates used by ClipBox.
-    const int32_t origin_x = dc.hwnd != 0 ? dc.clip_left : 0;
-    const int32_t origin_y = dc.hwnd != 0 ? dc.clip_top : 0;
+    const int32_t origin_x = dc.hwnd != 0 ? dc.device_org_x : 0;
+    const int32_t origin_y = dc.hwnd != 0 ? dc.device_org_y : 0;
     auto& state = dc.state;
     GdiRegionRects incoming;
     for (const auto& rect : region) {
@@ -784,9 +828,27 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
     const int32_t y0 = std::max<int32_t>({0, clip.top, rect.top + oy});
     const int32_t x1 = std::min<int32_t>({bmp->width, clip.right, rect.right + ox});
     const int32_t y1 = std::min<int32_t>({bmp->height, clip.bottom, rect.bottom + oy});
-    for (int32_t y = y0; y < y1; ++y) {
-        for (int32_t x = x0; x < x1; ++x) {
-            put_pixel_topdown(*bmp, x, y, bgra, kR2CopyPen, clip);
+    uint8_t* base = bmp->topdown_pixels();
+    if (base && x0 < x1 && y0 < y1) {
+        if (!clip.has_region) {
+            const size_t count = static_cast<size_t>(x1 - x0);
+            for (int32_t y = y0; y < y1; ++y) {
+                auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp->stride_bytes));
+                std::fill_n(row + x0, count, bgra);
+            }
+        } else {
+            for (const WinRect& r : clip.region) {
+                const int32_t rx0 = std::max(x0, r.left);
+                const int32_t ry0 = std::max(y0, r.top);
+                const int32_t rx1 = std::min(x1, r.right);
+                const int32_t ry1 = std::min(y1, r.bottom);
+                if (rx0 >= rx1 || ry0 >= ry1) continue;
+                const size_t count = static_cast<size_t>(rx1 - rx0);
+                for (int32_t y = ry0; y < ry1; ++y) {
+                    auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp->stride_bytes));
+                    std::fill_n(row + rx0, count, bgra);
+                }
+            }
         }
     }
     if (!dit->second->nonclient_only_dc) bmp->has_pixels = true;
@@ -912,36 +974,93 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
     const ClipBox clip = dc_clip_box(*d_it->second);
     uint8_t* dst_base = dst_bmp->topdown_pixels();
     const uint8_t* src_base = src_bmp ? src_bmp->topdown_pixels() : nullptr;
+    if (!dst_base) return false;
 
-    for (int32_t row = 0; row < h; ++row) {
-        const int32_t ty = dst_oy + row;
-        if (ty < 0 || ty >= dst_bmp->height || ty < clip.top || ty >= clip.bottom) continue;
-        auto* dst_row = reinterpret_cast<uint32_t*>(dst_base + static_cast<size_t>(ty) * dst_bmp->stride_bytes);
-        const uint32_t* src_row = nullptr;
-        if (src_base && (sy + row) >= 0 && (sy + row) < src_bmp->height) {
-            src_row = reinterpret_cast<const uint32_t*>(
-                src_base + static_cast<size_t>(sy + row) * src_bmp->stride_bytes);
-        }
-        for (int32_t col = 0; col < w; ++col) {
-            const int32_t tx = dst_ox + col;
-            if (tx < 0 || tx >= dst_bmp->width || !contains_pixel(clip, tx, ty)) continue;
-            const uint32_t d = dst_row[tx];
-            uint32_t s = 0;
-            if (src_row && (sx + col) >= 0 && (sx + col) < src_bmp->width) {
-                s = src_row[sx + col];
+    const int32_t min_y = std::max<int32_t>(0, clip.top);
+    const int32_t max_y = std::min<int32_t>(dst_bmp->height, clip.bottom);
+    const int32_t min_x = std::max<int32_t>(0, clip.left);
+    const int32_t max_x = std::min<int32_t>(dst_bmp->width, clip.right);
+    const int32_t row0 = std::max<int32_t>(0, min_y - dst_oy);
+    const int32_t row1 = std::min<int32_t>(h, max_y - dst_oy);
+    const int32_t col0 = std::max<int32_t>(0, min_x - dst_ox);
+    const int32_t col1 = std::min<int32_t>(w, max_x - dst_ox);
+
+    if (row0 < row1 && col0 < col1) {
+        const bool is_fill_rop = (rop == kRopPatCopy || rop == kRopBlackness || rop == kRopWhiteness);
+        if (!clip.has_region && is_fill_rop) {
+            const uint32_t fill_val = (rop == kRopPatCopy) ? pat_bgra
+                                      : (rop == kRopBlackness ? 0xFF000000u : 0xFFFFFFFFu);
+            const size_t count = static_cast<size_t>(col1 - col0);
+            for (int32_t row = row0; row < row1; ++row) {
+                auto* dst_row = reinterpret_cast<uint32_t*>(
+                    dst_base + static_cast<size_t>(dst_oy + row) * static_cast<size_t>(dst_bmp->stride_bytes));
+                std::fill_n(dst_row + dst_ox + col0, count, fill_val);
             }
-            uint32_t out = d;
-            switch (rop) {
-            case kRopSrcCopy:   out = s; break;
-            case kRopSrcInvert: out = (d ^ (s & 0x00FFFFFFu)) | 0xFF000000u; break;
-            case kRopPatCopy:   out = pat_bgra; break;
-            case kRopPatInvert: out = (d ^ (pat_bgra & 0x00FFFFFFu)) | 0xFF000000u; break;
-            case kRopDstInvert: out = (~d & 0x00FFFFFFu) | 0xFF000000u; break;
-            case kRopBlackness: out = 0xFF000000u; break;
-            case kRopWhiteness: out = 0xFFFFFFFFu; break;
-            default:            out = s; break;
+        } else if (!clip.has_region && rop == kRopSrcCopy) {
+            const bool same_bmp = (dst_bmp == src_bmp);
+            const bool rev_rows = same_bmp && (dst_oy > sy);
+            const int32_t r_start = rev_rows ? (row1 - 1) : row0;
+            const int32_t r_end = rev_rows ? (row0 - 1) : row1;
+            const int32_t r_step = rev_rows ? -1 : 1;
+            const int32_t scol0 = src_base ? std::clamp(0 - sx, col0, col1) : col1;
+            const int32_t scol1 = src_base ? std::clamp(src_bmp->width - sx, col0, col1) : col1;
+            for (int32_t row = r_start; row != r_end; row += r_step) {
+                auto* dst_row = reinterpret_cast<uint32_t*>(
+                    dst_base + static_cast<size_t>(dst_oy + row) * static_cast<size_t>(dst_bmp->stride_bytes));
+                const int32_t s_row_idx = sy + row;
+                if (!src_base || s_row_idx < 0 || s_row_idx >= src_bmp->height) {
+                    std::fill_n(dst_row + dst_ox + col0, static_cast<size_t>(col1 - col0), 0u);
+                    continue;
+                }
+                const auto* src_row = reinterpret_cast<const uint32_t*>(
+                    src_base + static_cast<size_t>(s_row_idx) * static_cast<size_t>(src_bmp->stride_bytes));
+                if (scol0 > col0) {
+                    std::fill_n(dst_row + dst_ox + col0, static_cast<size_t>(scol0 - col0), 0u);
+                }
+                if (scol1 > scol0) {
+                    const size_t copy_bytes = static_cast<size_t>(scol1 - scol0) * sizeof(uint32_t);
+                    if (same_bmp) {
+                        std::memmove(dst_row + dst_ox + scol0, src_row + sx + scol0, copy_bytes);
+                    } else {
+                        std::memcpy(dst_row + dst_ox + scol0, src_row + sx + scol0, copy_bytes);
+                    }
+                }
+                if (col1 > scol1) {
+                    std::fill_n(dst_row + dst_ox + scol1, static_cast<size_t>(col1 - scol1), 0u);
+                }
             }
-            dst_row[tx] = out;
+        } else {
+            for (int32_t row = row0; row < row1; ++row) {
+                const int32_t ty = dst_oy + row;
+                auto* dst_row = reinterpret_cast<uint32_t*>(
+                    dst_base + static_cast<size_t>(ty) * static_cast<size_t>(dst_bmp->stride_bytes));
+                const uint32_t* src_row = nullptr;
+                if (src_base && (sy + row) >= 0 && (sy + row) < src_bmp->height) {
+                    src_row = reinterpret_cast<const uint32_t*>(
+                        src_base + static_cast<size_t>(sy + row) * static_cast<size_t>(src_bmp->stride_bytes));
+                }
+                for (int32_t col = col0; col < col1; ++col) {
+                    const int32_t tx = dst_ox + col;
+                    if (clip.has_region && !contains_pixel(clip, tx, ty)) continue;
+                    const uint32_t d = dst_row[tx];
+                    uint32_t s = 0;
+                    if (src_row && (sx + col) >= 0 && (sx + col) < src_bmp->width) {
+                        s = src_row[sx + col];
+                    }
+                    uint32_t out = d;
+                    switch (rop) {
+                    case kRopSrcCopy:   out = s; break;
+                    case kRopSrcInvert: out = (d ^ (s & 0x00FFFFFFu)) | 0xFF000000u; break;
+                    case kRopPatCopy:   out = pat_bgra; break;
+                    case kRopPatInvert: out = (d ^ (pat_bgra & 0x00FFFFFFu)) | 0xFF000000u; break;
+                    case kRopDstInvert: out = (~d & 0x00FFFFFFu) | 0xFF000000u; break;
+                    case kRopBlackness: out = 0xFF000000u; break;
+                    case kRopWhiteness: out = 0xFFFFFFFFu; break;
+                    default:            out = s; break;
+                    }
+                    dst_row[tx] = out;
+                }
+            }
         }
     }
     if (!d_it->second->nonclient_only_dc) dst_bmp->has_pixels = true;
@@ -976,6 +1095,10 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
     const int32_t ox = d_it->second->state.viewport_org_x;
     const int32_t oy = d_it->second->state.viewport_org_y;
     const ClipBox clip = dc_clip_box(*d_it->second);
+    const int32_t min_dx = std::max<int32_t>(0, clip.left);
+    const int32_t max_dx = std::min<int32_t>(dst_bmp->width, clip.right);
+    const int32_t col0 = std::max<int32_t>({0, min_dx - (x_dst + ox), 0 - x_src});
+    const int32_t col1 = std::min<int32_t>({static_cast<int32_t>(w), max_dx - (x_dst + ox), sw - x_src});
     int32_t copied = 0;
     for (int32_t row = 0; row < static_cast<int32_t>(h); ++row) {
         const int32_t dy = y_dst + oy + row;
@@ -988,14 +1111,41 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
         if (mem_row < 0 || mem_row >= avail_lines) continue;
         const uint8_t* srow = sbase + static_cast<size_t>(mem_row) * src_stride;
         auto* drow = reinterpret_cast<uint32_t*>(dbase + static_cast<size_t>(dy) * static_cast<size_t>(dst_bmp->stride_bytes));
-        for (int32_t col = 0; col < static_cast<int32_t>(w); ++col) {
-            const int32_t dx = x_dst + ox + col;
-            const int32_t sx = x_src + col;
-            if (dx < 0 || dx >= dst_bmp->width || !contains_pixel(clip, dx, dy) ||
-                sx < 0 || sx >= sw) continue;
-            const uint8_t* sp = srow + static_cast<size_t>(sx) * static_cast<size_t>(bytes_per_px);
-            drow[dx] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
-                       (static_cast<uint32_t>(sp[1]) << 8) | static_cast<uint32_t>(sp[0]);
+        if (col0 < col1) {
+            if (!clip.has_region) {
+                if (bpp == 32u) {
+                    const auto* sp32 = reinterpret_cast<const uint32_t*>(srow) + (x_src + col0);
+                    auto* dp32 = drow + (x_dst + ox + col0);
+                    const int32_t n = col1 - col0;
+                    int32_t i = 0;
+#if defined(__aarch64__)
+                    const uint32x4_t alpha_mask = vdupq_n_u32(0xFF000000u);
+                    for (; i + 4 <= n; i += 4) {
+                        vst1q_u32(dp32 + i, vorrq_u32(vld1q_u32(sp32 + i), alpha_mask));
+                    }
+#endif
+                    for (; i < n; ++i) {
+                        dp32[i] = sp32[i] | 0xFF000000u;
+                    }
+                } else {
+                    const uint8_t* sp = srow + static_cast<size_t>(x_src + col0) * 3u;
+                    auto* dp = drow + (x_dst + ox + col0);
+                    const int32_t n = col1 - col0;
+                    for (int32_t i = 0; i < n; ++i, sp += 3) {
+                        dp[i] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
+                                (static_cast<uint32_t>(sp[1]) << 8) | static_cast<uint32_t>(sp[0]);
+                    }
+                }
+            } else {
+                for (int32_t col = col0; col < col1; ++col) {
+                    const int32_t dx = x_dst + ox + col;
+                    if (!contains_pixel(clip, dx, dy)) continue;
+                    const int32_t sx = x_src + col;
+                    const uint8_t* sp = srow + static_cast<size_t>(sx) * static_cast<size_t>(bytes_per_px);
+                    drow[dx] = 0xFF000000u | (static_cast<uint32_t>(sp[2]) << 16) |
+                               (static_cast<uint32_t>(sp[1]) << 8) | static_cast<uint32_t>(sp[0]);
+                }
+            }
         }
         ++copied;
     }
@@ -1190,14 +1340,15 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         // under 2x guest_scale). Using gamma 1.45 plus mild coverage contrast
         // for dark-on-light text preserves stem density without muddying gaps.
         struct TextBlendLut {
-            std::array<float, 256> to_lin{};
+            std::array<uint16_t, 256> to_lin_q12{};
             std::array<uint8_t, 4096> to_gam{};
             std::array<uint8_t, 256> alpha_dark_on_light{};
             TextBlendLut() {
                 constexpr float kGamma = 1.45f;
                 for (int i = 0; i < 256; ++i) {
                     const float c = static_cast<float>(i) / 255.0f;
-                    to_lin[static_cast<size_t>(i)] = std::pow(c, kGamma);
+                    to_lin_q12[static_cast<size_t>(i)] =
+                        static_cast<uint16_t>(std::clamp(std::lround(std::pow(c, kGamma) * 4095.0f), 0L, 4095L));
                     // Gentle contrast boost on mid/high coverage so thin CJK
                     // stems remain legible while keeping low fringe soft.
                     const float boosted = (c <= 0.0f) ? 0.0f
@@ -1215,74 +1366,95 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
         };
         static const TextBlendLut kBlendLut{};
 
-        const uint32_t target = colorref_to_bgra(text_color);
-        const uint32_t sr_u8 = (target >> 16) & 0xFFu;
-        const uint32_t sg_u8 = (target >> 8) & 0xFFu;
-        const uint32_t sb_u8 = target & 0xFFu;
-        const bool is_dark_text = (sr_u8 * 299u + sg_u8 * 587u + sb_u8 * 114u) < 128000u;
-        const bool use_dark_boost = is_dark_text && (h <= 20);
-        const float sr_lin = kBlendLut.to_lin[sr_u8];
-        const float sg_lin = kBlendLut.to_lin[sg_u8];
-        const float sb_lin = kBlendLut.to_lin[sb_u8];
-        const int32_t baseline = y + oy + ascender_px;
-        int32_t pen_x = x + ox;
-        int32_t text_unit = 0;
-        for (const auto& glyph : raster_glyphs) {
-            for (const auto& layer : glyph.layers) {
-                if (layer.width <= 0 || layer.height <= 0 || layer.coverage.empty()) continue;
-                for (int32_t row = 0; row < layer.height; ++row) {
-                    const int32_t py = baseline - layer.top + row;
-                    if (py < 0 || py >= bmp->height) continue;
-                    const uint8_t* coverage =
-                        layer.coverage.data() + static_cast<size_t>(row) * static_cast<size_t>(layer.width);
-                    for (int32_t col = 0; col < layer.width; ++col) {
-                        const int32_t px = pen_x + layer.left + col;
-                        const uint8_t raw_alpha = coverage[col];
-                        if (raw_alpha == 0 || px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
-                        uint8_t* base = bmp->topdown_pixels();
-                        if (!base) continue;
-                        auto* dst = reinterpret_cast<uint32_t*>(
-                            base + static_cast<size_t>(py) * static_cast<size_t>(bmp->stride_bytes)) + px;
-                        const uint8_t alpha = use_dark_boost ? kBlendLut.alpha_dark_on_light[raw_alpha] : raw_alpha;
-                        if (alpha == 255) {
-                            *dst = target;
-                            continue;
+        uint8_t* const base = bmp->topdown_pixels();
+        if (base) {
+            const uint32_t target = colorref_to_bgra(text_color);
+            const uint32_t sr_u8 = (target >> 16) & 0xFFu;
+            const uint32_t sg_u8 = (target >> 8) & 0xFFu;
+            const uint32_t sb_u8 = target & 0xFFu;
+            const bool is_dark_text = (sr_u8 * 299u + sg_u8 * 587u + sb_u8 * 114u) < 128000u;
+            const bool use_dark_boost = is_dark_text && (h <= 20);
+            const uint32_t sr_lin = kBlendLut.to_lin_q12[sr_u8];
+            const uint32_t sg_lin = kBlendLut.to_lin_q12[sg_u8];
+            const uint32_t sb_lin = kBlendLut.to_lin_q12[sb_u8];
+            const int32_t min_x = std::max<int32_t>(0, clip.left);
+            const int32_t max_x = std::min<int32_t>(bmp->width, clip.right);
+            const int32_t min_y = std::max<int32_t>(0, clip.top);
+            const int32_t max_y = std::min<int32_t>(bmp->height, clip.bottom);
+            const size_t bmp_stride = static_cast<size_t>(bmp->stride_bytes);
+            const int32_t baseline = y + oy + ascender_px;
+            int32_t pen_x = x + ox;
+            int32_t text_unit = 0;
+            for (const auto& glyph : raster_glyphs) {
+                for (const auto& layer : glyph.layers) {
+                    if (layer.width <= 0 || layer.height <= 0 || layer.coverage.empty()) continue;
+                    const int32_t gx0 = pen_x + layer.left;
+                    const int32_t col0 = std::max<int32_t>(0, min_x - gx0);
+                    const int32_t col1 = std::min<int32_t>(layer.width, max_x - gx0);
+                    if (col0 >= col1) continue;
+                    const int32_t gy0 = baseline - layer.top;
+                    const int32_t row0 = std::max<int32_t>(0, min_y - gy0);
+                    const int32_t row1 = std::min<int32_t>(layer.height, max_y - gy0);
+                    for (int32_t row = row0; row < row1; ++row) {
+                        const int32_t py = gy0 + row;
+                        auto* const dst_row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(py) * bmp_stride);
+                        const uint8_t* const coverage =
+                            layer.coverage.data() + static_cast<size_t>(row) * static_cast<size_t>(layer.width);
+                        for (int32_t col = col0; col < col1; ++col) {
+                            const uint8_t raw_alpha = coverage[col];
+                            if (raw_alpha == 0) continue;
+                            const int32_t px = gx0 + col;
+                            if (clip.has_region && !contains_pixel(clip, px, py)) continue;
+                            const uint8_t alpha = use_dark_boost ? kBlendLut.alpha_dark_on_light[raw_alpha] : raw_alpha;
+                            if (alpha == 255) {
+                                dst_row[px] = target;
+                                continue;
+                            }
+                            const uint32_t d = dst_row[px];
+                            const uint32_t a = alpha;
+                            const uint32_t inv = 255u - a;
+                            const uint32_t dr_lin = kBlendLut.to_lin_q12[(d >> 16) & 0xFFu];
+                            const uint32_t dg_lin = kBlendLut.to_lin_q12[(d >> 8) & 0xFFu];
+                            const uint32_t db_lin = kBlendLut.to_lin_q12[d & 0xFFu];
+                            const uint32_t rt = sr_lin * a + dr_lin * inv + 128u;
+                            const uint32_t gt = sg_lin * a + dg_lin * inv + 128u;
+                            const uint32_t bt = sb_lin * a + db_lin * inv + 128u;
+                            const uint32_t ri = (rt + (rt >> 8)) >> 8;
+                            const uint32_t gi = (gt + (gt >> 8)) >> 8;
+                            const uint32_t bi = (bt + (bt >> 8)) >> 8;
+                            const uint32_t rr = kBlendLut.to_gam[ri <= 4095u ? ri : 4095u];
+                            const uint32_t gg = kBlendLut.to_gam[gi <= 4095u ? gi : 4095u];
+                            const uint32_t bb = kBlendLut.to_gam[bi <= 4095u ? bi : 4095u];
+                            dst_row[px] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
                         }
-                        const float a = static_cast<float>(alpha) / 255.0f;
-                        const float inv = 1.0f - a;
-                        const float dr_lin = kBlendLut.to_lin[(*dst >> 16) & 0xFFu];
-                        const float dg_lin = kBlendLut.to_lin[(*dst >> 8) & 0xFFu];
-                        const float db_lin = kBlendLut.to_lin[*dst & 0xFFu];
-                        const int ri = std::clamp(static_cast<int>(std::lround((sr_lin * a + dr_lin * inv) * 4095.0f)), 0, 4095);
-                        const int gi = std::clamp(static_cast<int>(std::lround((sg_lin * a + dg_lin * inv) * 4095.0f)), 0, 4095);
-                        const int bi = std::clamp(static_cast<int>(std::lround((sb_lin * a + db_lin * inv) * 4095.0f)), 0, 4095);
-                        const uint32_t rr = kBlendLut.to_gam[static_cast<size_t>(ri)];
-                        const uint32_t gg = kBlendLut.to_gam[static_cast<size_t>(gi)];
-                        const uint32_t bb = kBlendLut.to_gam[static_cast<size_t>(bi)];
-                        *dst = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
                     }
                 }
-            }
-            if (underline_mask && text_unit < count && underline_mask[text_unit] != 0) {
-                const int32_t underline_y = baseline + std::max<int32_t>(1, h / 16);
-                const int32_t underline_thickness = std::max<int32_t>(1, h / 16);
-                const int32_t underline_width = std::max<int32_t>(1, glyph.advance_px - 1);
-                for (int32_t row = 0; row < underline_thickness; ++row) {
-                    const int32_t py = underline_y + row;
-                    if (py < 0 || py >= bmp->height) continue;
-                    for (int32_t col = 0; col < underline_width; ++col) {
-                        const int32_t px = pen_x + col;
-                        if (px < 0 || px >= bmp->width || !contains_pixel(clip, px, py)) continue;
-                        uint8_t* base = bmp->topdown_pixels();
-                        if (!base) continue;
-                        auto* dst = reinterpret_cast<uint32_t*>(
-                            base + static_cast<size_t>(py) * static_cast<size_t>(bmp->stride_bytes)) + px;
-                        *dst = target;
+                if (underline_mask && text_unit < count && underline_mask[text_unit] != 0) {
+                    const int32_t underline_y = baseline + std::max<int32_t>(1, h / 16);
+                    const int32_t underline_thickness = std::max<int32_t>(1, h / 16);
+                    const int32_t underline_width = std::max<int32_t>(1, glyph.advance_px - 1);
+                    const int32_t ucol0 = std::max<int32_t>(0, min_x - pen_x);
+                    const int32_t ucol1 = std::min<int32_t>(underline_width, max_x - pen_x);
+                    if (ucol0 < ucol1) {
+                        for (int32_t row = 0; row < underline_thickness; ++row) {
+                            const int32_t py = underline_y + row;
+                            if (py < min_y || py >= max_y) continue;
+                            auto* const dst_row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(py) * bmp_stride);
+                            if (!clip.has_region) {
+                                std::fill_n(dst_row + pen_x + ucol0, static_cast<size_t>(ucol1 - ucol0), target);
+                            } else {
+                                for (int32_t col = ucol0; col < ucol1; ++col) {
+                                    const int32_t px = pen_x + col;
+                                    if (!contains_pixel(clip, px, py)) continue;
+                                    dst_row[px] = target;
+                                }
+                            }
+                        }
                     }
                 }
+                pen_x += glyph.advance_px;
+                text_unit += glyph.utf16_units;
             }
-            pen_x += glyph.advance_px;
-            text_unit += glyph.utf16_units;
         }
         if (!nonclient_only_dc) bmp->has_pixels = true;
         if (!bmp->top_down) bmp->sync_compositor_to_guest();

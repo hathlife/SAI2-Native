@@ -535,15 +535,17 @@ bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
         auto& w = *it->second;
         if (w.w <= 0 || w.h <= 0) return true;
         const WinRect add = rect ? *rect : WinRect{0, 0, w.w, w.h};
-        if (!w.needs_paint) {
+        const bool has_dirty = (w.dirty_rect.right > w.dirty_rect.left &&
+                                w.dirty_rect.bottom > w.dirty_rect.top);
+        if (!has_dirty) {
             w.dirty_rect = add;
-            w.needs_paint = true;
         } else {
             w.dirty_rect.left = std::min(w.dirty_rect.left, add.left);
             w.dirty_rect.top = std::min(w.dirty_rect.top, add.top);
             w.dirty_rect.right = std::max(w.dirty_rect.right, add.right);
             w.dirty_rect.bottom = std::max(w.dirty_rect.bottom, add.bottom);
         }
+        w.needs_paint = true;
         // SFL draws custom scrollbars/hit regions whose shape depends on the
         // active page. A full-window invalidation or any rect touching the
         // non-client margin can change WM_NCHITTEST even when the window size
@@ -567,6 +569,28 @@ bool WindowManager::validate_rect(uint64_t hwnd, const WinRect* /*rect*/) {
     if (it == windows_.end() || !it->second) return false;
     it->second->needs_paint = false;
     it->second->dirty_rect = WinRect{0, 0, 0, 0};
+    return true;
+}
+
+bool WindowManager::get_paint_rect(uint64_t hwnd, WinRect* out_rect) const {
+    if (!out_rect) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(hwnd);
+    if (it == windows_.end() || !it->second) return false;
+    const auto& w = *it->second;
+    const int32_t cw = std::max<int32_t>(0, w.client_rect.right - w.client_rect.left);
+    const int32_t ch = std::max<int32_t>(0, w.client_rect.bottom - w.client_rect.top);
+    if (w.dirty_rect.right > w.dirty_rect.left && w.dirty_rect.bottom > w.dirty_rect.top) {
+        const int32_t l = std::clamp(w.dirty_rect.left, 0, cw);
+        const int32_t t = std::clamp(w.dirty_rect.top, 0, ch);
+        const int32_t r = std::clamp(w.dirty_rect.right, 0, cw);
+        const int32_t b = std::clamp(w.dirty_rect.bottom, 0, ch);
+        if (r > l && b > t) {
+            *out_rect = WinRect{l, t, r, b};
+            return true;
+        }
+    }
+    *out_rect = WinRect{0, 0, cw, ch};
     return true;
 }
 
@@ -1287,8 +1311,10 @@ bool WindowManager::move_window_async(uint64_t hwnd, int32_t x, int32_t y) {
         }
         move_x = x + it->second->client_rect.left;
         move_y = y + it->second->client_rect.top;
-        it->second->needs_paint = it->second->needs_paint ||
-            (it->second->visible && it->second->w > 0 && it->second->h > 0);
+        if (it->second->visible && it->second->w > 0 && it->second->h > 0) {
+            it->second->needs_paint = true;
+            it->second->dirty_rect = WinRect{0, 0, it->second->w, it->second->h};
+        }
         visible = it->second->visible;
     }
     const int64_t lp = static_cast<int64_t>((static_cast<uint32_t>(move_y & 0xFFFF) << 16) |
