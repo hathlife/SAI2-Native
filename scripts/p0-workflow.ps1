@@ -446,10 +446,10 @@ function Invoke-BuildDebugApk {
     $libcpp = Join-Path $tc.AndroidNdkHome 'toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\aarch64-linux-android\libc++_shared.so'
     Copy-Item -LiteralPath $libcpp -Destination (Join-Path $jniArm64 'libc++_shared.so') -Force
     Copy-Item -LiteralPath (Join-Path $nativeBuildDir 'librecomp_runtime_core.so') -Destination (Join-Path $jniArm64 'librecomp_runtime_core.so') -Force
+    $appAssetDir = Join-Path $assetsRoot $app
     if ($hasRealPe) {
         $modSo = Join-Path $nativeBuildDir "librecomp_${app}.so"
         Copy-Item -LiteralPath $modSo -Destination (Join-Path $jniArm64 "librecomp_${app}.so") -Force
-        $appAssetDir = Join-Path $assetsRoot $app
         New-Item -ItemType Directory -Path $appAssetDir -Force | Out-Null
         Copy-Item -LiteralPath $PeFile -Destination (Join-Path $appAssetDir "${app}.exe") -Force
         $peParent = Split-Path -Parent $PeFile
@@ -464,8 +464,14 @@ function Invoke-BuildDebugApk {
         if (Test-Path -LiteralPath $initDir) {
             Copy-Item -LiteralPath $initDir -Destination $appAssetDir -Recurse -Force
         }
+    }
+    $hasPrebuiltAssets = $hasRealPe -or
+        (Test-Path -LiteralPath (Join-Path $appAssetDir "${app}.exe")) -or
+        (Test-Path -LiteralPath (Join-Path $appAssetDir 'i18n'))
+    if ($hasPrebuiltAssets) {
         $profilesDir = Join-Path $tc.RepoRoot "apps\$app\profiles"
         if (Test-Path -LiteralPath $profilesDir) {
+            New-Item -ItemType Directory -Path $appAssetDir -Force | Out-Null
             Copy-Item -LiteralPath $profilesDir -Destination $appAssetDir -Recurse -Force
         }
     }
@@ -482,7 +488,7 @@ function Invoke-BuildDebugApk {
     $gArgs.Add("-PversionName=$($meta.versionName)")
     $gArgs.Add("-PversionCode=$($meta.versionCode)")
     $gArgs.Add("-PprebuiltJniLibsDir=$($jniLibsRoot -replace '\\','/')")
-    if ($hasRealPe) {
+    if ($hasPrebuiltAssets) {
         $gArgs.Add("-PprebuiltAssetsDir=$($assetsRoot -replace '\\','/')")
     }
     $gArgs.Add(':app:assembleDebug')
