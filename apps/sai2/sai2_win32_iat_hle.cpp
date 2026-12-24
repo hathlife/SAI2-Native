@@ -2056,7 +2056,7 @@ static void sfl_sync_primary_caption_controls() {
     // here re-enter SAI while it is still inside CreateWindowExW's modal setup;
     // that consumes its initial center calculation and leaves the pane at 0,0.
     // Style/memory edits are safe now; queue the frame paint for after unwind.
-    wm.post_message_hwnd(primary, 0x0085u /*WM_NCPAINT*/, 1ULL, 0LL);
+    wm.post_message_hwnd(primary, recomp::gui::kWmNcPaint, 1ULL, 0LL);
 }
 
 // Initial ShowWindow runs before SAI's event loop is ready to update its

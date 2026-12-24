@@ -30,12 +30,15 @@ uint32_t get_host_dpi() noexcept;
 
 // Core Win32 WM_* message constants
 inline constexpr uint32_t kWmNull = 0x0000u;
+inline constexpr uint32_t kWmUser = 0x0400u;
+inline constexpr uint32_t kWmApp = 0x8000u;
 inline constexpr uint32_t kWmCreate = 0x0001u;
 inline constexpr uint32_t kWmDestroy = 0x0002u;
 inline constexpr uint32_t kWmMove = 0x0003u;
 inline constexpr uint32_t kWmSize = 0x0005u;
 inline constexpr uint32_t kWmSetFocus = 0x0007u;
 inline constexpr uint32_t kWmKillFocus = 0x0008u;
+inline constexpr uint32_t kWmEnable = 0x000Au;
 inline constexpr uint32_t kWmSetText = 0x000Cu;
 inline constexpr uint32_t kWmGetText = 0x000Du;
 inline constexpr uint32_t kWmGetTextLength = 0x000Eu;
@@ -43,6 +46,7 @@ inline constexpr uint32_t kWmPaint = 0x000Fu;
 inline constexpr uint32_t kWmClose = 0x0010u;
 inline constexpr uint32_t kWmQuit = 0x0012u;
 inline constexpr uint32_t kWmEraseBkgnd = 0x0014u;
+inline constexpr uint32_t kWmShowWindow = 0x0018u;
 inline constexpr uint32_t kWmCancelMode = 0x001Fu;
 inline constexpr uint32_t kWmWindowPosChanged = 0x0047u;
 inline constexpr uint32_t kWmNcCreate = 0x0081u;
@@ -66,19 +70,43 @@ inline constexpr uint32_t kWmLButtonUp = 0x0202u;
 inline constexpr uint32_t kWmLButtonDblClk = 0x0203u;
 inline constexpr uint32_t kWmRButtonDown = 0x0204u;
 inline constexpr uint32_t kWmRButtonUp = 0x0205u;
+inline constexpr uint32_t kWmRButtonDblClk = 0x0206u;
 inline constexpr uint32_t kWmMButtonDown = 0x0207u;
 inline constexpr uint32_t kWmMButtonUp = 0x0208u;
+inline constexpr uint32_t kWmMButtonDblClk = 0x0209u;
 inline constexpr uint32_t kWmMouseWheel = 0x020Au;
 inline constexpr uint32_t kWmMouseHWheel = 0x020Eu;
+inline constexpr uint32_t kWmParentNotify = 0x0210u;
+inline constexpr uint32_t kWmCaptureChanged = 0x0215u;
 inline constexpr uint32_t kWmMouseLeave = 0x02A3u;
 inline constexpr uint32_t kWmNcMouseMove = 0x00A0u;
 inline constexpr uint32_t kWmNcLButtonDown = 0x00A1u;
 inline constexpr uint32_t kWmNcLButtonUp = 0x00A2u;
+inline constexpr uint32_t kWmNcLButtonDblClk = 0x00A3u;
+inline constexpr uint32_t kWmNcRButtonDown = 0x00A4u;
+inline constexpr uint32_t kWmNcRButtonUp = 0x00A5u;
+inline constexpr uint32_t kWmNcRButtonDblClk = 0x00A6u;
+inline constexpr uint32_t kWmNcMButtonDown = 0x00A7u;
+inline constexpr uint32_t kWmNcMButtonUp = 0x00A8u;
+inline constexpr uint32_t kWmNcMButtonDblClk = 0x00A9u;
 inline constexpr uint32_t kWmNcMouseLeave = 0x02A2u;
 inline constexpr uint32_t kWmPointerUpdate = 0x0245u;
 inline constexpr uint32_t kWmPointerDown = 0x0246u;
 inline constexpr uint32_t kWmPointerUp = 0x0247u;
+inline constexpr uint32_t kWmPointerEnter = 0x0249u;
+inline constexpr uint32_t kWmPointerLeave = 0x024Au;
+inline constexpr uint32_t kWmPointerActivate = 0x024Bu;
+inline constexpr uint32_t kWmPointerCaptureChanged = 0x024Cu;
+inline constexpr uint32_t kWmTouchHitTesting = 0x024Du;
+inline constexpr uint32_t kWmPointerWheel = 0x024Eu;
+inline constexpr uint32_t kWmPointerHWheel = 0x024Fu;
 inline constexpr uint32_t kWmDpiChanged = 0x02E0u;
+
+static_assert(kWmEnable == 0x000Au && kWmShowWindow == 0x0018u);
+static_assert(kWmParentNotify == 0x0210u && kWmCaptureChanged == 0x0215u);
+static_assert(kWmPointerUpdate == 0x0245u && kWmPointerUp == 0x0247u &&
+              kWmPointerEnter == 0x0249u && kWmPointerHWheel == 0x024Fu);
+static_assert(kWmApp == 0x8000u && kWmUser == 0x0400u);
 
 // Get/SetWindowLongPtr indices
 inline constexpr int32_t kGwlpWndProc = -4;
@@ -403,7 +431,7 @@ public:
     // queue WM_CAPTURECHANGED instead of synchronously re-entering Guest code.
     bool release_capture_async() {
         const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
-        if (previous != 0) post_message_hwnd(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        if (previous != 0) post_message_hwnd(previous, kWmCaptureChanged, 0ULL, 0LL);
         return true;
     }
     uint64_t get_capture() const noexcept { return capture_hwnd_.load(std::memory_order_acquire); }

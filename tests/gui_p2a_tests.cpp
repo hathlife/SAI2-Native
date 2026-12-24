@@ -38,6 +38,9 @@ namespace {
 using namespace recomp::gui;
 using namespace recomp::input;
 
+inline constexpr uint32_t kSubclassProbeMessage = kWmApp + 1u;
+inline constexpr uint32_t kCrossThreadPingMessage = kWmApp + 0x10u;
+
 // ============================================================================
 // WP2.1: User32 Nested Creation, Subclassing, 4-Level Queue, Cross-Thread A<->B
 // ============================================================================
@@ -63,7 +66,7 @@ int64_t parent_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
             0, u"P2AChildClass", u"Child", recomp::win32::kWsVisible, 10, 10, 100, 40, hwnd, 0);
         return (g_nested_child_hwnd != 0) ? 0 : -1;
     }
-    if (msg == 0x8001u) {
+if (msg == kSubclassProbeMessage) {
         g_subclass_trace.push_back('O');
         return static_cast<int64_t>(wp + 10ULL);
     }
@@ -71,7 +74,7 @@ int64_t parent_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
 }
 
 int64_t subclass_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-    if (msg == 0x8001u) {
+if (msg == kSubclassProbeMessage) {
         g_subclass_trace.push_back('S');
         return WindowManager::instance().call_window_proc_w(g_orig_parent_proc, hwnd, msg, wp + 5ULL, lp);
     }
@@ -83,7 +86,7 @@ std::atomic<uint64_t> g_hwnd_b{0};
 std::atomic<int> g_ping_handled{0};
 
 int64_t cross_thread_wndproc(uint64_t /*hwnd*/, uint32_t msg, uint64_t wp, int64_t /*lp*/) {
-    if (msg == 0x8010u) {
+if (msg == kCrossThreadPingMessage) {
         g_ping_handled.fetch_add(1, std::memory_order_relaxed);
         return static_cast<int64_t>(wp * 2ULL + 1ULL);
     }
@@ -114,7 +117,7 @@ bool run() {
     // Subclassing + CallWindowProcW
     g_subclass_trace.clear();
     g_orig_parent_proc = static_cast<uint64_t>(wm.set_window_long_ptr_w(hwnd, kGwlpWndProc, static_cast<int64_t>(sub_proc)));
-    const int64_t sub_res = wm.send_message(hwnd, 0x8001u, 7ULL, 0LL);
+    const int64_t sub_res = wm.send_message(hwnd, kSubclassProbeMessage, 7ULL, 0LL);
     ok &= (g_subclass_trace == "SO" && sub_res == 22LL); // (7 + 5) + 10
 
     // Fair-paint budget & WM_MOUSEMOVE coalescing. A pending unfiltered
@@ -158,7 +161,7 @@ bool run() {
         const uint64_t hb = g_hwnd_b.load(std::memory_order_acquire);
         for (uint64_t i = 0; i < 50; ++i) {
             const int64_t expected = static_cast<int64_t>(i * 2ULL + 1ULL);
-            const int64_t actual = wm.send_message(hb, 0x8010u, i, 0);
+            const int64_t actual = wm.send_message(hb, kCrossThreadPingMessage, i, 0);
             if (actual != expected) {
                 std::fprintf(stderr, "[WP2.1-MISMATCH] A->B i=%llu expected=%lld actual=%lld\n",
                              static_cast<unsigned long long>(i),
@@ -181,7 +184,7 @@ bool run() {
         const uint64_t ha = g_hwnd_a.load(std::memory_order_acquire);
         for (uint64_t i = 0; i < 50; ++i) {
             const int64_t expected = static_cast<int64_t>((i + 100ULL) * 2ULL + 1ULL);
-            const int64_t actual = wm.send_message(ha, 0x8010u, i + 100ULL, 0);
+            const int64_t actual = wm.send_message(ha, kCrossThreadPingMessage, i + 100ULL, 0);
             if (actual != expected) {
                 std::fprintf(stderr, "[WP2.1-MISMATCH] B->A i=%llu expected=%lld actual=%lld\n",
                              static_cast<unsigned long long>(i),
@@ -328,7 +331,7 @@ bool test_guest_heap_recycling() {
 std::vector<uint64_t> g_enable_wparams;
 
 int64_t enable_test_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
-    if (msg == 0x000Au /*WM_ENABLE*/) g_enable_wparams.push_back(wp);
+    if (msg == kWmEnable) g_enable_wparams.push_back(wp);
     return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
 }
 
@@ -409,9 +412,9 @@ bool test_queue_synchronized_pointer_button_state() {
         uint32_t vk;
     };
     const ButtonCase cases[] = {
-        {kWmLButtonDown, kWmLButtonUp, kWmLButtonDblClk, 0x00A1u, 0x00A2u, 0x00A3u, 0x01u},
-        {kWmRButtonDown, kWmRButtonUp, 0x0206u, 0x00A4u, 0x00A5u, 0x00A6u, 0x02u},
-        {kWmMButtonDown, kWmMButtonUp, 0x0209u, 0x00A7u, 0x00A8u, 0x00A9u, 0x04u},
+        {kWmLButtonDown, kWmLButtonUp, kWmLButtonDblClk, kWmNcLButtonDown, kWmNcLButtonUp, kWmNcLButtonDblClk, 0x01u},
+        {kWmRButtonDown, kWmRButtonUp, kWmRButtonDblClk, kWmNcRButtonDown, kWmNcRButtonUp, kWmNcRButtonDblClk, 0x02u},
+        {kWmMButtonDown, kWmMButtonUp, kWmMButtonDblClk, kWmNcMButtonDown, kWmNcMButtonUp, kWmNcMButtonDblClk, 0x04u},
     };
     for (const auto& c : cases) {
         // Posting alone must not mutate GetKeyState. Peek without PM_REMOVE
@@ -442,10 +445,10 @@ bool test_queue_synchronized_pointer_button_state() {
     // synchronize the bit for callers that construct/inspect a WinMsg64 directly.
     WinMsg64 direct{};
     direct.hwnd = hwnd;
-    direct.message = 0x0204u; // WM_RBUTTONDOWN
+    direct.message = kWmRButtonDown; // WM_RBUTTONDOWN
     wm.dispatch_message(direct);
     const bool direct_down = down(0x02u);
-    direct.message = 0x00A5u; // WM_NCRBUTTONUP
+    direct.message = kWmNcRButtonUp; // WM_NCRBUTTONUP
     wm.dispatch_message(direct);
     const bool direct_up = !down(0x02u);
     ok &= direct_down && direct_up;
@@ -916,7 +919,7 @@ int64_t inset_client_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t l
         g_size_capture.cy = static_cast<int32_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
         ++g_size_capture.count;
     }
-    if (msg == 0x0210u /*WM_PARENTNOTIFY*/) {
+    if (msg == kWmParentNotify) {
         g_parent_notify.parent = hwnd;
         g_parent_notify.child = static_cast<uint64_t>(lp);
         g_parent_notify.event = static_cast<uint32_t>(wp & 0xFFFFu);

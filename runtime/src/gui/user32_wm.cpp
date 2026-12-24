@@ -228,8 +228,8 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
             if (pit != windows_.end() && pit->second) parent_proc = pit->second->wndproc_rip;
         }
         if (parent_proc != 0) {
-            const uint64_t wp = 0x0001u /*WM_CREATE*/ | ((hmenu & 0xFFFFu) << 16);
-            call_window_proc_w(parent_proc, parent_hwnd, 0x0210u /*WM_PARENTNOTIFY*/, wp,
+            const uint64_t wp = kWmCreate | ((hmenu & 0xFFFFu) << 16);
+            call_window_proc_w(parent_proc, parent_hwnd, kWmParentNotify, wp,
                                static_cast<int64_t>(hwnd));
         }
     }
@@ -296,8 +296,8 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
             if (pit != windows_.end() && pit->second) parent_proc = pit->second->wndproc_rip;
         }
         if (parent_proc != 0) {
-            const uint64_t wp = 0x0002u /*WM_DESTROY*/ | ((child_id & 0xFFFFu) << 16);
-            call_window_proc_w(parent_proc, parent_hwnd, 0x0210u /*WM_PARENTNOTIFY*/, wp,
+            const uint64_t wp = kWmDestroy | ((child_id & 0xFFFFu) << 16);
+            call_window_proc_w(parent_proc, parent_hwnd, kWmParentNotify, wp,
                                static_cast<int64_t>(hwnd));
         }
     }
@@ -456,7 +456,7 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         }
     }
     if (was_visible != now_visible) {
-        send_message(hwnd, 0x0018u /*WM_SHOWWINDOW*/, now_visible ? 1ULL : 0ULL, 0LL);
+        send_message(hwnd, kWmShowWindow, now_visible ? 1ULL : 0ULL, 0LL);
     }
     if (relocate) {
         move_window(hwnd, target_x, target_y, target_w, target_h, true);
@@ -509,8 +509,8 @@ bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
         // EnableWindow reports whether the window was previously *disabled*.
         // Disabling a parent notifies only that HWND; child input is suppressed
         // implicitly by the WS_CHILD ancestry check in hit testing.
-        send_message(hwnd, 0x000Au /*WM_ENABLE*/, enable ? 1ULL : 0ULL, 0LL);
-        if (cancelled_capture != 0) send_message(cancelled_capture, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        send_message(hwnd, kWmEnable, enable ? 1ULL : 0ULL, 0LL);
+        if (cancelled_capture != 0) send_message(cancelled_capture, kWmCaptureChanged, 0ULL, 0LL);
         notify_compositor_unlocked();
     }
     return !previously_enabled;
@@ -1819,37 +1819,37 @@ void WindowManager::sync_pointer_button_key_state(uint32_t msg) noexcept {
     uint32_t vk = 0;
     bool down = false;
     switch (msg) {
-    case 0x0201u: // WM_LBUTTONDOWN
-    case 0x0203u: // WM_LBUTTONDBLCLK
-    case 0x00A1u: // WM_NCLBUTTONDOWN
-    case 0x00A3u: // WM_NCLBUTTONDBLCLK
+    case kWmLButtonDown:
+    case kWmLButtonDblClk:
+    case kWmNcLButtonDown:
+    case kWmNcLButtonDblClk:
         vk = 0x01u; // VK_LBUTTON
         down = true;
         break;
-    case 0x0202u: // WM_LBUTTONUP
-    case 0x00A2u: // WM_NCLBUTTONUP
+    case kWmLButtonUp:
+    case kWmNcLButtonUp:
         vk = 0x01u;
         break;
-    case 0x0204u: // WM_RBUTTONDOWN
-    case 0x0206u: // WM_RBUTTONDBLCLK
-    case 0x00A4u: // WM_NCRBUTTONDOWN
-    case 0x00A6u: // WM_NCRBUTTONDBLCLK
+    case kWmRButtonDown:
+    case kWmRButtonDblClk:
+    case kWmNcRButtonDown:
+    case kWmNcRButtonDblClk:
         vk = 0x02u; // VK_RBUTTON
         down = true;
         break;
-    case 0x0205u: // WM_RBUTTONUP
-    case 0x00A5u: // WM_NCRBUTTONUP
+    case kWmRButtonUp:
+    case kWmNcRButtonUp:
         vk = 0x02u;
         break;
-    case 0x0207u: // WM_MBUTTONDOWN
-    case 0x0209u: // WM_MBUTTONDBLCLK
-    case 0x00A7u: // WM_NCMBUTTONDOWN
-    case 0x00A9u: // WM_NCMBUTTONDBLCLK
+    case kWmMButtonDown:
+    case kWmMButtonDblClk:
+    case kWmNcMButtonDown:
+    case kWmNcMButtonDblClk:
         vk = 0x04u; // VK_MBUTTON
         down = true;
         break;
-    case 0x0208u: // WM_MBUTTONUP
-    case 0x00A8u: // WM_NCMBUTTONUP
+    case kWmMButtonUp:
+    case kWmNcMButtonUp:
         vk = 0x04u;
         break;
     default:
@@ -1913,7 +1913,7 @@ uint64_t WindowManager::set_capture(uint64_t hwnd) {
     if (previous != 0 && previous != hwnd) {
         // Win32 notifies the window losing capture synchronously; SAI's custom
         // controls use this to finish their pressed gesture state.
-        send_message(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL,
+        send_message(previous, kWmCaptureChanged, 0ULL,
                      static_cast<int64_t>(hwnd));
     }
     return previous;
@@ -1922,7 +1922,7 @@ uint64_t WindowManager::set_capture(uint64_t hwnd) {
 bool WindowManager::release_capture() {
     const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
     if (previous != 0) {
-        send_message(previous, 0x0215u /*WM_CAPTURECHANGED*/, 0ULL, 0LL);
+        send_message(previous, kWmCaptureChanged, 0ULL, 0LL);
     }
     return true;
 }

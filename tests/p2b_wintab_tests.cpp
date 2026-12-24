@@ -397,7 +397,7 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
     auto fetch_legacy_mouse = [&](WinMsg64& out_msg) -> bool {
         while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
-            if (tmp.message < 0x0245u || tmp.message > 0x024Fu) {
+            if (tmp.message < kWmPointerUpdate || tmp.message > kWmPointerHWheel) {
                 out_msg = tmp;
                 return true;
             }
@@ -697,7 +697,7 @@ bool test_stylus_cancel_recovery_and_ring_priority() {
     bool saw_up = false, saw_capture_changed = false;
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
         if (tmp.message == kWmLButtonUp) saw_up = true;
-        if (tmp.message == 0x0215u && !saw_capture_changed) saw_capture_changed = saw_up;
+        if (tmp.message == kWmCaptureChanged && !saw_capture_changed) saw_capture_changed = saw_up;
     }
     if (!saw_up || !saw_capture_changed || wm.get_capture() != 0 || dispatcher.has_pressed_pointer()) {
         std::fprintf(stderr, "[WP2.6-E] FAIL: cancel did not release capture/pressed pointer\n");
@@ -820,7 +820,7 @@ bool test_menu_capture_not_preempted_by_fresh_down() {
     }
     bool saw_capture_changed = false;
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
-        if (tmp.message == 0x0215u) saw_capture_changed = true;
+        if (tmp.message == kWmCaptureChanged) saw_capture_changed = true;
     }
     if (saw_capture_changed) {
         std::fprintf(stderr, "[WP2.6-F] FAIL: dropdown tap queued WM_CAPTURECHANGED\n");
@@ -918,7 +918,7 @@ bool test_windows_ink_default_pointer_pen_channel() {
     // Ink. The first following event cancels that one legacy fallback press;
     // it must never continue as a second held mouse-move stream.
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {
-        if (tmp.message != kWmLButtonUp && tmp.message != 0x0215u) {
+        if (tmp.message != kWmLButtonUp && tmp.message != kWmCaptureChanged) {
             std::fprintf(stderr, "[WP2.6-G] FAIL: history replay/legacy mouse duplicated pen MOVE (msg=0x%x)\n",
                          tmp.message);
             return false;
@@ -1025,7 +1025,7 @@ bool test_palm_grip_touch_rollback_before_pen() {
     WinMsg64 msg{};
     auto next_nonpointer = [&]() -> bool {
         while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
-            if (msg.message < 0x0245u || msg.message > 0x024Fu) return true;
+            if (msg.message < kWmPointerUpdate || msg.message > kWmPointerHWheel) return true;
         }
         return false;
     };
@@ -1065,7 +1065,7 @@ bool test_palm_grip_touch_rollback_before_pen() {
     while (next_nonpointer()) {
         if (msg.message == kWmLButtonUp && msg.wParam == 0ULL &&
             msg.lParam == ((110LL << 16) | 120LL)) got_palm_up = true;
-        if (msg.message == 0x0215u) got_capture_changed = true;
+        if (msg.message == kWmCaptureChanged) got_capture_changed = true;
         if (msg.message == kWmLButtonDown) {
             std::fprintf(stderr, "[WP2.6-H] FAIL: pen hover emitted a held mouse DOWN over palm\n");
             return false;
@@ -1737,7 +1737,7 @@ bool test_wintab_eraser_skips_windows_pointer() {
     bool saw_pointer = false;
     bool saw_legacy_mouse = false;
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
-        if (msg.message >= 0x0245u && msg.message <= 0x024Fu) saw_pointer = true;
+        if (msg.message >= kWmPointerUpdate && msg.message <= kWmPointerHWheel) saw_pointer = true;
         if (msg.message == kWmMouseMove || msg.message == kWmLButtonDown ||
             msg.message == kWmLButtonUp) {
             saw_legacy_mouse = true;
@@ -1864,7 +1864,7 @@ bool test_wintab_eraser_requires_applied_override() {
     dispatcher.dispatch(eraser);
     bool saw_pointer = false;
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
-        if (msg.message >= 0x0245u && msg.message <= 0x024Fu) saw_pointer = true;
+        if (msg.message >= kWmPointerUpdate && msg.message <= kWmPointerHWheel) saw_pointer = true;
     }
     std::vector<uint8_t> raw(64u * 4u, 0);
     const uint32_t packets = wt.wt_packets_get(hctx, 4, raw.data());

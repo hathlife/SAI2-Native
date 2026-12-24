@@ -43,8 +43,6 @@ enum : uint32_t {
     kPenMaskTiltX = 0x00000004u,
     kPenMaskTiltY = 0x00000008u,
 };
-inline constexpr uint32_t kWmPointerEnter = 0x0249u;
-inline constexpr uint32_t kWmPointerLeave = 0x024Au;
 inline constexpr uint32_t kMiWpSignature = 0xFF515700u;
 inline constexpr uint32_t kPointerPressureMax = 1024u;
 inline constexpr uint64_t kFakePenDevice = 0x50454E0000000001ULL;
@@ -253,7 +251,7 @@ public:
                 info.historyCount = 1;
                 PointerPenInfoData pen{};
                 pen.pointerInfo = info;
-                result = post_snapshot_locked(range_hwnd_, info.pointerId, kWmPointerLeave,
+    result = post_snapshot_locked(range_hwnd_, info.pointerId, recomp::gui::kWmPointerLeave,
                                               pkt.time_ms, pen);
                 in_range_ = false;
                 range_hwnd_ = 0;
@@ -450,7 +448,7 @@ private:
         PointerPenInfoData pen = build_pen_locked(pkt, pointer_id, frame, target, new_x, new_y,
                                                   time_ms, pressure, contact, tip_button, flags,
                                                   change);
-        uint32_t message = (flags & kPointerFlagNew) ? kWmPointerEnter
+    uint32_t message = (flags & kPointerFlagNew) ? recomp::gui::kWmPointerEnter
                                                      : recomp::gui::kWmPointerUpdate;
         if (flags & kPointerFlagDown) message = recomp::gui::kWmPointerDown;
         else if (flags & kPointerFlagUp) message = recomp::gui::kWmPointerUp;
