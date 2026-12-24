@@ -48,4 +48,4 @@
 
 ## 4. User-Supplied Proprietary Binaries
 
-Target Windows applications (e.g., `sai2.exe`, user-supplied plugins or localized `userenv.dll`) remain strictly user-supplied local inputs. They are **never committed** to this repository and are excluded from source distribution.
+Target Windows applications (e.g., `sai2.exe`, user-supplied plugins or localized `userenv.dll`) remain strictly user-supplied local inputs. They are **never committed** to this repository and are excluded from source distribution. CI may download the official public alpha ZIP into the ephemeral, Git-ignored `private/payload` directory solely to build a non-redistributable debug artifact; no vendor binary is committed or published by the repository.

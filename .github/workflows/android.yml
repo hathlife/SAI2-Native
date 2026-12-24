@@ -1,8 +1,9 @@
 name: SAI2 Android
 
-# Always compile the ARM64 runtime and test executables from source.
-# A lifted APK is built only when the repository provides a private payload
-# release. The target executable is user-supplied and is never committed.
+# Compile the ARM64 runtime and test executables, then fetch the pinned official
+# vendor alpha ZIP, lift its PE and build a debug APK. The downloaded binary is
+# stored only in private/ and is never committed. Keep uploaded artifacts
+# private and comply with the vendor's terms when operating this workflow.
 
 on:
   workflow_dispatch:
@@ -47,6 +48,9 @@ env:
   NDK_VERSION: 28.2.13676358
   PYTHON_VERSION: '3.11'
   CAPSTONE_VERSION: 5.0.9
+  SAI2_VENDOR_ZIP_URL: https://www.systemax.jp/bin/sai2-Alpha-20261221-64bit-ja.zip
+  SAI2_VENDOR_ZIP_SHA256: b26a0da225a632d500b9ac623980d111514079759b4337c3e5899d43c87f8898
+  SAI2_VENDOR_PE_SHA256: 41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109
 
 jobs:
   build:
@@ -109,44 +113,38 @@ jobs:
           test -f build/ci-runtime-arm64/librecomp_runtime_core.so
           test -x build/ci-runtime-arm64/p2b_wintab_tests
 
-      # Optional private payload contract for workflow_dispatch/full CI:
-      #   vars.SAI2_PAYLOAD_REPO = owner/private-repo
-      #   vars.SAI2_PAYLOAD_TAG  = release tag containing sai2-payload.tar.gz
-      #   secrets.SAI2_PAYLOAD_TOKEN = token allowed to read that release
-      # The archive root must contain sai2.exe and may also contain sai2.ini,
-      # sai2-cn.ini, sai2-ja.ini and init/. It is extracted only under private/.
-      - name: Fetch private SAI2 payload (optional)
+      # Public vendor alpha ZIP. Pin both hashes; never commit private/payload.
+      - name: Fetch official SAI2 Alpha payload
         id: payload
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.SAI2_PAYLOAD_TOKEN }}
-          PAYLOAD_REPO: ${{ vars.SAI2_PAYLOAD_REPO }}
-          PAYLOAD_TAG: ${{ vars.SAI2_PAYLOAD_TAG }}
         run: |
-          if [ -z "$PAYLOAD_REPO" ] || [ -z "$PAYLOAD_TAG" ] || [ -z "$GH_TOKEN" ]; then
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Private SAI2 payload not configured::Compiled runtime and tests only. Set SAI2_PAYLOAD_REPO/SAI2_PAYLOAD_TAG vars and SAI2_PAYLOAD_TOKEN secret to build the lifted APK."
-            exit 0
-          fi
           mkdir -p private/payload
-          gh release download "$PAYLOAD_TAG" --repo "$PAYLOAD_REPO" \
-            --pattern 'sai2-payload.tar.gz' --dir private/payload --clobber
-          tar -xzf private/payload/sai2-payload.tar.gz -C private/payload
-          PE="$(find "$GITHUB_WORKSPACE/private/payload" -maxdepth 1 -type f -iname 'sai2*.exe' -print -quit)"
-          if [ -z "$PE" ]; then
-            echo "sai2-payload.tar.gz did not contain a top-level sai2*.exe" >&2
-            exit 1
-          fi
+          ZIP="private/payload/sai2-Alpha-20261221-64bit-ja.zip"
+          curl --fail --location --retry 3 --output "$ZIP" "$SAI2_VENDOR_ZIP_URL"
+          echo "${SAI2_VENDOR_ZIP_SHA256}  ${ZIP}" | sha256sum -c -
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+          archive = Path("private/payload/sai2-Alpha-20261221-64bit-ja.zip")
+          out = (Path("private/payload/extracted")).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              for info in zf.infolist():
+                  target = (out / info.filename).resolve()
+                  if out != target and out not in target.parents:
+                      raise SystemExit(f"unsafe ZIP path: {info.filename}")
+              zf.extractall(out)
+          PY
+          PE="$GITHUB_WORKSPACE/private/payload/extracted/sai2.exe"
+          test -f "$PE"
+          echo "${SAI2_VENDOR_PE_SHA256}  ${PE}" | sha256sum -c -
           echo "pe=$PE" >> "$GITHUB_OUTPUT"
-          echo "dir=$GITHUB_WORKSPACE/private/payload" >> "$GITHUB_OUTPUT"
-          echo "available=true" >> "$GITHUB_OUTPUT"
-          echo "Using private target PE: $PE"
+          echo "dir=$GITHUB_WORKSPACE/private/payload/extracted" >> "$GITHUB_OUTPUT"
+          echo "Using pinned official SAI2 Alpha PE: $PE"
           sha256sum "$PE"
 
       # CMake configure invokes tools/lifter_x64.py for RECOMP_EXTRA_PE_MODULES.
       # The generated C++ stays in build/ci-apk-arm64/gen_sai2 and is never committed.
       - name: Configure lifted ARM64 APK module
-        if: steps.payload.outputs.available == 'true'
         shell: bash
         run: |
           PE="${{ steps.payload.outputs.pe }}"
@@ -166,7 +164,6 @@ jobs:
           test -f build/ci-apk-arm64/gen_sai2/dispatch_table.cpp
 
       - name: Stage JNI libraries and SAI2 assets
-        if: steps.payload.outputs.available == 'true'
         shell: bash
         run: |
           JNI_DIR="$GITHUB_WORKSPACE/build/ci-jniLibs/arm64-v8a"
@@ -185,7 +182,6 @@ jobs:
           ls -lh "$JNI_DIR" "$ASSET_DIR"
 
       - name: Assemble debug APK
-        if: steps.payload.outputs.available == 'true'
         shell: bash
         run: |
           gradle --no-daemon -p android :app:assembleDebug \
@@ -199,7 +195,6 @@ jobs:
           sha256sum "$APK" | tee build/ci-apk-arm64/app-debug.apk.sha256
 
       - name: Upload debug APK
-        if: steps.payload.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sai2-native-debug-${{ github.sha }}

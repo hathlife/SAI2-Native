@@ -212,21 +212,16 @@ Then add `wine_version|$PWD/build/wine_version/version.dll|$PWD/build/wine_versi
 
 ## 7. GitHub Actions workflow
 
-[`.github/workflows/android.yml`](../.github/workflows/android.yml) is the SAI2 workflow. On matching pushes and pull requests it:
+[`.github/workflows/android.yml`](../.github/workflows/android.yml) is the SAI2 workflow. It always compiles the source-only ARM64 runtime and tests first; it then downloads the pinned official vendor alpha ZIP, verifies both hashes, lifts the PE through CMake, and builds/uploads the debug APK artifact.
 
-1. checks out recursively and installs Python 3.11, `capstone==5.0.9`, JDK 17, Gradle 8.13, Android platform/build-tools 36, and NDK 28.2.13676358;
-2. compiles `recomp_runtime_core` and the ARM64 test executables in `build/ci-runtime-arm64` without needing any SAI2 binary;
-3. if optional private payload configuration exists, downloads `sai2-payload.tar.gz`, configures `RECOMP_EXTRA_PE_MODULES=sai2|<exe>`, runs the Python lifter via CMake, builds `recomp_sai2`, stages JNI/assets, runs Gradle, and uploads `sai2-native-debug-<sha>`.
+Pinned payload for this revision:
 
-To enable the full APK path in your repository (or fork), configure:
+- URL: `https://www.systemax.jp/bin/sai2-Alpha-20261221-64bit-ja.zip` (HTTP 200, 3,543,750 bytes when validated on 2026-12-24).
+- ZIP SHA-256: `b26a0da225a632d500b9ac623980d111514079759b4337c3e5899d43c87f8898`.
+- Extracted `sai2.exe`: 5,271,040 bytes, SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`, timestamp `0x6b28887b`, SizeOfImage `0x536000`, ProductVersion `2026.12.21`.
+- The workflow stores the download only in `private/payload` (Git-ignored), never commits it, and uploads only the APK/sha256 as a short-lived Actions artifact (`sai2-native-debug-<sha>`).
 
-| Kind | Name | Value |
-|---|---|---|
-| Repository variable | `SAI2_PAYLOAD_REPO` | owner/private-repo containing the payload release |
-| Repository variable | `SAI2_PAYLOAD_TAG` | release/tag containing `sai2-payload.tar.gz` |
-| Repository secret | `SAI2_PAYLOAD_TOKEN` | token allowed to read that private release |
-
-The asset `sai2-payload.tar.gz` must extract `sai2.exe` (or one top-level `sai2*.exe`) and may include `sai2.ini`, `sai2-cn.ini`, `sai2-ja.ini`, and `init/` at the same root. The workflow only reads it into the ephemeral `private/payload` directory. Without those settings the job succeeds as a source-only runtime/test compile and prints a notice; it does not secretly download a proprietary binary. Fork pull requests do not receive repository secrets and therefore stay on that source-only path. GitHub-hosted runners compile the ARM64 test executables but cannot execute them; run them on an Android device as below.
+The download is public and needs no repository secret. Availability is controlled by the vendor; if the URL or bytes change, update all three pins and the matching `apps/sai2/profiles/sai2_<timestamp>.json` together. Run this workflow only in a private/controlled repository or fork where the Actions artifact visibility and vendor terms permit it; do not redistribute the APK as a public release. GitHub-hosted runners compile but do not execute the ARM64 test binaries; hardware validation remains a device step.
 
 ## 8. On-device checks
 

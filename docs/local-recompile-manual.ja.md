@@ -166,19 +166,18 @@ python tools/build_wine_pe.py --wine-src /path/to/pinned/wine-12.0-rc3 \
 
 引用符付き `RECOMP_EXTRA_PE_MODULES` に `wine_version|$PWD/build/wine_version/version.dll|$PWD/build/wine_version/version.meta.json` を `sai2|$PE` と共に追加します。Windows の `p0-workflow.ps1 -Action build-debug-apk` は現在メイン `sai2` のみをビルドするので、追加モジュールは直接 CMake を使ってください。`tools/build_wine_pe.py` の明示 recipe は現在 `version` のみです。通常の HLE ベース SAI2 runtime に Wine ツールチェーンは不要です。
 
-## 7. GitHub Actions
+## 7. GitHub Actions ワークフロー
 
-[`.github/workflows/android.yml`](../.github/workflows/android.yml) は SAI2 用です。該当 push/PR で Python 3.11、`capstone==5.0.9`、JDK 17、Gradle 8.13、Android SDK 36、NDK 28.2.13676358 を用意し、最初に SAI2 ファイルなしで `build/ci-runtime-arm64` の runtime/tests をコンパイルします。任意の専有 payload が設定されていれば `sai2-payload.tar.gz` を取得して CMake→lifter→Ninja→Gradle を実行し APK を artifact upload します。
+[`.github/workflows/android.yml`](../.github/workflows/android.yml) は SAI2 用です。まず専有ファイル不要の ARM64 runtime/tests を常時コンパイルし、その後、固定した公式 Alpha ZIP を取得して ZIP と PE の両 SHA-256 を検証し、CMake 経由の Python lifter で PE を lift し、debug APK artifact をアップロードします。
 
-完全な APK を有効にする設定：
+今回の固定値:
 
-| 種別 | 名前 | 値 |
-|---|---|---|
-| Repository variable | `SAI2_PAYLOAD_REPO` | payload release を持つ私有 repo |
-| Repository variable | `SAI2_PAYLOAD_TAG` | `sai2-payload.tar.gz` を含む tag |
-| Repository secret | `SAI2_PAYLOAD_TOKEN` | その release を読める token |
+- URL: `https://www.systemax.jp/bin/sai2-Alpha-20261221-64bit-ja.zip`（2026-12-24 検証時 HTTP 200、3,543,750 bytes）。
+- ZIP SHA-256: `b26a0da225a632d500b9ac623980d111514079759b4337c3e5899d43c87f8898`。
+- 展開した `sai2.exe`: 5,271,040 bytes、SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`、timestamp `0x6b28887b`、SizeOfImage `0x536000`、ProductVersion `2026.12.21`。
+- ダウンロードは Git 対象外の `private/payload` のみ。バイナリはコミットせず、短寿命 Actions artifact `sai2-native-debug-<sha>` に APK と sha256 のみ保存します。
 
-tar.gz のルートに `sai2.exe` またはトップレベルの `sai2*.exe` が必要で、`sai2.ini`、`sai2-cn.ini`、`sai2-ja.ini`、`init/` を同根に置けます。workflow は一時ディレクトリのみに展開し、未設定なら source-only 成功＋notice で終わり、勝手に専有ファイルを取りません。fork PR には secret が渡されません。Ubuntu runner は ARM64 テストをコンパイルできますが実行はできないため、実機検証は Android で行います。
+公開 URL なので secret は不要です。URL と内容はベンダー管理であり、変わった場合は3つの pin と対応する `apps/sai2/profiles/sai2_<timestamp>.json` を同時更新してください。Actions artifact の可視性を管理でき、ベンダー規約に従える非公開 repo/fork でのみ実行し、公開 release として APK を再配布しないでください。Ubuntu runner は ARM64 tests をコンパイルできますが実機実行はしないため、ハードウェア検証は Android 上で行います。
 
 ## 8. 実機確認
 

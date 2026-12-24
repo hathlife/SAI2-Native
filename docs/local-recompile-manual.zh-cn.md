@@ -212,21 +212,16 @@ python tools/build_wine_pe.py \
 
 ## 7. GitHub Actions 工作流
 
-[`.github/workflows/android.yml`](../.github/workflows/android.yml) 是 SAI2 工作流。匹配的 push/PR 会：
+[`.github/workflows/android.yml`](../.github/workflows/android.yml) 是 SAI2 工作流。它始终先编译不依赖私有文件的 ARM64 runtime 与测试，然后下载锁定的官方 Alpha ZIP、校验 ZIP 与 PE 双重哈希、由 CMake 调 Python lifter，最后构建并上传 debug APK artifact。
 
-1. 递归 checkout，安装 Python 3.11、`capstone==5.0.9`、JDK 17、Gradle 8.13、Android platform/build-tools 36、NDK 28.2.13676358；
-2. 在 `build/ci-runtime-arm64` 中不需要任何 SAI2 二进制就能编译 `recomp_runtime_core` 与 ARM64 测试可执行文件；
-3. 若配置了可选私有 payload，则下载 `sai2-payload.tar.gz`，配置 `RECOMP_EXTRA_PE_MODULES=sai2|<exe>`，由 CMake 调 Python lifter、编译 `recomp_sai2`、暂存 JNI/assets、运行 Gradle，并上传 `sai2-native-debug-<sha>`。
+本修订锁定的载荷：
 
-要在自己的仓库/fork 启用完整 APK：
+- URL：`https://www.systemax.jp/bin/sai2-Alpha-20261221-64bit-ja.zip`（2026-12-24 实测 HTTP 200，3,543,750 字节）。
+- ZIP SHA-256：`b26a0da225a632d500b9ac623980d111514079759b4337c3e5899d43c87f8898`。
+- 解出的 `sai2.exe`：5,271,040 字节，SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`，timestamp `0x6b28887b`，SizeOfImage `0x536000`，ProductVersion `2026.12.21`。
+- 下载只放在被 Git 忽略的 `private/payload`；不提交二进制，只上传短期 Actions artifact `sai2-native-debug-<sha>`（APK 与 sha256）。
 
-| 类型 | 名称 | 值 |
-|---|---|---|
-| Repository variable | `SAI2_PAYLOAD_REPO` | 存有 payload release 的私有仓库 `owner/repo` |
-| Repository variable | `SAI2_PAYLOAD_TAG` | 包含 `sai2-payload.tar.gz` 的 release/tag |
-| Repository secret | `SAI2_PAYLOAD_TOKEN` | 可读该私有 release 的 token |
-
-`sai2-payload.tar.gz` 解包后必须在根层包含 `sai2.exe`（或一个 `sai2*.exe`），可带 `sai2.ini`、`sai2-cn.ini`、`sai2-ja.ini`、`init/`。工作流只把它读到临时 `private/payload`。未配置时任务仍会成功完成源码级 runtime/测试编译并打印 notice；不会私自下载专有二进制。来自 fork 的 PR 不会得到仓库 secret，因此只走源码编译路径。GitHub-hosted runner 能编译 ARM64 测试，但不能执行它们；请在 Android 设备上测试。
+该下载公开、不需要仓库 secret。URL 可用性由厂商控制；若 URL 或内容变化，必须同时更新三处 pin 与对应的 `apps/sai2/profiles/sai2_<timestamp>.json`。请只在能控制 Actions artifact 可见性的私有仓库或 fork 中运行，并遵守厂商条款；不要把 APK 作为公开发行版再分发。Ubuntu runner 只能编译 ARM64 测试，真实设备验证仍需人工执行。
 
 ## 8. 设备端检查
 

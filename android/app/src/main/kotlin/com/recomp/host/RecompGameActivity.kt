@@ -591,11 +591,13 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 extractBundledAssetsIfPresent(childAsset, File(destDir, name))
             } else {
                 val outFile = File(destDir, name)
-                // Build-specific profiles are read-only bundled JSON. Refresh
-                // them on every launch so a corrected profile actually updates
-                // an existing sandbox (legacy extraction only filled missing files).
-                val refreshBundledProfile = childAsset.contains("/profiles/")
-                if (!outFile.isFile || outFile.length() == 0L || refreshBundledProfile) {
+                // Profiles and the bundled target PE are read-only build inputs.
+                // Refresh them on every launch so a corrected profile or a new
+                // bundled Alpha build actually updates an existing sandbox;
+                // user-editable init assets keep the create-if-missing policy.
+                val refreshBundledInput =
+                    childAsset.contains("/profiles/") || name.endsWith(".exe", ignoreCase = true)
+                if (!outFile.isFile || outFile.length() == 0L || refreshBundledInput) {
                     try {
                         assets.open(childAsset).use { inp ->
                             outFile.outputStream().use { out -> inp.copyTo(out) }

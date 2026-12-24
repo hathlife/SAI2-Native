@@ -177,17 +177,16 @@ python tools/build_wine_pe.py --wine-src /path/to/pinned/wine-12.0-rc3 \
 
 ## 7. GitHub Actions
 
-[`.github/workflows/android.yml`](../.github/workflows/android.yml) — workflow SAI2. На подходящих push/PR он устанавливает Python 3.11 + `capstone==5.0.9`, JDK17, Gradle8.13, Android SDK36, NDK28.2.13676358 и всегда собирает runtime/тесты в `build/ci-runtime-arm64` без SAI2-бинарника. При наличии приватного payload он скачивает `sai2-payload.tar.gz`, конфигурирует CMake с `RECOMP_EXTRA_PE_MODULES=sai2|<exe>`, выполняет Python lifter → Ninja/Gradle и загружает APK artifact.
+[`.github/workflows/android.yml`](../.github/workflows/android.yml) — workflow SAI2. Сначала он всегда собирает ARM64 runtime и тесты без проприетарных входов, затем скачивает закреплённый официальный Alpha ZIP, проверяет SHA-256 как ZIP, так и PE, запускает Python lifter через CMake и загружает debug APK artifact.
 
-Для включения полной сборки задайте:
+Закреплённые значения этой ревизии:
 
-| Тип | Имя | Значение |
-|---|---|---|
-| Repository variable | `SAI2_PAYLOAD_REPO` | приватный repo с payload release |
-| Repository variable | `SAI2_PAYLOAD_TAG` | tag с `sai2-payload.tar.gz` |
-| Repository secret | `SAI2_PAYLOAD_TOKEN` | token с доступом к release |
+- URL: `https://www.systemax.jp/bin/sai2-Alpha-20261221-64bit-ja.zip` (при проверке 2026-12-24 HTTP 200, 3,543,750 байт).
+- ZIP SHA-256: `b26a0da225a632d500b9ac623980d111514079759b4337c3e5899d43c87f8898`.
+- Извлечённый `sai2.exe`: 5,271,040 байт, SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`, timestamp `0x6b28887b`, SizeOfImage `0x536000`, ProductVersion `2026.12.21`.
+- Загрузка хранится только в игнорируемом Git `private/payload`; бинарник не коммитится, а artifact `sai2-native-debug-<sha>` содержит только APK/sha256 и имеет короткий срок хранения.
 
-Архив должен содержать в корне `sai2.exe` или один `sai2*.exe`, опционально `sai2.ini`, `sai2-cn.ini`, `sai2-ja.ini`, `init/`. Workflow распаковывает его только во временный `private/payload`. Без настроек задача успешно компилирует только runtime/тесты и выводит notice; проприетарный файл автоматически не скачивается. PR из форков не получают secret. Ubuntu runner компилирует ARM64 тесты, но не исполняет их — проверяйте на устройстве.
+URL публичный и не требует secret. Доступность контролирует поставщик; при изменении URL или байтов одновременно обновите три pin и соответствующий `apps/sai2/profiles/sai2_<timestamp>.json`. Запускайте только в закрытом/контролируемом repo или fork с допустимыми правилами видимости artifacts и соблюдая условия поставщика; не распространяйте APK как публичный release. Ubuntu runner компилирует ARM64 tests, но не исполняет их; проверка на оборудовании остаётся ручной на Android.
 
 ## 8. Проверка на устройстве
 
