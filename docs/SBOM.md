@@ -4,7 +4,7 @@
 - **Last Updated**: 2026-12-24 (runtime/app boundary migration and HRESULT consolidation; no dependency or license change)
 - **Related ADRs**: `docs/adr/WP0.3-decisions.md`, `docs/adr/WP4.6-p4-decisions-and-release-checklist.md`
 
-**Revision note (2026-12-24):** SAI2-specific runtime sources moved to `apps/sai2/`, the application boundary was made explicit, and Win32 HRESULT constants were centralized. These are source-organization changes only: no new third-party component, license obligation, or linkage was introduced. The component inventory and compliance obligations below remain unchanged.
+**Revision note (2026-12-24):** SAI2-specific runtime sources moved to `apps/sai2/`, the application boundary was made explicit, and common Win32 HRESULT/window-style constants were centralized. These are source-organization changes only: no new third-party component, license obligation, or linkage was introduced. The component inventory and compliance obligations below remain unchanged.
 
 ---
 

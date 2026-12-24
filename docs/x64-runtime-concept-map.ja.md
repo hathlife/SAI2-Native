@@ -63,6 +63,7 @@
 | アプリケーション適応とプラットフォームサービス境界 | 旧側には独立したアプリ層がなく、RA3 固有処理は旧 runtime 内に直接あります | `runtime/include/application_runtime.hpp` が共通契約を定義し、`apps/sai2/application_runtime.cpp` が Win32 HLE 登録／テレメトリ、profile/LPK 設定、入力方針を実装 | **新側のみ**。共通呼び出し元は契約だけに依存し、SAI2 固有パスを `runtime/` に戻してはいけません。 |
 | SAI2 専用 HLE、ウィンドウ方針、PE profile | 旧側に対応する SAI2/SFL 層はありません | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **対象アプリ層**。Win32 IAT 登録と SAI2/SFL ウィンドウ方針は app 側に置き、JSON レイアウトは PE フィンガープリント付きで読み込み時に検証します。 |
 | 共通 Win32 HRESULT 語彙 | 旧側の各モジュールは `0x8007xxxx` を直接記述するかファイル内局所定数を使用 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`／`S_*` 定数、`hresult_from_win32()`、`hresult_to_guest_rax()` | **runtime 共通語彙**。稼働中の HLE は共通型を使用し、D3D/DSound 固有の施設コード、ビットフラグ、LastError の小整数は分離したままです。 |
+| 共通 Win32 ウィンドウスタイル語彙 | 旧側はウィンドウ style をリテラルまたは局所値で表現 | `runtime/include/win32_window_styles.hpp`：unsigned typed の `kWs*`／`kWsEx*` 定数と組合せマスク | **共有 ABI 定数**。ウィンドウマネージャ、SAI2 HLE、テストで共用し、`WS_EX_NOPARENTNOTIFY=0x4` と `WS_EX_DLGMODALFRAME=0x1` を区別します。SFL 専用 style ビットとメニュー等のフラグは別管理です。 |
 
 ### 2.5 サードパーティ依存の境界
 
@@ -87,6 +88,7 @@
 | `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` のバインド／ディスパッチ思想。具体的 API の RA3 対応物なし | SAI2 専用。`k32_*`／`u32_*` は意図した層分け。 |
 | `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧側には独立したアプリ層も PE フィンガープリント profile もありません | SAI2 専用 HLE、ウィンドウ方針、profile/LPK、入力方針を共通境界から注入し、汎用 runtime は SAI2 アプリ用ヘッダーを include しません。 |
 | `runtime/include/win32_status.hpp` | 旧側のモジュール内局所定数または直接リテラル | signed HRESULT の語彙を統一。Win32 施設の状態は `hresult_from_win32`、guest RAX はゼロ拡張 helper を使います。 |
+| `runtime/include/win32_window_styles.hpp` | 旧側はウィンドウ style を局所値またはリテラルで記述 | `WS_*`／`WS_EX_*` の typed constexpr を統一。WindowManager、SAI2 HLE、GUI／WinTab テストで共用し、SFL 専用ビットは app に残します。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `kernel32.cpp` のスレッド／LS／同期、`imports.cpp` の `thread_local current` | 明示的な Win64 拡張。関数単位の同名旧 API はありません。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` の `GuestLongjmp` は遠い参考のみ | Win64 EH/SEH と診断は新側の機能。 |
 | `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` の Android→入力ブリッジ役割 | デバイス、ポインタ、ジェスチャのモデルを分割。旧 `onTouch` は新 API ではない。 |

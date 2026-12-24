@@ -63,6 +63,7 @@
 | 应用适配与平台服务边界 | 旧侧没有独立应用层；RA3 特化逻辑直接混在旧 runtime 中 | `runtime/include/application_runtime.hpp` 定义通用契约；`apps/sai2/application_runtime.cpp` 实现 Win32 HLE 注册/遥测、profile/LPK 设置与输入策略 | **新侧独有**。通用调用方只依赖契约，SAI2 私有路径不得回到 `runtime/`。 |
 | SAI2 专用 HLE、窗口策略与 PE profile | 旧侧无对应的 SAI2/SFL 层 | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **目标应用层**。Win32 IAT 注册与 SAI2/SFL 窗口策略随 app 保存；JSON 布局按 PE 指纹加载并校验。 |
 | 公共 Win32 HRESULT 词汇 | 旧侧各模块直接写 `0x8007xxxx` 字面量或文件局部常量 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`/`S_*` 常量、`hresult_from_win32()`、`hresult_to_guest_rax()` | **共享 runtime 词汇**。活动 HLE 使用统一类型；D3D/DSound 专属设施码、位标志与 LastError 小整数保持独立。 |
+| 公共 Win32 窗口样式词汇 | 旧侧以字面量或局部值表示窗口 style | `runtime/include/win32_window_styles.hpp`：unsigned typed `kWs*` / `kWsEx*` 常量与组合掩码 | **共享 ABI 常量**。窗口管理器、SAI2 HLE 与测试共用；纠正 `WS_EX_NOPARENTNOTIFY=0x4` 与 `WS_EX_DLGMODALFRAME=0x1` 的区别；SFL 私有 style 位和菜单/其他 flags 保持独立。 |
 
 ### 2.5 第三方依赖边界
 
@@ -87,6 +88,7 @@
 | `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` 的绑定/分派思想；具体目标 API 无 RA3 对应 | SAI2 专用，命名 `k32_*`/`u32_*` 是有意的分层。 |
 | `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧侧无独立应用层或 PE 指纹 profile | SAI2 专用 HLE、窗口策略、profile/LPK 与输入策略通过通用边界注入；通用 runtime 不 include SAI2 应用头。 |
 | `runtime/include/win32_status.hpp` | 旧侧各模块的局部常量或直接字面量 | 统一 signed HRESULT；Win32 facility 状态由 `hresult_from_win32` 生成，guest RAX 用零扩展 helper。 |
+| `runtime/include/win32_window_styles.hpp` | 旧侧直接写窗口 style 的局部值/字面量 | 统一 `WS_*` 与 `WS_EX_*` typed constexpr；WindowManager、SAI2 HLE、GUI/WinTab 测试共用，SFL 私有位留在 app。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `runtime/kernel32.cpp` 的线程/LS/同步片段、`imports.cpp` 的 `thread_local current` | 新侧显式化 + Win64 扩展；旧侧没有逐函数等价的同名 API。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` 的 `GuestLongjmp`（仅局部参照） | 新侧 Win64 EH/SEH 与诊断，新侧独有。 |
 | `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` 的 Android→输入桥接角色 | 输入空间、设备和手势模型已拆分；旧 `onTouch` 不是新 API。 |
