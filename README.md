@@ -1,241 +1,229 @@
-<p align="center">
-  <img src="docs/images/icon.png" width="128" alt="RA3 Native icon">
-</p>
+# SAI2-Native
 
-<h1 align="center">RA3 Native</h1>
+**An experimental, app-extensible Windows x64 PE → Android ARM64 static recompilation and packaging toolchain. Current end-to-end reference target: PaintTool SAI Ver.2 x64.**
 
-<p align="center">
-  <b>Command &amp; Conquer: Red Alert 3 running natively on Android</b><br>
-  Static recompilation of the original x86 game into ARM64 — no Winlator, no Box64, no emulator at run time.
-</p>
-
-<p align="center">
-  <a href="https://github.com/blackorange-sketch/RA3-Native/releases/latest"><img src="https://img.shields.io/github/v/release/blackorange-sketch/RA3-Native?label=download&color=d0161a" alt="Download"></a>
-  <a href="https://github.com/blackorange-sketch/RA3-Native/releases/tag/nightly"><img src="https://img.shields.io/badge/nightly-test%20build-555" alt="Nightly"></a>
-  <a href="https://github.com/blackorange-sketch/RA3-Native/releases"><img src="https://img.shields.io/github/downloads/blackorange-sketch/RA3-Native/total?color=ffc21a" alt="Downloads"></a>
-  <img src="https://img.shields.io/badge/android-10%2B%20%7C%20arm64-3ddc84" alt="Android 10+ arm64">
-  <img src="https://img.shields.io/badge/status-experimental-orange" alt="Experimental">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0"></a>
-</p>
+Languages: **English** · [简体中文](README.zh-cn.md) · [日本語](README.ja.md) · [Русский](README.ru.md)
 
 > [!IMPORTANT]
-> **No game files are included.** This project contains only tools and a runtime. You need your own legally obtained copy of Red Alert 3: the retail / EA app game (patch 1.12) or the Steam release (1.13).
+> **No public SAI2-Native APK is offered here, and this is not a consumer-ready download page.** This is an experimental developer/research workspace. You must build it yourself with your own legally obtained, compatible SAI2 x64 executable and understand the current per-build limitations below.
 
----
+> [!WARNING]
+> This is an unofficial interoperability research project. It is not affiliated with, endorsed by, or sponsored by SYSTEMAX Software Development. PaintTool SAI is a product and trademark of SYSTEMAX. No SAI executable, licence, certificate, artwork, or third-party translation pack is committed to this repository. A private build or CI artifact may contain a vendor binary supplied for testing; do not redistribute it or treat it as licensed public distribution.
+
+> [!NOTE]
+> **Lineage:** SAI2-Native builds on the codebase and experimental runtime foundations of the earlier **[RA3-Native](https://github.com/blackorange-sketch/RA3-Native)** project for Red Alert 3. Some inherited RA3 runtime/GPU sources remain in the tree, but the active direction, target integration, build pipeline and validation baseline have moved to SAI2-Native. This shared history is provenance only: it is not an endorsement, and it does not imply that RA3 gameplay or the former release flow is still a maintained or validated path. This README replaces the inherited RA3 landing page.
 
 ## Contents
 
-- [What works](#what-works)
-- [Requirements](#requirements)
-- [Which app: RA3 Native or RA3 Native Steam](#which-app-ra3-native-or-ra3-native-steam)
-- [Installation](#installation)
-- [Controls](#controls)
-- [Launcher options](#launcher-options)
-- [Performance](#performance)
-- [Known issues](#known-issues)
+- [Project status](#project-status)
+- [Reference development device](#reference-development-device)
+- [What is implemented](#what-is-implemented)
+- [Quick start for developers](#quick-start-for-developers)
+- [Input and HUD](#input-and-hud)
 - [How it works](#how-it-works)
-- [Troubleshooting and diagnostics](#troubleshooting-and-diagnostics)
-- [Building](#building)
+- [Repository layout](#repository-layout)
+- [Private build inputs](#private-build-inputs)
+- [Build and CI](#build-and-ci)
+- [Known limitations](#known-limitations)
 - [License](#license)
-- [Legal](#legal)
+- [Legal and trademarks](#legal-and-trademarks)
+- [Documentation](#documentation)
 
-## What works
+## Project status
 
-| | |
-|---|---|
-| 🎮 **Gameplay** | Skirmish and campaign, all three factions, saving and loading |
-| 🖼️ **Graphics** | Full 3D world, water, shadows, explosions, fire and most weapon effects; all graphics presets selectable in the game's options |
-| ⚡ **Performance** | Stable 30 fps in large battles on a Snapdragon 8 Gen 2 (dedicated render thread, shader cache) |
-| 🎬 **Video** | Intro, briefings and campaign cutscenes at full speed |
-| 👆 **Touch controls** | Tap, long press, drag-select, pan, pinch zoom, camera rotation |
-| ⌨️ **Keyboard** | Your own on-screen hotkey buttons (any key, set up in the game), the Android keyboard for text; physical keyboards work too |
-| 🌐 **Network** | Windows sockets on top of Android networking; the LAN menu opens — LAN play is being tested |
-| 📱 **Wide screens** | Battles fill the whole screen of modern 20:9 / 21:9 phones and show more of the map |
-| 🚀 **Launcher** | Start screen with language, HUD size, wide screen, cutscene and logging options, background file check |
-| 🟦 **Steam release** | The Steam game (1.13) runs in its own app, **RA3 Native Steam** — no Steam client needed |
+**Maturity: developer/research preview.** Expect rough edges, missing device coverage, and API/profile assumptions that can change between Alpha builds. There is no promise of a stable installer, broad hardware compatibility, or schedule.
 
-## Requirements
+The architecture is being generalized around per-application manifests, hooks and runtime boundaries. That is a direction, not a claim of universal compatibility: `apps/sai2` is currently the only `android_gui` target with end-to-end validation. `apps/7za_cli` and `apps/sqlite3_cli` are `cli_only` runtime/loader verification carriers; they do not demonstrate arbitrary Windows GUI application support or ready-made Android packaging.
 
-- **Android 10 or newer, 64-bit (arm64)** with OpenGL ES 3.2. Developed and tested on a Snapdragon 8 Gen 2; other recent Snapdragon devices should work.
-- **Mali / PowerVR GPUs** — experimental: these GPUs cannot read the game's DXT textures, so they are converted to ETC2 on the first load and kept in a cache (up to 1.5 GB), which makes the first start of each map noticeably slower. The *Fast shaders* launcher option can speed up the GPU at a small cost in image quality. Reports from Mali devices are very welcome.
-- **Red Alert 3** — patch 1.12 (retail DVD, EA app / Origin) or the Steam release (1.13): the full game folder (about 8.7 GB) on the phone's internal storage, a memory card or a USB drive.
-- About **4 GB of free RAM** recommended.
+The maintained SAI2 profiles at the time of writing are:
 
-## Which app: RA3 Native or RA3 Native Steam
-
-The recompiled code runs exactly the game executable it was made from, so there are two apps, one per game build. Both install side by side, each with its own settings and saves.
-
-| Your game | Game file in `Data/` | App | APK |
-|---|---|---|---|
-| Retail DVD, EA app / Origin, patched to 1.12 | `ra3_1.12.game` | **RA3 Native** | `ra3-native-<version>.apk` |
-| Steam (also the Ultimate Collection on Steam) | `ra3_1.13.game` | **RA3 Native Steam** | `ra3-native-steam-<version>.apk` |
-
-A Steam game folder also contains an old `ra3_1.12.game`, which can be a different build from the retail 1.12 — with Steam, always use **RA3 Native Steam**. The Steam app needs no Steam client and no internet connection; Steam Workshop items are not supported yet.
-
-If the launcher reports **UNKNOWN GAME BUILD**, your game file is a build the apps were not made from (another edition, language or a modified copy). The game can still be started, and often runs — if it crashes, please open an issue with the SHA-256 the launcher shows and the log file.
-
-## Installation
-
-1. Download the APK for your game (see the table above) from the [latest stable release](https://github.com/blackorange-sketch/RA3-Native/releases/latest) and install it.
-   Want the newest fixes before they are released? The [nightly build](https://github.com/blackorange-sketch/RA3-Native/releases/tag/nightly) is rebuilt after every change — it may be broken. A newer build always installs over an older one, whichever channel it comes from.
-2. Copy your game folder — the one that contains `Data/ra3_1.12.game` (Steam: `Data/ra3_1.13.game`) and the `RA3_<language>_<version>.SkuDef` files — to the phone's internal storage, a memory card or a USB drive (OTG), for example to
-   `/sdcard/Command and Conquer - Red Alert 3/`.
-   A Steam copy can be copied from a PC's `steamapps/common/` folder, or downloaded on the phone with an Android Steam client app such as GameHub.
-3. Open **RA3 Native** (or **RA3 Native Steam**) and allow **All files access** when asked — the game reads its files directly from storage.
-4. The launcher looks for the game on the internal storage, memory cards and USB drives, checks the files and unlocks **Play**. If it does not find it, tap **Game folder**: the other storages are listed at the top of the folder list.
-
-A game on a USB drive must stay connected while you play, and maps load more slowly from slow drives.
-
-> [!TIP]
-> Files the game never uses can be moved out to save space: `Launcher/`, `Support/`, `Trailers/`, the installer files in the root folder and the older `Data/ra3_1.*.game` files (keep `ra3_1.12.game`, and `ra3_1.13.game` for Steam). Keep every `.big` archive and every `.SkuDef` file.
-
-### Mods (experimental)
-
-1. Put each mod in a folder named `Mods` inside the game folder, one folder per mod, as on PC: for example `RA3/Mods/MyMod/MyMod_1.0.skudef` next to the mod's `.big` files. A mod installed on a PC can be copied from `Documents/Red Alert 3/Mods`.
-2. Choose it under **Mod** in the launcher (the newest version of each mod is listed) and tap **Play**. **None** starts the game without a mod.
-
-Most mods are made for patch 1.12 (**RA3 Native**); whether one also runs in RA3 Native Steam depends on the mod. Steam Workshop items are not listed yet; a Workshop mod can be used by copying its folder into `Mods`.
-
-## Controls
-
-| Gesture | Action |
-|---|---|
-| Tap | Left click — select, give orders, press buttons |
-| Long press (0.6 s) | Right click |
-| Hold, then drag | Selection box |
-| Quick swipe | Scroll the map (see *Drag the map* in the launcher options) |
-| Two-finger tap | Right click (cancel / deselect) |
-| Pinch | Zoom |
-| Two-finger drag | Rotate the camera |
-| Minimap: tap / drag | Move the camera there / along the finger |
-| Minimap: long press | Send the selected units there |
-| ⌨ button | Show or hide the Android keyboard (player names, chat, save names) |
-| `D` `ENT` `ESC` `SPC` | Default hotkey buttons: special ability, chat, menu, jump to event |
-| `EDIT` | Set up the hotkey buttons: add any key (numbers, F1–F12, Ctrl groups `C1`…`C0` = Ctrl+1…0, Shift / Ctrl / Alt, `LMB` / `RMB` mouse modes, number pad `N0`…`N9` — the game's camera keys: `N4` / `N6` turn, `N8` / `N2` tilt, `N5` resets the camera), remove one with its ✕, drag any button (also ⌨ and `EDIT`) to another place, `RESET` puts them all back, choose the left or right side for new ones; `DONE` saves |
-
-The buttons are see-through so the map shows behind them. With *Wide screen* on they sit in one row at the top centre. Shift, Ctrl and Alt buttons toggle: tap once to hold the key (the button lights up), tap again to release it. `RMB` lit: a tap is a right click (a long press a left click). `LMB` lit: a drag draws a selection box at once, without holding first.
-
-**Touchpad mode** (launcher: *Touch controls* → *Touchpad*): the finger moves a cursor like on a laptop — tap clicks, hold still (or tap and touch again) then drag draws a selection box, two-finger tap is a right click, two fingers together scroll the map, pinch zooms, three fingers sideways turn the camera. The on-screen buttons work as usual.
-
-### Gamepad, mouse and keyboard
-
-A physical mouse and keyboard (USB or Bluetooth) work as on a PC: the game's own cursors (animated, changing with what is under them), both buttons, middle-button camera turn, the wheel, all hotkeys. A gamepad gets a cursor too; every button and both sticks can be set in the launcher (*Controls* → *Gamepad* → *Set up*: tap a button on the drawn controller and pick what it does, a button pressed on the real gamepad lights up there). Any button can be made a **shift**: while it is held, the other buttons do a second set of actions (*Shift layer* tab of the same screen), so the pad carries twice as many hotkeys. Older pads in DirectInput mode (numbered buttons) work too. The on-screen buttons hide while a mouse or gamepad is used and come back with the next touch (*Controls → Hide buttons with mouse / gamepad*). On-screen buttons give a short vibration (*Controls → Button vibration*). The first start suggests a renderer, render resolution and upscaler for the phone's GPU (again: *Graphics → Recommended settings*); the performance overlay also shows the battery and the battery / GPU temperature.
-
-| Gamepad (default) | Action |
-|---|---|
-| Left stick | Scroll the map |
-| Right stick | Move the cursor |
-| A / LT | Left click (hold: selection box) |
-| B | Right click |
-| RT (hold) | Radial menu: point a stick at a slot, let go (control groups, Q / W, stop, event; set in the launcher) |
-| LB / RB | Turn the camera |
-| D-pad up / down | Zoom |
-| D-pad left / right | `Q` / `W` |
-| X / Y | Stop (`S`) / special ability (`D`) |
-| L3 / R3 (hold) | Ctrl (force fire) / Alt (waypoints) |
-| START / BACK | Menu (`Esc`) / jump to event (`Space`) |
-
-The phone's volume keys keep working, and the screen stays on while the game runs.
-
-## Launcher options
-
-| Option | Default | |
+| Target | Profile | Evidence level |
 |---|---|---|
-| Interface language | detected | Every language installed in your game folder (`RA3_<language>_1.12.SkuDef`, Steam: `_1.13`) |
-| Mod | None | A mod from the `Mods` folder of the game folder (see [Mods](#mods-experimental)) |
-| Cutscenes | On | Intro, briefings and campaign videos |
-| Log file | Off in releases, on in nightly builds | Writes `/sdcard/ra3_native.log` (`ra3_native_steam.log` in RA3 Native Steam) — turn it on and attach the file to bug reports |
-| HUD size | 110% | Enlarges the minimap, build menu and other corner panels (100–200% in 10% steps) |
-| Button size | 100% | Size of the on-screen hotkey buttons (80–200%) |
-| Button opacity | 100% | How solid the on-screen buttons are; lower values show more of the map (30–100%) |
-| Camera rotation | 300% | How fast a two-finger drag turns the camera (100–1000%) |
-| Drag the map | off | The spot you touch stays under your finger, like a map app or a mobile strategy game (a quick swipe is finished after you let go); off: the camera moves the way you swipe, like the mouse in the game |
-| Wide screen | off | Battles fill the whole screen instead of 16:9 and show more of the map; the on-screen buttons move to one row at the top centre. Menus stay 16:9 with blurred sides. The game's resolution list offers sizes in your screen's shape |
-| Mouse capture | Auto | The game takes the mouse, so there is only the game's own cursor. Auto: in Samsung DeX or on an external screen |
-| Stick response | Normal | How the gamepad stick moves the cursor: Soft, Normal (precise near the centre, fastest when held at the edge) or Sharp (full speed at once) |
-| Mouse speed | 100% | How fast a captured mouse moves the cursor (25–400%) |
-| Frame pacing | on | Every frame stays on the screen for the same time: steadier motion at 30 FPS |
-| Anti-aliasing (FXAA) | off | Smooths the jagged edges of the 3D; the interface stays sharp |
-| Fast shaders | off | Lower precision in pixel shaders: faster on Mali and weaker GPUs, occasional visual glitches |
+| Alpha **2026-12-21** (`sai2.exe`) | `apps/sai2/profiles/sai2_6b28887b.json` | Current validated baseline: lift/build, APK launch, profile-matched titlebar policy, stylus-slot POC and localized UI were exercised on the development device |
+| Alpha **2026-12-06** (previous x64 baseline) | `apps/sai2/profiles/sai2_6b1540f5.json` | Previous working baseline; kept with its validated profile and SFL policy |
 
-## Performance
+A profile is matched by the PE `TimeDateStamp`, `SizeOfImage`, and SHA-256 in the target manifest. Other SAI2 Alpha builds may pass through the lifter and compile if their PE layout is compatible, but app-specific detection and overrides **fail closed** until a new profile has been reverse-engineered and validated. This is not a generic "any SAI version" build.
 
-Measured on a Snapdragon 8 Gen 2 at 1920×1080:
+## Reference development device
 
-| Settings | Typical battle | Large battle |
-|---|---|---|
-| Medium | 30 fps | 30 fps |
-| High | 30 fps | 28–30 fps |
+The current SAI2 Android baseline was exercised on the following hardware (observed via ADB on 2026-12-24). It is a development reference snapshot, not a minimum requirement, recommended-device list, or compatibility guarantee.
 
-The game logic itself is capped at 30 fps, like on PC. Rendering runs on its own thread, and compiled shaders are cached (well under 1 MB), so new effects no longer stutter on later runs.
+| Component | Reference configuration |
+|---|---|
+| Tablet | OnePlus Pad 2 Pro (Chinese market name 一加平板 2 Pro), model OPD2413 (`OP615EL1`), 2400×3392 physical display at 420 dpi |
+| Platform | Android 16 (API 36), arm64-v8a, Qualcomm SM8750P with Adreno 830 |
+| Stylus | OnePlus Pencil Pro paired over Bluetooth; active pen events come from the built-in `touchpanel_pen` digitizer layer (`TOUCHSCREEN` and `STYLUS` sources, with pressure, tilt and orientation axes), while the paired pen also exposes HID "OnePlus Pencil Pro Mouse" / "Keyboard" endpoints |
+| Other paired input | OnePlus Pad 2 Pro Keyboard; observed with the reference setup, not broad keyboard validation |
+| External pen tablet | **Wacom Intuos Pro M**, connected by USB (Wacom USB `056a:0357`). Linux input exposes three logical devices: `Wacom Intuos Pro M Pen` (pressure 0–8191, tilt, distance, wheel and tip/eraser/side-button key events), `Wacom Intuos Pro M Pad` (ExpressKeys/wheel controls) and `Wacom Intuos Pro M Finger` (multitouch touchpad) |
 
-## Known issues
+The tablet is USB-enumerated with the axes/buttons above; complete SAI-side behavior for every axis and control still requires explicit device testing. Only the behavior observed on this reference setup should be treated as current evidence. Do not generalize pressure, button mapping, latency, or GPU results to other tablets, pens or drawing tablets without fresh testing.
 
-- **Online play** — the original GameSpy servers were shut down in 2014. Support for the community C&C:Online servers is planned.
-- **LAN play** is new and largely untested.
-- **Mods** are experimental and have been tried with few mods so far. **Steam Workshop** and **Uprising** are not supported yet. *Uprising* is a separate game with its own executable, which would need its own recompiled app.
-- The game runs at **30 fps**, as on PC. An experimental 60 fps mode (`/sdcard/ra3_fps60`) exists but is not usable yet: the game's engine ties its logic and effects to the frame rate.
+## What is implemented
 
-Found something else? Please [open an issue](https://github.com/blackorange-sketch/RA3-Native/issues) with your device model and the `ra3_native.log` file (`ra3_native_steam.log` for the Steam app).
+The reusable framework pieces and the current SAI2 reference target are separate evidence levels:
+
+| Area | Current state |
+|---|---|
+| x64 lifter and ARM64 build | `tools/lifter_x64.py` emits C++ chunks, a dispatch table, manifest and unwind metadata; CMake/NDK builds `librecomp_sai2.so` and `librecomp_runtime_core.so`. The current Alpha lifter run reports 10,662 emitted functions, 78 chunks and zero unsupported instructions. |
+| Android application | A custom Kotlin/JNI Activity (`jp.systemax.painttool.sai2`) hosts the SAI window on a SurfaceView. Debug APKs have been installed and launched on the development device. This is a single-device development baseline, not a compatibility matrix. |
+| Win32/platform runtime | Clean-room C++ runtime with Win32/GDI/User32/IME/WinTab/SAF HLE, persistent low-39-bit guest memory, and profile-bound SAI2 app policies. The inherited legacy RA3 runtime and GPU code remain in the tree but are not the SAI2 primary path. |
+| Input and UI shell | Pen/touch routing, WinTab pressure path, on-screen IME bridge, stylus button mappings and an experimental alternate-tool-slot POC are under active development and device testing. |
+| Build-time assets | PE fingerprints, SFL titlebar capabilities, profiles, LPK localization rebinding, and ICO→Android launcher icon generation are build inputs. LPK/ICO material is private and intentionally not committed. |
+| CI | The Android workflow compiles a source-only ARM64 runtime/test pass first, then fetches the pinned official vendor alpha ZIP (ZIP + PE SHA-256 checked), lifts it and assembles a debug APK artifact. LPK and icon assets are optional private inputs. |
+
+“Implemented” does not mean every feature is complete or verified on every pen, keyboard, GPU, Android version, or OEM ROM. Treat the tests and device notes in the linked manuals as the current evidence, not marketing claims.
+
+## Quick start for developers
+
+### Requirements
+
+- Windows 10/11 x64 for the standard `scripts/p0-workflow.ps1` path (PowerShell). Linux/macOS can follow the direct command sequence in the local recompile manual.
+- Python 3.11+ with Capstone **5.0.9** installed in the **same** interpreter passed to CMake.
+- CMake ≥ 3.22 (tested 3.31.6), Ninja, Git with submodules.
+- Android SDK platform/build-tools 36, NDK **28.2.13676358**, JDK 17, Gradle **8.13**.
+- A legally obtained x64 `sai2.exe` from a supported Alpha build and an Android arm64 device for testing. Android `minSdk` is 29 (Android 10+); `targetSdk` is 34.
+
+### Windows development build
+
+The commands below build the current SAI2 Android reference target. From the repository root:
+
+```powershell
+git submodule update --init --recursive
+powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action doctor
+powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-debug-apk `
+  -TargetApp sai2 -PeFile C:\path\to\sai2.exe
+```
+
+If automatic tool discovery needs help, copy `scripts/toolchain.local.psd1.example` to the Git-ignored `scripts/toolchain.local.psd1` and fill in local paths. `-Action doctor` reports the resolved Python/Android/CMake/Ninja/Java/Gradle tools.
+
+The canonical local build:
+
+1. resolves version metadata from the PE;
+2. configures `build/apk-arm64` with the NDK toolchain and `RECOMP_EXTRA_PE_MODULES=sai2|<absolute-pe-path>`;
+3. invokes the Python lifter from CMake and compiles `recomp_runtime_core` + `recomp_sai2`;
+4. stages JNI libraries, the PE, optional INI/`init/` files and profiles;
+5. runs Gradle and writes `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+Generated code stays under `build/`; the private executable is never committed. See the full manual for prerequisites, direct CMake commands, on-device checks and troubleshooting:
+
+- [Local x64 Recompile Manual (English)](docs/local-recompile-manual.en.md)
+- [本地 x64 重编译手册 (简体中文)](docs/local-recompile-manual.zh-cn.md)
+- [ローカル x64 リコンパイル手順 (日本語)](docs/local-recompile-manual.ja.md)
+- [Локальная перекомпиляция x64 (Русский)](docs/local-recompile-manual.ru.md)
+
+## Input and HUD
+
+The current shell is tailored around SAI2 and an Android tablet/phone with stylus and touch input:
+
+- **Stylus and pressure:** routed through the guest WinTab/WM_POINTER bridge; actual pressure and pen behavior depend on the device and are still under device-level validation.
+- **Touch gestures:** the HUD/runtime includes canvas gesture recognition and routing for touch input; keep device-specific findings explicit in issues.
+- **On-screen IME:** text input is bridged to the guest IME/text state, while the host HUD has an input-method button for showing or hiding the Android keyboard.
+- **Stylus button mapping:** the HUD exposes primary button, secondary button and physical eraser-end mapping choices.
+- **Alternate tool slot POC:** a checkbox in that mapping dialog temporarily redirects SAI's primary tool slot to `Eraser`. It is in-memory only and restores the saved slot when disabled/closed. It requires the matching SAI profile and supports only validated builds. It is a proof of concept, not a promised general remapping system.
+- **HUD controls:** the SAI2-Native strip provides language switching/restart, IME, stylus mapping, live diagnostics and the existing certificate-replacement research path. The SAI window itself keeps its own desktop-like menus and dialogs.
+
+Do not assume undocumented gestures or shortcuts from other SAI Android projects. The shell and guest consume different input paths, and unsupported combinations remain experimental.
 
 ## How it works
 
-Red Alert 3 is a 32-bit Windows program. Instead of emulating an x86 CPU while you play, every function of the game is translated ahead of time into C++ and compiled for ARM64:
-
+```text
+user-supplied private/sai2-alpha-<version>/sai2.exe  (x64 PE32+)
+        │
+        ▼
+tools/lifter_x64.py + tools/reg_promote_pass.py   [Python 3.11+, Capstone 5.0.9]
+        │  invoked during CMake configure for each RECOMP_EXTRA_PE_MODULES entry
+        ▼
+build/<config>/gen_sai2/
+  chunk_*.cpp + dispatch_table.cpp + recomp_decls.hpp
+  chunk_manifest.cmake + unwind metadata + .lift_args.stamp
+        │
+        ▼
+CMake RecompModule + Android NDK LLVM (ARM64/NEON)
+        ├── librecomp_sai2.so
+        └── librecomp_runtime_core.so  (runtime + apps/sai2 policies)
+        │
+        ▼
+Kotlin/JNI Activity + Gradle :app:assembleDebug
+        │
+        ▼
+android/app/build/outputs/apk/debug/app-debug.apk
 ```
-ra3_1.12.game ──► analyser + lifter (tools/) ──► C++ per function ──► clang ──► libra3native.so     (RA3 Native)
-ra3_1.13.game ──►            〃                                              ──► libra3native113.so  (RA3 Native Steam)
-                                                                                     │
-                     Android runtime (runtime/): Win32 · D3D9 → OpenGL ES · audio · input · sockets
-```
 
-- **`tools/`** — a static analyser and lifter built on [Capstone](https://www.capstone-engine.org/). It finds every function in the executable and emits C++ (`f_XXXXXXXX(CPU*)`) with the x86 registers held as host locals.
-- **`runtime/`** — what the translated code runs against:
-  - PE loader and a 4 GB guest address space
-  - Win32, MSVCRT, DirectSound, XInput and WinSock import layers
-  - a stand-in `steam_api.dll` for the Steam build: Steam reports as running and signed in, its interfaces follow the Steamworks SDK 1.60 the game was built with
-  - **Direct3D 9 → OpenGL ES 3** renderer: shader translation from D3D bytecode to GLSL, the D3DX effect framework (FX9) including preshaders, a dedicated render thread and a program binary cache
-  - NEON versions of the MMX routines used by the VP6 video decoder
-  - the game's SSE code runs in NEON registers with one NEON instruction per packed SSE operation
-  - Touch input mapped to the RTS mouse and keyboard controls
-- **`android/`** — the APK: launcher, native activity and the build scripts.
+- The SAI2 x64 code is statically translated **offline** and compiled to ARM64. There is no Winlator, Box64, or x64 CPU interpreter in this execution path.
+- Win32 user32/GDI/IME/WinTab, SAF/COM and related operating-system services are provided by the clean-room runtime HLE. SAI2-specific hooks and validated profiles live under `apps/sai2/`.
+- Optional Wine PE modules can be built separately with controlled LLVM/MinGW and supplied through `RECOMP_EXTRA_PE_MODULES`. This is distinct from running full Wine and is only exercised for recipes/artifacts that have been validated.
+- The older inherited RA3 D3D9/OpenGL/Vulkan runtime sources remain for tree compatibility only. They are not evidence that those paths are used by SAI2.
 
-GitHub Actions builds everything: it fetches the game executable from a private location, runs the lifter, compiles the generated code and packages the APK. Generated code and game files are never committed.
+See the [runtime concept map](docs/x64-runtime-concept-map.en.md) for the detailed boundary history and maps.
 
-## Troubleshooting and diagnostics
+## Repository layout
 
-Empty files with these names in `/sdcard` change the runtime's behaviour:
-
-| File | Effect |
+| Path | Purpose |
 |---|---|
-| `ra3_st` | Render on the game thread instead of the render thread |
-| `ra3_nocache` | Re-send all graphics state for every draw (rules out state-cache bugs) |
-| `ra3_verbose` | Much more detailed log |
-| `ra3_prof` | CPU sampling profiler and GPU time per render pass, report in the log every 30 s |
-| `ra3_fxstat` | Per-effect draw statistics |
-| `ra3_frame` | Full trace of two frames (and render-target dumps into `/sdcard/ra3_dump/` if that folder exists) |
-| `ra3_fps60` | Experimental 60 fps cap (effects and game speed are still wrong) |
-| `ra3_noetc` | Mali / PowerVR: decode textures on the CPU instead of converting them to ETC2 (large textures then load at half resolution; `ra3_fulltex` keeps them full size) |
-| `ra3_nos3tc` | Test the Mali texture path (ETC2 conversion) on a GPU that supports DXT |
-| `ra3_nobatch` | Draw every mesh separately (turns off draw merging) |
+| `runtime/include/`, `runtime/src/` | Generic C++ runtime: loader, JNI bridge, Win32/GDI/IME/WinTab HLE, memory/threading, input routing |
+| `apps/sai2/` | SAI2 manifest, overrides, window policies, PE-fingerprinted profiles and app-specific sources |
+| `apps/7za_cli/`, `apps/sqlite3_cli/` | `cli_only` verification carriers for the loader/runtime; not Android GUI/APK targets |
+| `tools/` | Python x64 lifter/PE metadata, LPK extraction/rebind and optional Wine PE build helpers |
+| `cmake/` | RecompModule integration, generated-source build and SDK stripping helpers |
+| `android/`, `apps/sai2/res` via manifest | Kotlin/JNI shell, Gradle project, resources and build-time launcher icon generation |
+| `scripts/` | Windows `p0-workflow.ps1`, toolchain discovery and local configuration example |
+| `tests/` | Host/device independent probes and ARM64 on-device regression suites |
+| `docs/` | Architecture maps, ADRs, SBOM, four-language local manuals and asset-pipeline notes |
+| `.github/workflows/android.yml` | Source-only ARM64 check plus pinned-payload lift/APK build and artifact upload |
 
-Remove them again for normal play — some of them slow the game down.
+## Private build inputs
 
-## Building
+These files are intentionally **not committed** (see `.gitignore`):
 
-The APK is built by [`.github/workflows/android.yml`](.github/workflows/android.yml). To build it in your own fork you need the game executable available to the workflow (see the workflow for the expected secret and release).
+| Input | Where / why |
+|---|---|
+| SAI2 x64 executable | `private/.../sai2.exe` or a path passed with `-PeFile`; required to lift, version metadata comes from the PE |
+| Optional INI and `init/` data | Beside the PE for the local build; copied into APK assets if present |
+| Localized LPK baseline | Derived internally from a locally supplied localization `userenv.dll`; never redistributable and not committed. `tools/rebind_lpk.py` rebinds translations by source string to the new PE's pointer slots. Missing baseline simply omits Chinese dictionaries; the HUD falls back coherently to native `ja`. |
+| Launcher artwork | `private/.../sai-icon.ico` (or `-PlauncherIconIco=<path>`). The Kotlin build task generates `ic_launcher_sai2` resources. Without it the build keeps the inherited icon and logs a warning. |
 
-The analyser alone:
+**R-17 / release gate:** extracted translations, the private ICO, generated launcher PNGs and vendor binaries are for internal development/testing only and are **not cleared for public redistribution**. Replace them with clean-room authored or explicitly licensed assets, or omit them, before any public release. See [SBOM](docs/SBOM.md), [LPK rebinding](docs/localization-lpk.md), and [launcher icons](docs/sai2-launcher-icons.md).
 
-```sh
-g++ -O2 -std=c++17 -I<capstone>/include tools/analyze.cpp <capstone>/libcapstone.a -o analyze
-./analyze ra3_1.12.game out
-```
+## Build and CI
+
+[`.github/workflows/android.yml`](.github/workflows/android.yml) is the CI path:
+
+1. installs Python 3.11 + Capstone 5.0.9, JDK 17, Gradle 8.13, Android SDK 36 and NDK 28.2.13676358 and checks out submodules recursively;
+2. always compiles the ARM64 runtime and test executables from source without a vendor binary;
+3. downloads the **pinned official SYSTEMAX alpha ZIP**, verifies its SHA-256, extracts it only under ignored `private/`, verifies the extracted PE SHA-256, then lets CMake invoke the lifter and assembles the debug APK;
+4. optionally downloads a private LPK baseline archive to reuse or rebind translation dictionaries for the target PE;
+5. optionally downloads `sai-icon.ico` from the same private release for launcher generation;
+6. uploads the debug APK + SHA-256 as a short-lived Actions artifact.
+
+LPK baseline configuration uses repository variables `SAI2_LPK_BASELINE_REPO`, `SAI2_LPK_BASELINE_TAG`, `SAI2_LPK_BASELINE_SHA256` and secret `SAI2_LPK_BASELINE_TOKEN`. Optional icon pinning uses `SAI2_LAUNCHER_ICON_SHA256`. With no private baseline, the APK has no Chinese LPK; with no private icon asset, it keeps the inherited icon. CI artifacts containing the downloaded vendor PE are **private/controlled testing artifacts**, not a public release channel. Hosted runners compile ARM64 tests but cannot execute them on a device.
+
+## Known limitations
+
+- **Not yet a general-purpose Windows-to-Android converter.** The reusable core and target manifest plumbing exist, but only the SAI2 reference target has an end-to-end validated Android GUI/APK path. A new GUI target needs its own manifest/profile, HLE coverage, input/UI integration and device validation.
+- **Development preview, not a mature port.** Expect incomplete features, device-specific issues and likely breaking changes.
+- **Per-build profiles.** A new SAI2 Alpha needs its fingerprint, SFL style capability offsets/masks and tool-state fields validated. Unsupported builds fail closed for those features rather than guessing addresses.
+- **Narrow device validation.** Development and checks in this workspace used an ARM64 Android device; other Adreno/Mali/PowerVR GPUs, OEM ROMs, Android versions, pens, keyboards and controllers are not broadly validated.
+- **Localization is partial and conditional.** Rebound translations come from an existing 1908-entry test corpus; newer strings (and labels never covered by that corpus) may stay in their native language. LPK data cannot be publicly redistributed under the current R-17 gate.
+- **Launcher artwork and vendor binary are not public assets.** The generated icon is target-specific and build-time only; remove/private-replace such assets before publishing a build.
+- **Optional Wine module coverage is recipe-specific.** `tools/build_wine_pe.py` has only an explicit `version` recipe at present; the larger SBOM list is not a promise of automatic production module generation.
+- **Windows PowerShell workflow is the canonical local path.** Direct CMake/Gradle commands for Linux/macOS are documented but receive less local validation in this workspace.
+- Root-level files such as the inherited legacy `runtime/*.cpp` sources should not be used as a guide to the current SAI2 architecture; use the current docs and CMake source list.
 
 ## License
 
-The code in this repository is licensed under the [GNU General Public License v3.0](LICENSE). Forks and modified builds are welcome under its terms, which means the source of distributed changes stays open under the same license. Please credit RA3 Native with a link to this repository, and never bundle game files. Pull requests — especially for device compatibility — are appreciated.
+Repository-authored code is distributed under the [GNU General Public License v3.0](LICENSE), unless a file or component says otherwise. Third-party components remain under their own licences: FreeType (FTL), HarfBuzz (MIT), AndroidX GameActivity (Apache-2.0), optional Skia/mimalloc and separately built Wine PE modules (LGPL-2.1-or-later where applicable) are covered by the notices and source/relink responsibilities in the [SBOM](docs/SBOM.md). Do not interpret the repository licence as granting rights to SAI2 itself, its trademarks, vendor certificates, private translation data or borrowed artwork.
 
-## Legal
+## Legal and trademarks
 
-This is an unofficial, non-commercial fan and research project. It is not affiliated with, endorsed or sponsored by Electronic Arts. *Command & Conquer* and *Red Alert* are trademarks of Electronic Arts Inc. No game code or assets are distributed — you must own the game. The app icon is an original design.
+This is an unofficial, non-commercial research project and is not affiliated with, endorsed by, or sponsored by SYSTEMAX Software Development. **PaintTool SAI** is a product and trademark of SYSTEMAX. Obtain SAI only from SYSTEMAX's official channels and use it under your own licence. This repository contains no SAI executable or licence; do not use it to bypass licensing, and do not redistribute private APKs or extracted vendor assets.
+
+## Documentation
+
+- [Software Bill of Materials & licence matrix](docs/SBOM.md)
+- [Runtime concept map](docs/x64-runtime-concept-map.en.md) ([中文](docs/x64-runtime-concept-map.zh-cn.md), [日本語](docs/x64-runtime-concept-map.ja.md), [Русский](docs/x64-runtime-concept-map.ru.md))
+- [Localization LPK rebinding](docs/localization-lpk.md)
+- [Kotlin launcher-icon generation](docs/sai2-launcher-icons.md)
+- [Android workflow](.github/workflows/android.yml)
+- [Four-language local recompile manuals](docs/local-recompile-manual.en.md)
+
+For actionable bugs, include device model, Android version, GPU/pen, the exact SAI2 Alpha build/profile fingerprint, whether LPK/icon were supplied, and the relevant `SAI2 Profile:`/crash log lines. Never attach proprietary SAI files or certificates to a public issue.
