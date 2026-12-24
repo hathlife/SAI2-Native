@@ -142,6 +142,105 @@ jobs:
           echo "Using pinned official SAI2 Alpha PE: $PE"
           sha256sum "$PE"
 
+      # R-17: extracted translations are NEVER committed. A private release
+      # contains sai2-lpk-baseline.tar.gz with manifest.json, sai2.exe and
+      # i18n/sai2_zh_{cn,tw}.lpk from the last translated Alpha. If the target
+      # is newer, rebind slot RVAs to that PE; same target reuses the packages.
+      # Configure vars SAI2_LPK_BASELINE_REPO/TAG(/SHA256) and the
+      # SAI2_LPK_BASELINE_TOKEN secret. Without them the APK has no Chinese
+      # dictionaries and LocaleShellController coherently falls back to ja.
+      - name: Prepare fingerprint-matched LPK dictionaries (optional)
+        id: lpk
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SAI2_LPK_BASELINE_TOKEN }}
+          LPK_REPO: ${{ vars.SAI2_LPK_BASELINE_REPO }}
+          LPK_TAG: ${{ vars.SAI2_LPK_BASELINE_TAG }}
+          LPK_SHA256: ${{ vars.SAI2_LPK_BASELINE_SHA256 }}
+          TARGET_PE: ${{ steps.payload.outputs.pe }}
+        run: |
+          if [ -z "$LPK_REPO" ] || [ -z "$LPK_TAG" ] || [ -z "$GH_TOKEN" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Translation baseline not configured::No SAI2 LPK baseline release was provided. This APK keeps native en/ja and the host locale guard falls back to ja instead of mixing a zh-CN shell with untranslated SAI menus."
+            exit 0
+          fi
+          mkdir -p private/lpk-baseline
+          gh release download "$LPK_TAG" --repo "$LPK_REPO" \
+            --pattern 'sai2-lpk-baseline.tar.gz' --dir private/lpk-baseline --clobber
+          ARCHIVE="private/lpk-baseline/sai2-lpk-baseline.tar.gz"
+          if [ -n "$LPK_SHA256" ]; then
+            echo "${LPK_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          else
+            echo "::warning title=LPK baseline archive is not pinned::Set repository variable SAI2_LPK_BASELINE_SHA256 for reproducible runs."
+            sha256sum "$ARCHIVE"
+          fi
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import json
+          import os
+          import shutil
+          import sys
+          import tarfile
+
+          sys.path.insert(0, str(Path("tools").resolve()))
+          import rebind_lpk
+
+          archive = Path("private/lpk-baseline/sai2-lpk-baseline.tar.gz")
+          base = Path("private/lpk-baseline/extracted").resolve()
+          allowed = {"manifest.json", "sai2.exe", "i18n/sai2_zh_cn.lpk", "i18n/sai2_zh_tw.lpk"}
+          with tarfile.open(archive, "r:gz") as tf:
+              members = tf.getmembers()
+              if {m.name for m in members} != allowed or any(not m.isfile() for m in members):
+                  raise SystemExit("LPK baseline archive must contain exactly the four regular files in its manifest")
+              for member in members:
+                  data = tf.extractfile(member).read()
+                  target = (base / member.name).resolve()
+                  if base not in target.parents:
+                      raise SystemExit(f"unsafe baseline archive member: {member.name}")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(data)
+
+          manifest = json.loads((base / "manifest.json").read_text(encoding="utf8"))
+          if manifest.get("schema") != 1 or set(manifest.get("files", {})) != allowed - {"manifest.json"}:
+              raise SystemExit("unsupported LPK baseline manifest")
+          for name, expected in manifest["files"].items():
+              actual = hashlib.sha256((base / name).read_bytes()).hexdigest()
+              if actual != expected:
+                  raise SystemExit(f"LPK baseline manifest mismatch for {name}")
+          old_pe = rebind_lpk.PEImage(base / "sai2.exe")
+          if old_pe.sha256.hex() != manifest.get("pe_sha256"):
+              raise SystemExit("LPK baseline manifest PE hash does not match sai2.exe")
+
+          baseline_packages = {}
+          for filename, locale in (("sai2_zh_cn.lpk", "zh-cn"), ("sai2_zh_tw.lpk", "zh-tw")):
+              package = rebind_lpk.parse_lpk((base / "i18n" / filename).read_bytes())
+              if package.locale != locale or package.target_sha256 != old_pe.sha256:
+                  raise SystemExit(f"LPK baseline {filename} is not bound to baseline sai2.exe")
+              baseline_packages[filename] = package
+
+          new_pe = rebind_lpk.PEImage(Path(os.environ["TARGET_PE"]))
+          out_dir = Path("build/lpk/current")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          if new_pe.sha256 == old_pe.sha256:
+              for filename in baseline_packages:
+                  shutil.copyfile(base / "i18n" / filename, out_dir / filename)
+              print("LPK baseline matches target PE: reusing zh-cn and zh-tw packages")
+          else:
+              for filename, package in baseline_packages.items():
+                  result = rebind_lpk.rebind(package, old_pe, new_pe)
+                  (out_dir / filename).write_bytes(result.data)
+                  (out_dir / f"{filename}.report.json").write_text(
+                      json.dumps(result.report, ensure_ascii=False, indent=2) + "\n", encoding="utf8"
+                  )
+                  print(f"{package.locale}: rebound {result.report['old_entries']} old entries to "
+                        f"{result.report['new_entries']} new entries; unmapped old occurrences: "
+                        f"{len(result.report['unmapped_old'])}")
+          PY
+          test -s build/lpk/current/sai2_zh_cn.lpk
+          test -s build/lpk/current/sai2_zh_tw.lpk
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
       # CMake configure invokes tools/lifter_x64.py for RECOMP_EXTRA_PE_MODULES.
       # The generated C++ stays in build/ci-apk-arm64/gen_sai2 and is never committed.
       - name: Configure lifted ARM64 APK module
@@ -175,6 +274,13 @@ jobs:
           PAYLOAD_DIR="${{ steps.payload.outputs.dir }}"
           cp "${{ steps.payload.outputs.pe }}" "$ASSET_DIR/sai2.exe"
           cp -R apps/sai2/profiles "$ASSET_DIR/profiles"
+          if [ -d build/lpk/current ]; then
+            mkdir -p "$ASSET_DIR/i18n"
+            cp build/lpk/current/*.lpk "$ASSET_DIR/i18n/"
+            ls -lh "$ASSET_DIR/i18n"
+          else
+            echo "No fingerprint-matched LPK baseline: the APK ships native en/ja only."
+          fi
           for ini in sai2.ini sai2-cn.ini sai2-ja.ini; do
             if [ -f "$PAYLOAD_DIR/$ini" ]; then cp "$PAYLOAD_DIR/$ini" "$ASSET_DIR/$ini"; fi
           done
@@ -201,5 +307,6 @@ jobs:
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
             build/ci-apk-arm64/app-debug.apk.sha256
+            build/lpk/current/*.report.json
           if-no-files-found: error
           retention-days: 14

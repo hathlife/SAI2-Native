@@ -62,22 +62,49 @@ class LocaleShellController(private val activity: Activity) {
             return LocaleChoice.fromTag(raw)
         }
 
-    fun resolveEffectiveLocale(choice: LocaleChoice = savedChoice): LocaleChoice {
-        if (choice != LocaleChoice.SYSTEM) return choice
-        val sys = Locale.getDefault()
-        return when (sys.language.lowercase(Locale.US)) {
-            "ja" -> LocaleChoice.JA
-            "zh" -> {
-                val script = sys.script.lowercase(Locale.US)
-                val country = sys.country.uppercase(Locale.US)
-                if (script == "hant" || country == "TW" || country == "HK" || country == "MO") {
-                    LocaleChoice.ZH_TW
-                } else {
-                    LocaleChoice.ZH_CN
-                }
-            }
-            else -> LocaleChoice.EN
+    /**
+     * The host must not advertise a locale that the bundled LPK set cannot
+     * provide: the guest only has native en/ja tables and deliberately skips
+     * missing or SHA-mismatched SLPK files. Without this guard a zh-CN HUD
+     * would run beside English/Japanese SAI menus.
+     */
+    private val packagedTranslationLocales: Set<LocaleChoice> by lazy {
+        val locales = mutableSetOf(LocaleChoice.EN, LocaleChoice.JA)
+        val assetNames = try {
+            activity.assets.list("sai2/i18n")?.toSet().orEmpty()
+        } catch (_: Exception) {
+            emptySet()
         }
+        if ("sai2_zh_cn.lpk" in assetNames) locales += LocaleChoice.ZH_CN
+        if ("sai2_zh_tw.lpk" in assetNames) locales += LocaleChoice.ZH_TW
+        locales
+    }
+
+    fun resolveEffectiveLocale(choice: LocaleChoice = savedChoice): LocaleChoice {
+        val requested = if (choice != LocaleChoice.SYSTEM) {
+            choice
+        } else {
+            val sys = Locale.getDefault()
+            when (sys.language.lowercase(Locale.US)) {
+                "ja" -> LocaleChoice.JA
+                "zh" -> {
+                    val script = sys.script.lowercase(Locale.US)
+                    val country = sys.country.uppercase(Locale.US)
+                    if (script == "hant" || country == "TW" || country == "HK" || country == "MO") {
+                        LocaleChoice.ZH_TW
+                    } else {
+                        LocaleChoice.ZH_CN
+                    }
+                }
+                else -> LocaleChoice.EN
+            }
+        }
+        // Official Alpha builds ship native Japanese; use that coherent
+        // fallback until a fingerprint-matched Chinese LPK is bundled.
+        if (requested in setOf(LocaleChoice.ZH_CN, LocaleChoice.ZH_TW) &&
+            requested !in packagedTranslationLocales
+        ) return LocaleChoice.JA
+        return requested
     }
 
     /**
