@@ -54,6 +54,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 extern thread_local recomp::CPUContext* t_current_ctx;
 
@@ -400,6 +403,154 @@ void draw_segment_locked(InteractiveRuntimeState& s, float x0, float y0, float x
     }
 }
 
+struct PresentRect {
+    int32_t x0 = 0;
+    int32_t y0 = 0;
+    int32_t x1 = 0;
+    int32_t y1 = 0;
+};
+
+inline void fill_rgba32_row(uint8_t* dst, int32_t count, uint32_t rgba_le) noexcept {
+    if (count <= 0) return;
+    std::fill_n(reinterpret_cast<uint32_t*>(dst), static_cast<size_t>(count), rgba_le);
+}
+
+inline void fill_rgba32_rect(uint8_t* dst, size_t dst_stride, const PresentRect& r, uint32_t rgba_le) noexcept {
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+    const int32_t w = r.x1 - r.x0;
+    for (int32_t y = r.y0; y < r.y1; ++y) {
+        fill_rgba32_row(dst + static_cast<size_t>(y) * dst_stride + static_cast<size_t>(r.x0) * 4u, w, rgba_le);
+    }
+}
+
+inline void blit_bgra_to_rgba_opaque_row(uint8_t* dst, const uint8_t* src, int32_t count) noexcept {
+    int32_t i = 0;
+#if defined(__aarch64__)
+    const uint8x16_t alpha255 = vdupq_n_u8(255u);
+    for (; i + 16 <= count; i += 16) {
+        const uint8x16x4_t bgra = vld4q_u8(src + static_cast<size_t>(i) * 4u);
+        uint8x16x4_t rgba;
+        rgba.val[0] = bgra.val[2]; // R <- BGRA.R
+        rgba.val[1] = bgra.val[1]; // G <- BGRA.G
+        rgba.val[2] = bgra.val[0]; // B <- BGRA.B
+        rgba.val[3] = alpha255;    // A <- 255
+        vst4q_u8(dst + static_cast<size_t>(i) * 4u, rgba);
+    }
+#endif
+    for (; i < count; ++i) {
+        const uint8_t* sp = src + static_cast<size_t>(i) * 4u;
+        uint8_t* dp = dst + static_cast<size_t>(i) * 4u;
+        dp[0] = sp[2];
+        dp[1] = sp[1];
+        dp[2] = sp[0];
+        dp[3] = 255u;
+    }
+}
+
+void subtract_present_rect(const std::vector<PresentRect>& rects, const PresentRect& cut,
+                           std::vector<PresentRect>& out) {
+    out.clear();
+    for (const auto& r : rects) {
+        if (r.x1 <= cut.x0 || r.x0 >= cut.x1 || r.y1 <= cut.y0 || r.y0 >= cut.y1) {
+            out.push_back(r);
+            continue;
+        }
+        const int32_t ix0 = std::max(r.x0, cut.x0);
+        const int32_t iy0 = std::max(r.y0, cut.y0);
+        const int32_t ix1 = std::min(r.x1, cut.x1);
+        const int32_t iy1 = std::min(r.y1, cut.y1);
+        if (iy0 > r.y0) out.push_back(PresentRect{r.x0, r.y0, r.x1, iy0});
+        if (r.y1 > iy1) out.push_back(PresentRect{r.x0, iy1, r.x1, r.y1});
+        if (ix0 > r.x0) out.push_back(PresentRect{r.x0, iy0, ix0, iy1});
+        if (r.x1 > ix1) out.push_back(PresentRect{ix1, iy0, r.x1, iy1});
+    }
+}
+
+struct CompositorDrawWin {
+    recomp::gui::WindowManager::VisibleWindowSnap ws;
+    std::shared_ptr<recomp::gui::GdiObject> surf;
+    int32_t dst_x0 = 0;
+    int32_t dst_y0 = 0;
+    PresentRect clip{};
+};
+
+void blit_window_rect(uint8_t* dst, size_t dst_stride, const CompositorDrawWin& dw,
+                      const PresentRect& r, int32_t sc) noexcept {
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+    const uint8_t* wsrc = dw.surf->topdown_pixels();
+    const int32_t sw = dw.surf->width;
+    const int32_t sh = dw.surf->height;
+    const size_t wstride = static_cast<size_t>(sw) * 4u;
+    constexpr uint32_t kFallbackGrayRgba = 0xFFF0F0F0u;
+
+    if (sc == 1) {
+        const int32_t vx0 = std::clamp(dw.dst_x0, r.x0, r.x1);
+        const int32_t vx1 = std::clamp(dw.dst_x0 + sw, r.x0, r.x1);
+        for (int32_t y = r.y0; y < r.y1; ++y) {
+            const int32_t sy = y - dw.dst_y0;
+            uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+            if (sy < 0 || sy >= sh) {
+                fill_rgba32_row(dr + static_cast<size_t>(r.x0) * 4u, r.x1 - r.x0, kFallbackGrayRgba);
+                continue;
+            }
+            if (vx0 > r.x0) {
+                fill_rgba32_row(dr + static_cast<size_t>(r.x0) * 4u, vx0 - r.x0, kFallbackGrayRgba);
+            }
+            if (vx1 > vx0) {
+                const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
+                blit_bgra_to_rgba_opaque_row(dr + static_cast<size_t>(vx0) * 4u,
+                                             sr + static_cast<size_t>(vx0 - dw.dst_x0) * 4u,
+                                             vx1 - vx0);
+            }
+            if (r.x1 > vx1) {
+                fill_rgba32_row(dr + static_cast<size_t>(vx1) * 4u, r.x1 - vx1, kFallbackGrayRgba);
+            }
+        }
+        return;
+    }
+
+    for (int32_t y = r.y0; y < r.y1; ++y) {
+        const int32_t sy = (y - dw.dst_y0) / sc;
+        uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+        if (sy < 0 || sy >= sh) {
+            fill_rgba32_row(dr + static_cast<size_t>(r.x0) * 4u, r.x1 - r.x0, kFallbackGrayRgba);
+            continue;
+        }
+        const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
+        for (int32_t x = r.x0; x < r.x1; ++x) {
+            const int32_t sx = (x - dw.dst_x0) / sc;
+            uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+            if (sx < 0 || sx >= sw) {
+                dp[0] = 0xF0u; dp[1] = 0xF0u; dp[2] = 0xF0u; dp[3] = 255u;
+                continue;
+            }
+            const uint8_t* sp = sr + static_cast<size_t>(sx) * 4u;
+            dp[0] = sp[2]; // R <- BGRA.R
+            dp[1] = sp[1]; // G <- BGRA.G
+            dp[2] = sp[0]; // B <- BGRA.B
+            dp[3] = 255u;
+        }
+    }
+}
+
+inline void xor_caret_rect(uint8_t* dst, size_t dst_stride, const PresentRect& r) noexcept {
+    if (r.x1 <= r.x0 || r.y1 <= r.y0) return;
+    for (int32_t y = r.y0; y < r.y1; ++y) {
+        uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
+        for (int32_t x = r.x0; x < r.x1; ++x) {
+            uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
+            dp[0] ^= 0xFFu;
+            dp[1] ^= 0xFFu;
+            dp[2] ^= 0xFFu;
+            dp[3] = 255u;
+        }
+    }
+}
+
+std::mutex g_present_surface_state_mu;
+ANativeWindow* g_last_dataspace_win = nullptr;
+int32_t g_last_applied_dataspace = -1;
+
 } // namespace
 
 extern "C" {
@@ -583,23 +734,43 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     ANativeWindow* win = ANativeWindow_fromSurface(env, j_surface);
     if (!win) return JNI_FALSE;
 
-    if (ANativeWindow_setBuffersGeometry(win, snapshot_width, snapshot_height, WINDOW_FORMAT_RGBA_8888) != 0) {
-        ANativeWindow_release(win);
-        return JNI_FALSE;
-    }
-    const int32_t requested_data_space = g_present_data_space.load(std::memory_order_relaxed);
-    if (ANativeWindow_setBuffersDataSpace(win, requested_data_space) != 0) {
-        LOGW("nativePresentToSurface: ANativeWindow_setBuffersDataSpace failed (dataSpace=0x%x)",
-             requested_data_space);
-        if (requested_data_space == ADATASPACE_SRGB ||
-            ANativeWindow_setBuffersDataSpace(win, ADATASPACE_SRGB) != 0) {
+    const bool geometry_changed =
+        (ANativeWindow_getWidth(win) != snapshot_width) ||
+        (ANativeWindow_getHeight(win) != snapshot_height) ||
+        (ANativeWindow_getFormat(win) != WINDOW_FORMAT_RGBA_8888);
+    if (geometry_changed) {
+        if (ANativeWindow_setBuffersGeometry(win, snapshot_width, snapshot_height, WINDOW_FORMAT_RGBA_8888) != 0) {
             ANativeWindow_release(win);
             return JNI_FALSE;
         }
-        // Present the same sRGB pixel buffers instead of leaving the display
-        // permanently black on surfaces that reject the wide data space.
-        g_present_data_space.store(ADATASPACE_SRGB, std::memory_order_relaxed);
-        LOGW("nativePresentToSurface: fell back to ADATASPACE_SRGB");
+    }
+    const int32_t requested_data_space = g_present_data_space.load(std::memory_order_relaxed);
+    bool need_set_dataspace = geometry_changed;
+    {
+        std::lock_guard<std::mutex> lk(g_present_surface_state_mu);
+        if (g_last_dataspace_win != win || g_last_applied_dataspace != requested_data_space) {
+            need_set_dataspace = true;
+        }
+    }
+    if (need_set_dataspace) {
+        int32_t applied_data_space = requested_data_space;
+        if (ANativeWindow_setBuffersDataSpace(win, requested_data_space) != 0) {
+            LOGW("nativePresentToSurface: ANativeWindow_setBuffersDataSpace failed (dataSpace=0x%x)",
+                 requested_data_space);
+            if (requested_data_space == ADATASPACE_SRGB ||
+                ANativeWindow_setBuffersDataSpace(win, ADATASPACE_SRGB) != 0) {
+                ANativeWindow_release(win);
+                return JNI_FALSE;
+            }
+            // Present the same sRGB pixel buffers instead of leaving the display
+            // permanently black on surfaces that reject the wide data space.
+            applied_data_space = ADATASPACE_SRGB;
+            g_present_data_space.store(ADATASPACE_SRGB, std::memory_order_relaxed);
+            LOGW("nativePresentToSurface: fell back to ADATASPACE_SRGB");
+        }
+        std::lock_guard<std::mutex> lk(g_present_surface_state_mu);
+        g_last_dataspace_win = win;
+        g_last_applied_dataspace = applied_data_space;
     }
 
     ANativeWindow_Buffer out_buf{};
@@ -610,6 +781,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
 
     auto* dst = static_cast<uint8_t*>(out_buf.bits);
     const size_t dst_stride = static_cast<size_t>(out_buf.stride) * 4u;
+    constexpr uint32_t kBackdropRgba = 0xFF342E2Bu; // {0x2B, 0x2E, 0x34, 0xFF}
 
     bool composited_guest = false;
     if (snapshot_sai2_boot_started) {
@@ -620,6 +792,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
         const int32_t guest_top = 0;
         const auto caret = recomp::input::ImeBridge::instance().caret_render_state();
         const auto wins = recomp::gui::WindowManager::instance().get_visible_windows_in_z_order();
+        std::vector<CompositorDrawWin> draw_wins;
+        draw_wins.reserve(wins.size());
         for (const auto& ws : wins) {
             if (ws.clip_w <= 0 || ws.clip_h <= 0) continue;
             // Compositing is read-only: never allocate (or resurrect) a
@@ -642,21 +816,6 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
                     continue;
                 }
             }
-            if (!composited_guest) {
-                // Fill desktop backdrop once before blitting real SAI 2 windows
-                for (int32_t y = 0; y < out_buf.height; ++y) {
-                    uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-                    for (int32_t x = 0; x < out_buf.width; ++x) {
-                        dr[x * 4 + 0] = 0x2Bu;
-                        dr[x * 4 + 1] = 0x2Eu;
-                        dr[x * 4 + 2] = 0x34u;
-                        dr[x * 4 + 3] = 0xFFu;
-                    }
-                }
-                composited_guest = true;
-            }
-            const uint8_t* wsrc = surf->topdown_pixels();
-            const size_t wstride = static_cast<size_t>(surf->width) * 4u;
             const int32_t dst_x0 = ws.screen_x * sc;
             const int32_t dst_y0 = ws.screen_y * sc + guest_top;
             const int32_t dst_x1 = (ws.screen_x + ws.w) * sc;
@@ -669,46 +828,81 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
             const int32_t cy0 = std::max<int32_t>({0, dst_y0, clip_y0});
             const int32_t cx1 = std::min<int32_t>({out_buf.width, dst_x1, clip_x1});
             const int32_t cy1 = std::min<int32_t>({out_buf.height, dst_y1, clip_y1});
-            for (int32_t y = cy0; y < cy1; ++y) {
-                const int32_t sy = (y - dst_y0) / sc;
-                uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-                if (sy < 0 || sy >= surf->height) {
-                    for (int32_t x = cx0; x < cx1; ++x) {
-                        uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
-                        dp[0] = 0xF0u; dp[1] = 0xF0u; dp[2] = 0xF0u; dp[3] = 255u;
-                    }
-                    continue;
+            if (cx1 <= cx0 || cy1 <= cy0) continue;
+            draw_wins.push_back(CompositorDrawWin{ws, std::move(surf), dst_x0, dst_y0, PresentRect{cx0, cy0, cx1, cy1}});
+        }
+
+        if (!draw_wins.empty()) {
+            composited_guest = true;
+            std::vector<PresentRect> uncovered;
+            uncovered.reserve(32);
+            uncovered.push_back(PresentRect{0, 0, out_buf.width, out_buf.height});
+            std::vector<PresentRect> next_uncovered;
+            next_uncovered.reserve(32);
+            bool culling_overflow = false;
+
+            // Top-down opaque occlusion culling: each pixel is written at most once.
+            for (auto it = draw_wins.rbegin(); it != draw_wins.rend(); ++it) {
+                if (uncovered.empty()) break;
+                const auto& dw = *it;
+                const bool draw_caret = caret.visible && caret.has_pos && caret.hwnd == dw.ws.hwnd;
+                PresentRect caret_rect{};
+                if (draw_caret) {
+                    const int32_t kw = std::max<int32_t>(1, caret.width) * sc;
+                    const int32_t kh = std::max<int32_t>(1, caret.height) * sc;
+                    caret_rect.x0 = std::max<int32_t>(dw.clip.x0, (dw.ws.screen_x + caret.logical_x) * sc);
+                    caret_rect.y0 = std::max<int32_t>(dw.clip.y0, (dw.ws.screen_y + caret.logical_y) * sc + guest_top);
+                    caret_rect.x1 = std::min<int32_t>(dw.clip.x1, (dw.ws.screen_x + caret.logical_x) * sc + kw);
+                    caret_rect.y1 = std::min<int32_t>(dw.clip.y1, (dw.ws.screen_y + caret.logical_y) * sc + guest_top + kh);
                 }
-                const uint8_t* sr = wsrc + static_cast<size_t>(sy) * wstride;
-                for (int32_t x = cx0; x < cx1; ++x) {
-                    const int32_t sx = (x - dst_x0) / sc;
-                    uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
-                    if (sx < 0 || sx >= surf->width) {
-                        dp[0] = 0xF0u; dp[1] = 0xF0u; dp[2] = 0xF0u; dp[3] = 255u;
-                        continue;
+
+                for (const auto& u : uncovered) {
+                    const PresentRect vis{
+                        std::max(u.x0, dw.clip.x0),
+                        std::max(u.y0, dw.clip.y0),
+                        std::min(u.x1, dw.clip.x1),
+                        std::min(u.y1, dw.clip.y1),
+                    };
+                    if (vis.x1 <= vis.x0 || vis.y1 <= vis.y0) continue;
+                    blit_window_rect(dst, dst_stride, dw, vis, sc);
+                    if (draw_caret && caret_rect.x1 > caret_rect.x0 && caret_rect.y1 > caret_rect.y0) {
+                        const PresentRect cvis{
+                            std::max(vis.x0, caret_rect.x0),
+                            std::max(vis.y0, caret_rect.y0),
+                            std::min(vis.x1, caret_rect.x1),
+                            std::min(vis.y1, caret_rect.y1),
+                        };
+                        xor_caret_rect(dst, dst_stride, cvis);
                     }
-                    const uint8_t* sp = sr + static_cast<size_t>(sx) * 4u;
-                    dp[0] = sp[2]; // R <- BGRA.R
-                    dp[1] = sp[1]; // G <- BGRA.G
-                    dp[2] = sp[0]; // B <- BGRA.B
-                    dp[3] = 255u;
+                }
+
+                subtract_present_rect(uncovered, dw.clip, next_uncovered);
+                uncovered.swap(next_uncovered);
+                if (uncovered.size() > 128u) {
+                    culling_overflow = true;
+                    break;
                 }
             }
-            if (caret.visible && caret.has_pos && caret.hwnd == ws.hwnd) {
-                const int32_t kw = std::max<int32_t>(1, caret.width) * sc;
-                const int32_t kh = std::max<int32_t>(1, caret.height) * sc;
-                const int32_t kx0 = std::max<int32_t>(cx0, (ws.screen_x + caret.logical_x) * sc);
-                const int32_t ky0 = std::max<int32_t>(cy0, (ws.screen_y + caret.logical_y) * sc + guest_top);
-                const int32_t kx1 = std::min<int32_t>(cx1, (ws.screen_x + caret.logical_x) * sc + kw);
-                const int32_t ky1 = std::min<int32_t>(cy1, (ws.screen_y + caret.logical_y) * sc + guest_top + kh);
-                for (int32_t y = ky0; y < ky1; ++y) {
-                    uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-                    for (int32_t x = kx0; x < kx1; ++x) {
-                        uint8_t* dp = dr + static_cast<size_t>(x) * 4u;
-                        dp[0] ^= 0xFFu;
-                        dp[1] ^= 0xFFu;
-                        dp[2] ^= 0xFFu;
-                        dp[3] = 255u;
+
+            if (!culling_overflow) {
+                for (const auto& u : uncovered) {
+                    fill_rgba32_rect(dst, dst_stride, u, kBackdropRgba);
+                }
+            } else {
+                // Safe fallback if heavy window overlap fragments the uncovered region.
+                fill_rgba32_rect(dst, dst_stride, PresentRect{0, 0, out_buf.width, out_buf.height}, kBackdropRgba);
+                for (const auto& dw : draw_wins) {
+                    blit_window_rect(dst, dst_stride, dw, dw.clip, sc);
+                    if (caret.visible && caret.has_pos && caret.hwnd == dw.ws.hwnd) {
+                        const int32_t kw = std::max<int32_t>(1, caret.width) * sc;
+                        const int32_t kh = std::max<int32_t>(1, caret.height) * sc;
+                        const PresentRect caret_rect{
+                            std::max<int32_t>(dw.clip.x0, (dw.ws.screen_x + caret.logical_x) * sc),
+                            std::max<int32_t>(dw.clip.y0, (dw.ws.screen_y + caret.logical_y) * sc + guest_top),
+                            std::min<int32_t>(dw.clip.x1, (dw.ws.screen_x + caret.logical_x) * sc + kw),
+                            std::min<int32_t>(dw.clip.y1, (dw.ws.screen_y + caret.logical_y) * sc + guest_top + kh),
+                        };
+                        xor_caret_rect(dst, dst_stride, caret_rect);
                     }
                 }
             }
@@ -718,15 +912,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     if (!composited_guest) {
         // Never present the old host-drawn test canvas. Before SAI2's first
         // composited frame (and after it exits), show only a neutral backdrop.
-        for (int32_t y = 0; y < out_buf.height; ++y) {
-            uint8_t* dr = dst + static_cast<size_t>(y) * dst_stride;
-            for (int32_t x = 0; x < out_buf.width; ++x) {
-                dr[x * 4 + 0] = 0x2Bu;
-                dr[x * 4 + 1] = 0x2Eu;
-                dr[x * 4 + 2] = 0x34u;
-                dr[x * 4 + 3] = 0xFFu;
-            }
-        }
+        fill_rgba32_rect(dst, dst_stride, PresentRect{0, 0, out_buf.width, out_buf.height}, kBackdropRgba);
     }
 
     ANativeWindow_unlockAndPost(win);
