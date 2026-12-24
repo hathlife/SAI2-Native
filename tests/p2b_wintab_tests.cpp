@@ -9,6 +9,7 @@
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
+#include "win32_window_styles.hpp"
 
 #include <algorithm>
 #include <array>
@@ -203,7 +204,7 @@ bool test_history_expansion_and_dual_exports() {
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiCanvas", kHleDefWindowProcRip);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas", u"Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas", u"Canvas", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     // Drain initial WM_PAINT so queue is clean
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
@@ -310,7 +311,7 @@ bool test_anti_double_fire_and_ordinary_pen_mouse_messages() {
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiCanvas2", kHleDefWindowProcRip);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas2", u"Canvas2", 0x10000000u, 0, 0, 1920, 1080, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas2", u"Canvas2", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
@@ -492,7 +493,7 @@ bool test_palm_rejection_eraser_and_ring_edge_preservation() {
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiCanvas3", kHleDefWindowProcRip);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas3", u"Canvas3", 0x10000000u, 0, 0, 1920, 1080, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiCanvas3", u"Canvas3", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
 
     LogContextW lc{};
     wt.wt_info_w(kWtiDefSysCtx, 0, &lc);
@@ -644,7 +645,7 @@ bool test_stylus_cancel_recovery_and_ring_priority() {
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiCanvasRecovery", kHleDefWindowProcRip);
     const uint64_t hwnd = wm.create_window_ex_w(
-        0, u"SaiCanvasRecovery", u"Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+        0, u"SaiCanvasRecovery", u"Canvas", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
@@ -764,7 +765,7 @@ bool test_menu_capture_not_preempted_by_fresh_down() {
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     wm.register_class_w(u"SaiMenuBar", kHleDefWindowProcRip);
     const uint64_t hwnd = wm.create_window_ex_w(
-        0, u"SaiMenuBar", u"Menu", 0x10000000u, 0, 0, 1920, 1080, 0);
+        0, u"SaiMenuBar", u"Menu", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
@@ -847,7 +848,7 @@ bool test_windows_ink_default_pointer_pen_channel() {
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     wm.register_class_w(u"SaiInkCanvas", kHleDefWindowProcRip);
     const uint64_t hwnd = wm.create_window_ex_w(
-        0, u"SaiInkCanvas", u"Ink Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+        0, u"SaiInkCanvas", u"Ink Canvas", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 tmp{};
     while (wm.fetch_message(&tmp, 0, 0, 0, false, true)) {}
 
@@ -1007,7 +1008,7 @@ bool test_palm_grip_touch_rollback_before_pen() {
         router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
         wm.register_class_w(u"SaiPalmCanvas", kHleDefWindowProcRip);
         return wm.create_window_ex_w(
-            0, u"SaiPalmCanvas", u"Palm Canvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+            0, u"SaiPalmCanvas", u"Palm Canvas", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     };
     auto finger_pkt = [](int32_t device, int32_t pointer_id, InputAction action,
                          float x, float y, uint64_t time_ms) {
@@ -1179,7 +1180,7 @@ bool test_windows_ink_pointer_snapshot_generations() {
     pointer.reset_for_tests();
     wm.set_desktop_metrics(1920, 1080, 1.0f);
     wm.register_class_w(u"SaiInkRing", kHleDefWindowProcRip);
-    wm.create_window_ex_w(0, u"SaiInkRing", u"Ink Ring", 0x10000000u, 0, 0, 1920, 1080, 0);
+    wm.create_window_ex_w(0, u"SaiInkRing", u"Ink Ring", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 msg{};
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
 
@@ -1247,7 +1248,7 @@ bool test_pointer_defwndproc_promotion_and_msg_time() {
     };
     const uint64_t proc = wm.register_native_wndproc(wndproc);
     wm.register_class_w(u"SaiInkDefWnd", proc);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiInkDefWnd", u"Ink DefWnd", 0x10000000u,
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiInkDefWnd", u"Ink DefWnd", recomp::win32::kWsVisible,
                                                  10, 20, 800, 600, 0);
     WinMsg64 msg{};
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
@@ -1350,9 +1351,9 @@ bool test_canvas_touch_gesture_disambiguation_and_injection() {
             return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
         });
     const uint16_t atom = wm.register_class_w(u"SaiGestureTest", proc);
-    const uint64_t main = wm.create_window_ex_w(0, u"SaiGestureTest", u"main", 0x10000000u,
+    const uint64_t main = wm.create_window_ex_w(0, u"SaiGestureTest", u"main", recomp::win32::kWsVisible,
                                                  0, 0, 1696, 1087, 0);
-    const uint64_t pane = wm.create_window_ex_w(0, u"SaiGestureTest", u"pane", 0x50000000u,
+    const uint64_t pane = wm.create_window_ex_w(0, u"SaiGestureTest", u"pane", (recomp::win32::kWsChild | recomp::win32::kWsVisible),
                                                  273, 74, 1173, 988, main);
     const uint64_t canvas = wm.create_window_ex_w(0, u"SaiGestureTest", u"canvas", 0x56000400u,
                                                   0, 0, 1173, 988, pane);
@@ -1479,7 +1480,7 @@ bool test_nonclient_hit_cache_rebuilds_before_guest_dispatch() {
     };
     const uint64_t native = wm.register_native_wndproc(proc);
     wm.register_class_w(u"SaiNcCacheTest", native);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiNcCacheTest", u"Options view", 0x10000000u,
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SaiNcCacheTest", u"Options view", recomp::win32::kWsVisible,
                                                 100, 100, 600, 400, 0);
     if (!hwnd) return false;
     wm.rebuild_nonclient_hit_cache(hwnd);
@@ -1714,7 +1715,7 @@ bool test_wintab_eraser_skips_windows_pointer() {
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiEraserCanvas", kHleDefWindowProcRip);
     const uint64_t hwnd =
-        wm.create_window_ex_w(0, u"SaiEraserCanvas", u"EraserCanvas", 0x10000000u, 0, 0, 1920, 1080, 0);
+        wm.create_window_ex_w(0, u"SaiEraserCanvas", u"EraserCanvas", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 msg{};
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
     LogContextW lc{};
@@ -1766,9 +1767,9 @@ bool test_mapped_mouse_cross_window_and_cursor_pos() {
     wm.register_class_w(u"SaiMappedA", kHleDefWindowProcRip);
     wm.register_class_w(u"SaiMappedB", kHleDefWindowProcRip);
     const uint64_t hwnd_a =
-        wm.create_window_ex_w(0, u"SaiMappedA", u"A", 0x10000000u, 0, 0, 800, 1080, 0);
+        wm.create_window_ex_w(0, u"SaiMappedA", u"A", recomp::win32::kWsVisible, 0, 0, 800, 1080, 0);
     const uint64_t hwnd_b =
-        wm.create_window_ex_w(0, u"SaiMappedB", u"B", 0x10000000u, 900, 0, 800, 1080, 0);
+        wm.create_window_ex_w(0, u"SaiMappedB", u"B", recomp::win32::kWsVisible, 900, 0, 800, 1080, 0);
     WinMsg64 msg{};
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
 
@@ -1842,7 +1843,7 @@ bool test_wintab_eraser_requires_applied_override() {
     router.set_surface_metrics(1920.0f, 1080.0f, 1.0f);
     wm.register_class_w(u"SaiEraserGated", kHleDefWindowProcRip);
     const uint64_t hwnd =
-        wm.create_window_ex_w(0, u"SaiEraserGated", u"EraserGated", 0x10000000u, 0, 0, 1920, 1080, 0);
+        wm.create_window_ex_w(0, u"SaiEraserGated", u"EraserGated", recomp::win32::kWsVisible, 0, 0, 1920, 1080, 0);
     WinMsg64 msg{};
     while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
     LogContextW lc{};

@@ -31,6 +31,7 @@
 #include "application_runtime.hpp"
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
+#include "win32_window_styles.hpp"
 #include "wgl_angle_proxy.hpp"
 #include "wintab_hle.hpp"
 
@@ -1009,7 +1010,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                         else if (s.nc_mouse_hit == 9 /*HTMAXBUTTON*/) {
                             const uint32_t style = static_cast<uint32_t>(
                                 wm.get_window_long_ptr_w(s.close_target, recomp::gui::kGwlStyle));
-                            command = (style & 0x01000000u /*WS_MAXIMIZE*/) != 0
+                            command = (style & recomp::win32::kWsMaximize) != 0
                                           ? 0xF120u /*SC_RESTORE*/ : 0xF030u /*SC_MAXIMIZE*/;
                         }
                         wm.post_message_hwnd(s.close_target, recomp::gui::kWmSysCommand, command, 0LL);
@@ -1043,7 +1044,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                         int32_t ny = s.caption_start_window_y + gy_frame - s.caption_start_pointer_y;
                         const uint32_t style = static_cast<uint32_t>(
                             wm.get_window_long_ptr_w(s.nc_mouse_hwnd, recomp::gui::kGwlStyle));
-                        if ((style & 0x40000000u /*WS_CHILD*/) == 0) {
+                        if ((style & recomp::win32::kWsChild) == 0) {
                             const int32_t desk_w = wm.get_system_metrics(recomp::gui::kSmCxScreen);
                             const int32_t desk_h = wm.get_system_metrics(recomp::gui::kSmCyScreen);
                             const int32_t width = current.right - current.left;
@@ -1108,8 +1109,8 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
             int hit_code = wm.nonclient_hit_test_cached(nc_target, gx, gy_frame);
             const uint32_t target_style = static_cast<uint32_t>(
                 wm.get_window_long_ptr_w(nc_target, recomp::gui::kGwlStyle));
-            if ((target_style & 0x20000000u /*WS_MINIMIZE*/) != 0 &&
-                (target_style & 0x40000000u /*WS_CHILD*/) == 0) {
+            if ((target_style & recomp::win32::kWsMinimize) != 0 &&
+                (target_style & recomp::win32::kWsChild) == 0) {
                 recomp::gui::WinRect wr{};
                 if (wm.get_window_rect_local(nc_target, &wr)) {
                     const int iconic_hit = recomp::input::iconic_main_caption_hit(
@@ -1134,7 +1135,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                     // A strip reached through a pre-policy/minimized state still
                     // keeps its restore recovery; normal primary caption actions
                     // are not accepted by the fullscreen HUD profile.
-                    const bool iconic_restore = hit_code == 9 && (target_style & 0x20000000u) != 0;
+                    const bool iconic_restore = hit_code == 9 && (target_style & recomp::win32::kWsMinimize) != 0;
                     if (!iconic_restore) {
                         if (act == InputAction::Down) {
                             s.primary_chrome_suppressed = true;

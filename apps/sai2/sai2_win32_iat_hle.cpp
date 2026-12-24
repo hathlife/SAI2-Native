@@ -29,6 +29,7 @@
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 #include "win32_status.hpp"
+#include "win32_window_styles.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1846,7 +1847,7 @@ void u32_CreateWindowExW(CPUContext* c) {
     if (hwnd) {
         if (parent != 0 &&
             parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
-            cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0 &&
+            cname == u"sflRootWindow" && (style & recomp::win32::kWsChild) == 0 &&
             sfl_default_position) {
             if (w == 140 && h == 26) {
                 // Defer default centering until the first non-zero self-layout
@@ -1866,7 +1867,7 @@ void u32_CreateWindowExW(CPUContext* c) {
         }
         if (parent != 0 &&
             parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
-            cname == u"sflRootWindow" && (style & 0x40000000u /*WS_CHILD*/) == 0) {
+            cname == u"sflRootWindow" && (style & recomp::win32::kWsChild) == 0) {
             // SAI's Filter/Adjustment function panes are owned modal roots.
             // Opening one retags the owner and docks' non-client state before
             // its controls exist. SAI repaints the new pane, but the old
@@ -1912,7 +1913,8 @@ void u32_DestroyWindow(CPUContext* c) {
     const bool owned_ui_root =
         hwnd != 0 && hwnd != tel().primary_hwnd.load(std::memory_order_relaxed) &&
         wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed) &&
-        (static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16)) & 0x40000000u) == 0;
+        (static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, recomp::gui::kGwlStyle)) &
+         recomp::win32::kWsChild) == 0;
     const bool destroyed = wm.destroy_window(hwnd);
     c->gpr[0] = destroyed ? 1ULL : 0ULL;
     if (destroyed && owned_ui_root) {
@@ -1938,8 +1940,10 @@ void u32_DestroyWindow(CPUContext* c) {
 // SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO+0xc0.
 // That layout is private to the pinned sai2.exe build: every access below is
 // gated by the mapped PE image identity and a low-39-bit range check.
-static constexpr uint32_t kSflCaptionBits = 0x00049000u; // WS_THICKFRAME + SFL caption flags
-static constexpr uint32_t kSflPlacementBits = 0x21000000u; // WS_MAXIMIZE | WS_MINIMIZE
+static constexpr uint32_t kSflCaptionBits =
+    recomp::win32::kWsThickFrame | 0x00009000u; // SFL-private caption flags
+static constexpr uint32_t kSflPlacementBits =
+    recomp::win32::kWsMaximize | recomp::win32::kWsMinimize;
 static constexpr uint32_t kSflWinInfoStyleOffset = 0xc0u;
 static constexpr uint32_t kPinnedSai2SizeOfImage = 0x00534000u;
 static constexpr uint32_t kPinnedSai2Timestamp = 0x6b1540f5u;
@@ -2009,7 +2013,8 @@ static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bi
     const bool primary = hwnd == tel().primary_hwnd.load(std::memory_order_relaxed);
     if (primary) {
         // SFL paints and hit-tests its own caption boxes from these style bits.
-        constexpr uint32_t kMinMaxBoxes = 0x00030000u; // WS_MINIMIZEBOX|WS_MAXIMIZEBOX
+        constexpr uint32_t kMinMaxBoxes =
+            recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox;
         keep_bits |= kMinMaxBoxes;
         if (!recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode())) {
             placement_bits &= ~kMinMaxBoxes;
@@ -2143,15 +2148,19 @@ void u32_ShowWindow(CPUContext* c) {
     auto& wm = recomp::gui::WindowManager::instance();
     const uint32_t old_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16));
     const bool owned_ui_root =
-        !sfl_primary && a1(c) != 0 && (old_style & 0x40000000u /*WS_CHILD*/) == 0 &&
+        !sfl_primary && a1(c) != 0 && (old_style & recomp::win32::kWsChild) == 0 &&
         wm.get_parent(a1(c)) == tel().primary_hwnd.load(std::memory_order_relaxed);
-    const bool sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
-                                     (old_style & 0x00049000u) == 0x00049000u;
+    const bool sfl_decorated_child = (old_style & recomp::win32::kWsChild) != 0 &&
+                                     (old_style & kSflCaptionBits) == kSflCaptionBits;
     if (sfl_decorated_child || sfl_primary) {
         uint32_t predicted = old_style;
-        if (cmd == 3) predicted = (predicted | 0x01000000u) & ~0x20000000u;
-        else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) predicted = (predicted | 0x20000000u) & ~0x01000000u;
-        else if (cmd == 9 || cmd == 1) predicted &= ~0x21000000u;
+        if (cmd == 3) {
+            predicted = (predicted | recomp::win32::kWsMaximize) & ~recomp::win32::kWsMinimize;
+        } else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) {
+            predicted = (predicted | recomp::win32::kWsMinimize) & ~recomp::win32::kWsMaximize;
+        } else if (cmd == 9 || cmd == 1) {
+            predicted &= ~kSflPlacementBits;
+        }
         // Publish the placement bit before ShowWindow sends WM_MOVE/WM_SIZE.
         // SFL's layout code reads this word while deciding whether the new
         // size is the document's normal (restored) rectangle.
@@ -2253,8 +2262,8 @@ void u32_SetWindowPos(CPUContext* c) {
     }
     const uint32_t window_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(hwnd, -16));
     const bool owned_floating_root =
-        hwnd != 0 && (window_style & 0x40000000u /*WS_CHILD*/) == 0 &&
-        (window_style & 0x02000000u /*WS_CLIPCHILDREN*/) != 0 &&
+        hwnd != 0 && (window_style & recomp::win32::kWsChild) == 0 &&
+        (window_style & recomp::win32::kWsClipChildren) != 0 &&
         wm.get_parent(hwnd) == tel().primary_hwnd.load(std::memory_order_relaxed);
     bool centered_floating_root = false;
     if (owned_floating_root && cx > 0 && cy > 0 && (flags & 0x0002u /*SWP_NOMOVE*/) != 0) {
@@ -2365,13 +2374,13 @@ void u32_IsZoomed(CPUContext* c) {
     note_api(1, "user32!IsZoomed");
     const int64_t style = recomp::gui::WindowManager::instance().get_window_long_ptr_w(
         a1(c), recomp::gui::kGwlStyle);
-    c->gpr[0] = (static_cast<uint32_t>(style) & 0x01000000u /*WS_MAXIMIZE*/) != 0 ? 1ULL : 0ULL;
+    c->gpr[0] = (static_cast<uint32_t>(style) & recomp::win32::kWsMaximize) != 0 ? 1ULL : 0ULL;
 }
 void u32_IsIconic(CPUContext* c) {
     note_api(1, "user32!IsIconic");
     const int64_t style = recomp::gui::WindowManager::instance().get_window_long_ptr_w(
         a1(c), recomp::gui::kGwlStyle);
-    c->gpr[0] = (static_cast<uint32_t>(style) & 0x20000000u /*WS_MINIMIZE*/) != 0 ? 1ULL : 0ULL;
+    c->gpr[0] = (static_cast<uint32_t>(style) & recomp::win32::kWsMinimize) != 0 ? 1ULL : 0ULL;
 }
 void u32_GetParent(CPUContext* c) {
     note_api(1, "user32!GetParent");
@@ -2407,7 +2416,7 @@ void u32_SetParent(CPUContext* c) {
             // WM_CREATE, shrinks the docked child to zero and reparents it.
             // Resize the new floating frame first so the reparented child gets
             // valid client bounds on its very first WM_WINDOWPOSCHANGED.
-            if ((root_style & 0x40000000u) == 0 && root_w == 140 && root_h == 26 &&
+            if ((root_style & recomp::win32::kWsChild) == 0 && root_w == 140 && root_h == 26 &&
                 wm.get_parent(new_parent) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
                 const auto centered = recomp::host::sai2_centered_default_rect(
                     wm.get_system_metrics(recomp::gui::kSmCxScreen),
@@ -2574,7 +2583,7 @@ void u32_SetWindowLongPtrW(CPUContext* c) {
     if (static_cast<int32_t>(a2(c)) == -16 /*GWL_STYLE*/) {
         const uint32_t old_style = static_cast<uint32_t>(
             recomp::gui::WindowManager::instance().get_window_long_ptr_w(a1(c), -16));
-        sfl_decorated_child = (old_style & 0x40000000u) != 0 &&
+        sfl_decorated_child = (old_style & recomp::win32::kWsChild) != 0 &&
                               (old_style & kSflCaptionBits) == kSflCaptionBits;
         sfl_primary = a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed);
     }

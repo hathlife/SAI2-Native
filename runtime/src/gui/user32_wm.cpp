@@ -3,6 +3,7 @@
 #include "ime_bridge.hpp"
 #include "pointer_hle.hpp"
 #include "user32_queue.hpp"
+#include "win32_window_styles.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -99,8 +100,8 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         obj->restore_w = actual_w;
         obj->restore_h = actual_h;
         obj->client_rect = WinRect{0, 0, obj->w, obj->h};
-        obj->visible = (style & 0x10000000u /*WS_VISIBLE*/) != 0;
-        obj->enabled = (style & 0x08000000u /*WS_DISABLED*/) == 0;
+        obj->visible = (style & recomp::win32::kWsVisible) != 0;
+        obj->enabled = (style & recomp::win32::kWsDisabled) == 0;
         const bool has_area = obj->w > 0 && obj->h > 0;
         obj->needs_paint = obj->visible && has_area;
         if (obj->visible && has_area) {
@@ -112,7 +113,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         // list. For an owned popup/top-level, hwndParent stores the owner;
         // treating it as a child duplicates it in the z-order compositor and
         // makes EnumChildWindows descend into independent owned windows.
-        if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0) {
+        if (parent_hwnd != 0 && (style & recomp::win32::kWsChild) != 0) {
             auto pit = windows_.find(parent_hwnd);
             if (pit != windows_.end() && pit->second) {
                 auto& siblings = pit->second->children;
@@ -217,9 +218,9 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
     // Real Windows notifies the parent after a child has been created. SFL uses
     // WM_PARENTNOTIFY to register dynamically created document/view windows and
     // to make their canvas visible. WS_EX_NOPARENTNOTIFY suppresses it.
-    if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0 &&
-        (style & 0x80000000u /*WS_POPUP*/) == 0 &&
-        (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
+    if (parent_hwnd != 0 && (style & recomp::win32::kWsChild) != 0 &&
+        (style & recomp::win32::kWsPopup) == 0 &&
+        (ex_style & recomp::win32::kWsExNoParentNotify) == 0) {
         uint64_t parent_proc = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -232,7 +233,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
                                static_cast<int64_t>(hwnd));
         }
     }
-    if ((style & 0x10000000u) != 0 && actual_w > 0 && actual_h > 0) {
+    if ((style & recomp::win32::kWsVisible) != 0 && actual_w > 0 && actual_h > 0) {
         request_nonclient_paint(hwnd, true);
         notify_compositor_unlocked();
     }
@@ -271,7 +272,7 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
             if (oit == windows_.end() || !oit->second) continue;
             const auto& candidate = oit->second;
             if (!candidate->destroyed && candidate->parent_hwnd == hwnd &&
-                (candidate->style & 0x40000000u /*WS_CHILD*/) == 0) {
+                (candidate->style & recomp::win32::kWsChild) == 0) {
                 owned.push_back(oh);
             }
         }
@@ -285,9 +286,9 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
     // Windows sends WM_PARENTNOTIFY before a child is hidden/destroyed too.
     // SFL relies on the matching WM_DESTROY notification to detach per-view
     // paint state; skipping it leaves the parent painting a freed document.
-    if (parent_hwnd != 0 && (style & 0x40000000u /*WS_CHILD*/) != 0 &&
-        (style & 0x80000000u /*WS_POPUP*/) == 0 &&
-        (ex_style & 0x00000001u /*WS_EX_NOPARENTNOTIFY*/) == 0) {
+    if (parent_hwnd != 0 && (style & recomp::win32::kWsChild) != 0 &&
+        (style & recomp::win32::kWsPopup) == 0 &&
+        (ex_style & recomp::win32::kWsExNoParentNotify) == 0) {
         uint64_t parent_proc = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -354,8 +355,8 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         was_visible = it->second->visible;
         now_visible = (cmd_show != 0);
         it->second->visible = now_visible;
-        if (now_visible) it->second->style |= 0x10000000u /*WS_VISIBLE*/;
-        else it->second->style &= ~0x10000000u /*WS_VISIBLE*/;
+        if (now_visible) it->second->style |= recomp::win32::kWsVisible;
+        else it->second->style &= ~recomp::win32::kWsVisible;
         // SW_SHOWMAXIMIZED / SW_MAXIMIZE and SW_RESTORE change placement, not
         // just visibility. SAI's caption buttons call ShowWindow(SW_SHOWMAXIMIZED)
         // for a document child; maximize it inside its parent's client area.
@@ -382,13 +383,13 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
             }
             win.maximized = true;
             win.minimized = false;
-            win.style |= 0x01000000u /*WS_MAXIMIZE*/;
-            win.style &= ~0x20000000u /*WS_MINIMIZE*/;
+            win.style |= recomp::win32::kWsMaximize;
+            win.style &= ~recomp::win32::kWsMinimize;
             target_x = 0;
             target_y = 0;
             target_w = desktop_w_.load(std::memory_order_relaxed);
             target_h = desktop_h_.load(std::memory_order_relaxed);
-            if ((win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+            if ((win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
                 // A native maximized resizable window extends its invisible
                 // resize frame beyond the monitor, leaving the visible client
                 // edge-to-edge. SFL paints its frame inside GetWindowRect, so
@@ -399,7 +400,7 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
                     target_x = -frame_x;
                     target_w += frame_x * 2;
                 }
-            } else if ((win.style & 0x40000000u /*WS_CHILD*/) != 0 && win.parent_hwnd != 0) {
+            } else if ((win.style & recomp::win32::kWsChild) != 0 && win.parent_hwnd != 0) {
                 auto pit = windows_.find(win.parent_hwnd);
                 if (pit != windows_.end() && pit->second) {
                     const auto& pc = pit->second->client_rect;
@@ -418,8 +419,8 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
             }
             win.minimized = true;
             win.maximized = false;
-            win.style |= 0x20000000u /*WS_MINIMIZE*/;
-            win.style &= ~0x01000000u /*WS_MAXIMIZE*/;
+            win.style |= recomp::win32::kWsMinimize;
+            win.style &= ~recomp::win32::kWsMaximize;
             target_x = win.restore_x;
             target_y = win.restore_y;
             target_w = std::min<int32_t>(win.restore_w, 160);
@@ -429,7 +430,7 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         } else if (want_restore && (win.maximized || win.minimized)) {
             win.maximized = false;
             win.minimized = false;
-            win.style &= ~(0x01000000u | 0x20000000u) /*WS_MAXIMIZE|WS_MINIMIZE*/;
+            win.style &= ~(recomp::win32::kWsMaximize | recomp::win32::kWsMinimize) /*WS_MAXIMIZE|WS_MINIMIZE*/;
             target_x = win.restore_x;
             target_y = win.restore_y;
             target_w = win.restore_w;
@@ -481,8 +482,8 @@ bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
         previously_enabled = it->second->enabled;
         changed = previously_enabled != enable;
         it->second->enabled = enable;
-        if (enable) it->second->style &= ~0x08000000u; // WS_DISABLED
-        else it->second->style |= 0x08000000u;
+        if (enable) it->second->style &= ~recomp::win32::kWsDisabled; // WS_DISABLED
+        else it->second->style |= recomp::win32::kWsDisabled;
         if (changed) {
             it->second->needs_paint = true;
             it->second->dirty_rect = WinRect{0, 0, it->second->w, it->second->h};
@@ -498,7 +499,7 @@ bool WindowManager::enable_window(uint64_t hwnd, bool enable) {
                     }
                     auto cit = windows_.find(current);
                     if (cit == windows_.end() || !cit->second ||
-                        (cit->second->style & 0x40000000u /*WS_CHILD*/) == 0) break;
+                        (cit->second->style & recomp::win32::kWsChild) == 0) break;
                     current = cit->second->parent_hwnd;
                 }
             }
@@ -521,7 +522,7 @@ bool WindowManager::is_window_enabled(uint64_t hwnd) const {
     for (unsigned depth = 0; current != 0 && depth < 32u; ++depth) {
         auto it = windows_.find(current);
         if (it == windows_.end() || !it->second || it->second->destroyed || !it->second->enabled) return false;
-        if ((it->second->style & 0x40000000u /*WS_CHILD*/) == 0) return true;
+        if ((it->second->style & recomp::win32::kWsChild) == 0) return true;
         current = it->second->parent_hwnd;
     }
     return current == 0;
@@ -615,13 +616,13 @@ bool WindowManager::get_window_rect(uint64_t hwnd, WinRect* out_rect) const {
     const auto& w = *it->second;
     int32_t ox = w.x;
     int32_t oy = w.y;
-    uint64_t cur = ((w.style & 0x40000000u) != 0) ? w.parent_hwnd : 0ULL;
+    uint64_t cur = ((w.style & recomp::win32::kWsChild) != 0) ? w.parent_hwnd : 0ULL;
     for (int depth = 0; cur != 0 && depth < 32; ++depth) {
         auto pit = windows_.find(cur);
         if (pit == windows_.end() || !pit->second) break;
         ox += pit->second->x + pit->second->client_rect.left;
         oy += pit->second->y + pit->second->client_rect.top;
-        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+        cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
     }
     out_rect->left = ox;
     out_rect->top = oy;
@@ -656,13 +657,13 @@ bool WindowManager::get_window_placement(uint64_t hwnd, uint32_t* show_cmd, WinR
     // the ancestor chain (the same coordinate transform as GetWindowRect).
     int32_t ox = w.restore_x;
     int32_t oy = w.restore_y;
-    uint64_t cur = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) ? w.parent_hwnd : 0ULL;
+    uint64_t cur = ((w.style & recomp::win32::kWsChild) != 0) ? w.parent_hwnd : 0ULL;
     for (int depth = 0; cur != 0 && depth < 32; ++depth) {
         auto pit = windows_.find(cur);
         if (pit == windows_.end() || !pit->second) break;
         ox += pit->second->x + pit->second->client_rect.left;
         oy += pit->second->y + pit->second->client_rect.top;
-        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+        cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
     }
     normal_rect->left = ox;
     normal_rect->top = oy;
@@ -839,7 +840,7 @@ int WindowManager::nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, in
     int32_t ox = w.x;
     int32_t oy = w.y;
     int32_t sx = screen_x, sy = screen_y;
-    if ((w.style & 0x40000000u) != 0) {
+    if ((w.style & recomp::win32::kWsChild) != 0) {
         // Convert the point to this window's outer-local frame by using its
         // screen origin from the same coordinate walk as snapshots.
         uint64_t cur = w.parent_hwnd;
@@ -848,7 +849,7 @@ int WindowManager::nonclient_hit_test_cached(uint64_t hwnd, int32_t screen_x, in
             if (pit == windows_.end() || !pit->second) break;
             ox += pit->second->x + pit->second->client_rect.left;
             oy += pit->second->y + pit->second->client_rect.top;
-            cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+            cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
         }
     }
     const int32_t lx = sx - ox;
@@ -895,7 +896,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         auto& win = *it->second;
         int32_t cl_w = requested_w;
         int32_t cl_h = requested_h;
-        if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+        if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
             const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
             const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
             if (desk_w > 0 && desk_h > 0) {
@@ -997,7 +998,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         if ((flags & kSwpNoSize) == 0) {
             int32_t cl_w = std::max<int32_t>(0, cx);
             int32_t cl_h = std::max<int32_t>(0, cy);
-            if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+            if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
                 const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
                 const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
                 if (desk_w > 0 && desk_h > 0) {
@@ -1018,11 +1019,11 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         }
         if (flags & kSwpShowWindow) {
             win.visible = true;
-            win.style |= 0x10000000u /*WS_VISIBLE*/;
+            win.style |= recomp::win32::kWsVisible;
         }
         if (flags & kSwpHideWindow) {
             win.visible = false;
-            win.style &= ~0x10000000u /*WS_VISIBLE*/;
+            win.style &= ~recomp::win32::kWsVisible;
         }
         vis_changed = (win.visible != was_vis);
         if (!win.maximized && !win.minimized) {
@@ -1123,7 +1124,7 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
             if ((item.flags & kSwpNoSize) == 0) {
                 int32_t cl_w = std::max<int32_t>(0, item.cx);
                 int32_t cl_h = std::max<int32_t>(0, item.cy);
-                if (win.maximized && (win.style & 0x40000000u /*WS_CHILD*/) == 0 && win.parent_hwnd == 0) {
+                if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
                     if (desk_w > 0 && desk_h > 0) {
                         const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
                         cl_w = desk_w + frame_x * 2;
@@ -1144,11 +1145,11 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
             }
             if (item.flags & kSwpShowWindow) {
                 win.visible = true;
-                win.style |= 0x10000000u /*WS_VISIBLE*/;
+                win.style |= recomp::win32::kWsVisible;
             }
             if (item.flags & kSwpHideWindow) {
                 win.visible = false;
-                win.style &= ~0x10000000u /*WS_VISIBLE*/;
+                win.style &= ~recomp::win32::kWsVisible;
             }
             ae.vis_changed = (win.visible != was_vis);
             if (!win.maximized && !win.minimized) {
@@ -1318,7 +1319,7 @@ uint64_t WindowManager::get_ancestor(uint64_t hwnd, uint32_t flags) const {
         for (int depth = 0; depth < 64; ++depth) {
             auto cit = windows_.find(cur);
             if (cit == windows_.end() || !cit->second) break;
-            if ((cit->second->style & 0x40000000u /*WS_CHILD*/) == 0 || cit->second->parent_hwnd == 0) {
+            if ((cit->second->style & recomp::win32::kWsChild) == 0 || cit->second->parent_hwnd == 0) {
                 return cur;
             }
             cur = cit->second->parent_hwnd;
@@ -1351,7 +1352,7 @@ uint64_t WindowManager::set_parent(uint64_t hwnd, uint64_t new_parent) {
         }
     }
     it->second->parent_hwnd = new_parent;
-    if (new_parent != 0 && (it->second->style & 0x40000000u /*WS_CHILD*/) != 0) {
+    if (new_parent != 0 && (it->second->style & recomp::win32::kWsChild) != 0) {
         auto np = windows_.find(new_parent);
         if (np != windows_.end() && np->second) {
             auto& ch = np->second->children;
@@ -1384,7 +1385,7 @@ bool WindowManager::is_window_visible(uint64_t hwnd) const {
         auto it = windows_.find(cur);
         if (it == windows_.end() || !it->second) return false;
         if (!it->second->visible) return false;
-        if ((it->second->style & 0x40000000u /*WS_CHILD*/) == 0 || it->second->parent_hwnd == 0) {
+        if ((it->second->style & recomp::win32::kWsChild) == 0 || it->second->parent_hwnd == 0) {
             return true;
         }
         cur = it->second->parent_hwnd;
@@ -1450,7 +1451,7 @@ std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
         auto it = windows_.find(h);
         if (it != windows_.end() && it->second && !it->second->destroyed &&
             it->second->owner_tid == tid &&
-            (it->second->style & 0x40000000u /*WS_CHILD*/) == 0) {
+            (it->second->style & recomp::win32::kWsChild) == 0) {
             out.push_back(h);
         }
     }
@@ -1468,7 +1469,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
             if (it == windows_.end() || !it->second || !it->second->visible) return;
             const auto& w = *it->second;
             if (w.w <= 0 || w.h <= 0) return;
-            const bool is_child_win = ((w.style & 0x40000000u /*WS_CHILD*/) != 0) && (w.parent_hwnd != 0);
+            const bool is_child_win = ((w.style & recomp::win32::kWsChild) != 0) && (w.parent_hwnd != 0);
             // WS_CHILD x/y are relative to the parent's client origin, not its
             // outer frame/title bar.
             const int32_t sx = is_child_win ? (parent_client_sx + w.x) : w.x;
@@ -1501,7 +1502,7 @@ std::vector<WindowManager::VisibleWindowSnap> WindowManager::get_visible_windows
     for (uint64_t h : z_order_) {
         auto it = windows_.find(h);
         if (it == windows_.end() || !it->second || !it->second->visible) continue;
-        const bool is_child_win = ((it->second->style & 0x40000000u) != 0) && (it->second->parent_hwnd != 0);
+        const bool is_child_win = ((it->second->style & recomp::win32::kWsChild) != 0) && (it->second->parent_hwnd != 0);
         if (is_child_win) continue; // Children are emitted right after their parent
         emit_tree(h, 0, 0, 0, true, nullptr);
     }
@@ -1514,13 +1515,13 @@ bool WindowManager::screen_to_client_coords(uint64_t hwnd, int32_t sx, int32_t s
     if (it == windows_.end() || !it->second) return false;
     int32_t ox = it->second->x + it->second->client_rect.left;
     int32_t oy = it->second->y + it->second->client_rect.top;
-    uint64_t cur = ((it->second->style & 0x40000000u) != 0) ? it->second->parent_hwnd : 0ULL;
+    uint64_t cur = ((it->second->style & recomp::win32::kWsChild) != 0) ? it->second->parent_hwnd : 0ULL;
     for (int depth = 0; cur != 0 && depth < 32; ++depth) {
         auto pit = windows_.find(cur);
         if (pit == windows_.end() || !pit->second) break;
         ox += pit->second->x + pit->second->client_rect.left;
         oy += pit->second->y + pit->second->client_rect.top;
-        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+        cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
     }
     if (out_x) *out_x = sx - ox;
     if (out_y) *out_y = sy - oy;
@@ -1534,13 +1535,13 @@ bool WindowManager::client_to_screen_coords(uint64_t hwnd, int32_t cx, int32_t c
     if (it == windows_.end() || !it->second) return false;
     int32_t ox = it->second->x + it->second->client_rect.left;
     int32_t oy = it->second->y + it->second->client_rect.top;
-    uint64_t cur = ((it->second->style & 0x40000000u) != 0) ? it->second->parent_hwnd : 0ULL;
+    uint64_t cur = ((it->second->style & recomp::win32::kWsChild) != 0) ? it->second->parent_hwnd : 0ULL;
     for (int depth = 0; cur != 0 && depth < 32; ++depth) {
         auto pit = windows_.find(cur);
         if (pit == windows_.end() || !pit->second) break;
         ox += pit->second->x + pit->second->client_rect.left;
         oy += pit->second->y + pit->second->client_rect.top;
-        cur = ((pit->second->style & 0x40000000u) != 0) ? pit->second->parent_hwnd : 0ULL;
+        cur = ((pit->second->style & recomp::win32::kWsChild) != 0) ? pit->second->parent_hwnd : 0ULL;
     }
     if (out_x) *out_x = cx + ox;
     if (out_y) *out_y = cy + oy;
@@ -1590,9 +1591,9 @@ int64_t WindowManager::set_window_long_ptr_w(uint64_t hwnd, int32_t index, int64
         w.style = static_cast<uint32_t>(new_val);
         // Keep visibility and placement state in sync when the Guest clears or
         // sets style bits directly (SFL does this for documents and popups).
-        w.visible = (w.style & 0x10000000u /*WS_VISIBLE*/) != 0;
-        w.maximized = (w.style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
-        w.minimized = (w.style & 0x20000000u /*WS_MINIMIZE*/) != 0;
+        w.visible = (w.style & recomp::win32::kWsVisible) != 0;
+        w.maximized = (w.style & recomp::win32::kWsMaximize) != 0;
+        w.minimized = (w.style & recomp::win32::kWsMinimize) != 0;
         if (!was_vis && w.visible && w.w > 0 && w.h > 0) {
             w.needs_paint = true;
             w.dirty_rect = WinRect{0, 0, w.w, w.h};
@@ -1977,7 +1978,7 @@ uint64_t WindowManager::child_window_from_point_ex(uint64_t parent_hwnd, int32_t
         for (int depth = 0; cur != 0 && depth < 32; ++depth) {
             auto it = windows_.find(cur);
             if (it == windows_.end() || !it->second || !it->second->visible) return false;
-            if ((it->second->style & 0x40000000u) == 0) break;
+            if ((it->second->style & recomp::win32::kWsChild) == 0) break;
             cur = it->second->parent_hwnd;
         }
         return true;
@@ -1989,7 +1990,7 @@ uint64_t WindowManager::child_window_from_point_ex(uint64_t parent_hwnd, int32_t
             auto it = windows_.find(cur);
             if (it == windows_.end() || !it->second) return false;
             if (!it->second->enabled) return false;
-            if ((it->second->style & 0x40000000u) == 0) break;
+            if ((it->second->style & recomp::win32::kWsChild) == 0) break;
             cur = it->second->parent_hwnd;
         }
         return true;
@@ -2003,7 +2004,7 @@ uint64_t WindowManager::child_window_from_point_ex(uint64_t parent_hwnd, int32_t
         const auto& child = *cit->second;
         if ((flags & kCwpSkipInvisible) != 0 && !effectively_visible(child)) continue;
         if ((flags & kCwpSkipDisabled) != 0 && !effectively_enabled(child)) continue;
-        if ((flags & kCwpSkipTransparent) != 0 && (child.ex_style & 0x00000020u /*WS_EX_TRANSPARENT*/) != 0) continue;
+        if ((flags & kCwpSkipTransparent) != 0 && (child.ex_style & recomp::win32::kWsExTransparent) != 0) continue;
         if (child.w <= 0 || child.h <= 0) continue;
         if (client_x >= child.x && client_x < child.x + child.w &&
             client_y >= child.y && client_y < child.y + child.h) {

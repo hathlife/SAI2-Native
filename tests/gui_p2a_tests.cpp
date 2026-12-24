@@ -22,6 +22,7 @@
 #include "ime_bridge.hpp"
 #include "sai2_owned_window_policy.hpp"
 #include "user32_queue.hpp"
+#include "win32_window_styles.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -59,7 +60,7 @@ int64_t parent_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) {
     if (msg == kWmCreate) {
         // Re-enter CreateWindowExW INSIDE WM_CREATE (must NOT deadlock on WindowManager::mu_!)
         g_nested_child_hwnd = WindowManager::instance().create_window_ex_w(
-            0, u"P2AChildClass", u"Child", 0x10000000u, 10, 10, 100, 40, hwnd, 0);
+            0, u"P2AChildClass", u"Child", recomp::win32::kWsVisible, 10, 10, 100, 40, hwnd, 0);
         return (g_nested_child_hwnd != 0) ? 0 : -1;
     }
     if (msg == 0x8001u) {
@@ -105,7 +106,7 @@ bool run() {
     wm.register_class_w(u"P2AParentClass", parent_proc);
 
     g_nested_child_hwnd = 0;
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"P2AParentClass", u"Main", 0x10000000u, 0, 0, 800, 600, 0, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"P2AParentClass", u"Main", recomp::win32::kWsVisible, 0, 0, 800, 600, 0, 0);
     bool ok = (hwnd != 0 && g_nested_child_hwnd != 0);
     ok &= (wm.get_window_long_ptr_w(g_nested_child_hwnd, kGwlpUserData) == 0x1234LL);
     ok &= (wakeup_count.load() > 0);
@@ -337,9 +338,9 @@ bool test_enable_window_semantics() {
     g_enable_wparams.clear();
     wm.register_class_w(u"EnableSemanticsChild", wm.register_native_wndproc(&enable_test_wndproc));
     const uint64_t parent = wm.create_window_ex_w(
-        0, u"EnableSemanticsParent", u"Parent", 0x10000000u, 10, 10, 300, 200, 0, 0, 0);
+        0, u"EnableSemanticsParent", u"Parent", recomp::win32::kWsVisible, 10, 10, 300, 200, 0, 0, 0);
     const uint64_t child = wm.create_window_ex_w(
-        0, u"EnableSemanticsChild", u"Child", 0x50000000u, 20, 20, 100, 80, parent, 0, 0);
+        0, u"EnableSemanticsChild", u"Child", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 20, 20, 100, 80, parent, 0, 0);
     bool ok = parent != 0 && child != 0;
     if (!ok) return false;
     const bool initial = wm.is_window_enabled(child);
@@ -358,7 +359,7 @@ bool test_enable_window_semantics() {
     ok &= !parent_disable_return && !parent_enabled && !child_via_disabled_parent && hit == 0;
     ok &= parent_enable_return && child_after_parent_enable;
     const uint64_t overflow = wm.create_window_ex_w(
-        0, u"EnableSemanticsOverflow", u"Overflow", 0x50000000u, 250, 150, 100, 80, parent, 0, 0);
+        0, u"EnableSemanticsOverflow", u"Overflow", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 250, 150, 100, 80, parent, 0, 0);
     bool clip_ok = overflow != 0;
     bool saw_overflow = false;
     for (const auto& visible : wm.get_visible_windows_in_z_order()) {
@@ -571,7 +572,7 @@ bool test_window_placement_state() {
     ok &= !wm.show_window(child, 3); // ShowWindow returns the previous visibility.
     ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
     const uint32_t max_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
-    ok &= (max_style & 0x01000000u /*WS_MAXIMIZE*/) != 0;
+    ok &= (max_style & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
           rect.right == 500 && rect.bottom == 400;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 3 &&
@@ -579,7 +580,7 @@ bool test_window_placement_state() {
     // SW_SHOW and SW_SHOWNA are visibility-only commands: they must preserve
     // an existing maximized state.
     ok &= wm.show_window(child, 5) && wm.show_window(child, 8);
-    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x01000000u) != 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
           rect.right == 500 && rect.bottom == 400;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 3;
@@ -611,8 +612,8 @@ bool test_window_placement_state() {
     // the restored document. The cached placement state must follow that edit.
     ok &= wm.show_window(child, 3);
     const uint32_t zoomed_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
-    ok &= (zoomed_style & 0x01000000u) != 0;
-    wm.set_window_long_ptr_w(child, kGwlStyle, static_cast<int64_t>(zoomed_style & ~0x01000000u));
+    ok &= (zoomed_style & recomp::win32::kWsMaximize) != 0;
+    wm.set_window_long_ptr_w(child, kGwlStyle, static_cast<int64_t>(zoomed_style & ~recomp::win32::kWsMaximize));
     ok &= wm.get_window_placement(child, &show, &normal) && show == 1 &&
           normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
     ok &= wm.move_window(child, 10, 20, 100, 80, false);
@@ -622,7 +623,7 @@ bool test_window_placement_state() {
     g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF030u, 0) == 0;
     ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
-    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x01000000u) != 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.right == 500 && rect.bottom == 400;
     g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
@@ -633,7 +634,7 @@ bool test_window_placement_state() {
     g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF020u, 0) == 0;
     ok &= g_placement_size_state == 1u /*SIZE_MINIMIZED*/;
-    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x20000000u) != 0;
+    ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMinimize) != 0;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 2;
     g_placement_size_state = UINT64_MAX;
     ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
@@ -825,7 +826,7 @@ bool test_surface_geometry_generation() {
 
     // Atomic DeferWindowPos batch + RedrawWindow(RDW_UPDATENOW | RDW_ALLCHILDREN)
     const uint64_t child = wm.create_window_ex_w(
-        0, u"SurfaceGenerationProbe", u"Child", 0x50000000u /*WS_CHILD|WS_VISIBLE*/, 0, 0, 50, 40, hwnd);
+        0, u"SurfaceGenerationProbe", u"Child", (recomp::win32::kWsChild | recomp::win32::kWsVisible) /*WS_CHILD|WS_VISIBLE*/, 0, 0, 50, 40, hwnd);
     ok &= child != 0;
     std::vector<WindowManager::DeferredWindowPosItem> batch{
         {hwnd, 20, 30, 180, 110, 0x0004u /*SWP_NOZORDER*/},
@@ -952,15 +953,15 @@ bool test_hit_testing_and_screen_rect_contracts() {
     wm.register_class_w(u"ContractInsetParent", wm.register_native_wndproc(&inset_client_wndproc));
     wm.register_class_w(u"ContractPlainChild", kHleDefWindowProcRip);
     const uint64_t parent = wm.create_window_ex_w(
-        0, u"ContractInsetParent", u"Parent", 0x10000000u, 100, 100, 300, 200, 0);
+        0, u"ContractInsetParent", u"Parent", recomp::win32::kWsVisible, 100, 100, 300, 200, 0);
     WinRect cb{};
     bool ok = parent != 0 && wm.get_client_bounds(parent, &cb) &&
               cb.left == 10 && cb.top == 20 && cb.right == 292 && cb.bottom == 194;
     // Screen origin: parent(100,100) + client inset(10,20) + child(20,30).
     const uint64_t child = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"Child", 0x50000000u, 20, 30, 80, 60, parent);
+        0, u"ContractPlainChild", u"Child", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 20, 30, 80, 60, parent);
     const uint64_t grandchild = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"Grandchild", 0x50000000u, 5, 5, 20, 20, child);
+        0, u"ContractPlainChild", u"Grandchild", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 5, 5, 20, 20, child);
     WinRect r{}, local{};
     ok &= child != 0 && grandchild != 0;
     ok &= wm.get_window_rect(child, &r) && r.left == 130 && r.top == 150 && r.right == 210 && r.bottom == 210;
@@ -982,39 +983,39 @@ bool test_hit_testing_and_screen_rect_contracts() {
     ok &= wm.child_window_from_point_ex(parent, 282, 0, kCwpAll) == 0;
     ok &= wm.child_window_from_point_ex(parent, 0, 174, kCwpAll) == 0;
     const uint64_t hidden_child = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"HiddenChild", 0x40000000u, 120, 30, 60, 60, parent);
+        0, u"ContractPlainChild", u"HiddenChild", recomp::win32::kWsChild, 120, 30, 60, 60, parent);
     ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpAll) == hidden_child;
     ok &= wm.child_window_from_point_ex(parent, 130, 40, kCwpSkipInvisible) == parent;
     const uint64_t disabled_child = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"DisabledChild", 0x50000000u, 120, 100, 60, 60, parent);
+        0, u"ContractPlainChild", u"DisabledChild", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 120, 100, 60, 60, parent);
     // EnableWindow returns the previous enabled state: disabling an enabled
     // child therefore returns FALSE even though the state change succeeded.
     ok &= !wm.enable_window(disabled_child, false);
     ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpAll) == disabled_child;
     ok &= wm.child_window_from_point_ex(parent, 130, 110, kCwpSkipDisabled) == parent;
     const uint64_t transparent_child = wm.create_window_ex_w(
-        0x00000020u /*WS_EX_TRANSPARENT*/, u"ContractPlainChild", u"TransparentChild",
-        0x50000000u, 200, 120, 60, 40, parent);
+        recomp::win32::kWsExTransparent, u"ContractPlainChild", u"TransparentChild",
+        (recomp::win32::kWsChild | recomp::win32::kWsVisible), 200, 120, 60, 40, parent);
     ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpAll) == transparent_child;
     ok &= wm.child_window_from_point_ex(parent, 210, 130, kCwpSkipTransparent) == parent;
     // A zero-sized visible sibling is never returned.
     const uint64_t empty_child = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"EmptyChild", 0x50000000u, 0, 0, 0, 0, parent);
+        0, u"ContractPlainChild", u"EmptyChild", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 0, 0, 0, 0, parent);
     ok &= wm.child_window_from_point_ex(parent, 0, 0, kCwpAll) == parent;
 
     // Child creation sends WM_PARENTNOTIFY with the child HWND in lParam and
     // WM_CREATE|menu-id in wParam. This is how SFL registers document viewers.
     g_parent_notify = {};
     const uint64_t notify_child = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"NotifyChild", 0x40000000u, 10, 10, 20, 20, parent, 0, 0x1234);
+        0, u"ContractPlainChild", u"NotifyChild", recomp::win32::kWsChild, 10, 10, 20, 20, parent, 0, 0x1234);
     const bool create_notify_ok = notify_child != 0 && g_parent_notify.parent == parent &&
                                   g_parent_notify.child == notify_child &&
                                   g_parent_notify.event == 1u && g_parent_notify.id == 0x1234u &&
                                   g_parent_notify.count == 1;
     g_parent_notify = {};
     const uint64_t notify_suppressed = wm.create_window_ex_w(
-        0x00000001u /*WS_EX_NOPARENTNOTIFY*/, u"ContractPlainChild", u"NotifySuppressed",
-        0x40000000u, 10, 10, 20, 20, parent, 0, 0x2345);
+        recomp::win32::kWsExNoParentNotify, u"ContractPlainChild", u"NotifySuppressed",
+        recomp::win32::kWsChild, 10, 10, 20, 20, parent, 0, 0x2345);
     const bool notify_suppressed_ok = notify_suppressed != 0 && g_parent_notify.count == 0;
     g_parent_notify = {};
     const bool destroy_notify_ok = wm.destroy_window(notify_child) &&
@@ -1028,7 +1029,7 @@ bool test_hit_testing_and_screen_rect_contracts() {
     // Owned popups use WS_POPUP without WS_CHILD and are not child notifications.
     g_parent_notify = {};
     const uint64_t owned_popup = wm.create_window_ex_w(
-        0, u"ContractPlainChild", u"OwnedPopup", 0x80000000u, 10, 10, 20, 20, parent, 0, 0x3456);
+        0, u"ContractPlainChild", u"OwnedPopup", recomp::win32::kWsPopup, 10, 10, 20, 20, parent, 0, 0x3456);
     const bool popup_create_suppressed = owned_popup != 0 && g_parent_notify.count == 0;
     g_parent_notify = {};
     wm.destroy_window(owned_popup);
@@ -1068,7 +1069,7 @@ bool test_hit_testing_and_screen_rect_contracts() {
     clamp_top_level_caption_position(40, 20, 1696, 1087, cap_x, cap_y);
     ok &= cap_x == 1656;
     constexpr uint32_t kOwnedPopupStyle = 0x820c81a8u;
-    ok &= (kOwnedPopupStyle & 0x40000000u /*WS_CHILD*/) == 0;
+    ok &= (kOwnedPopupStyle & recomp::win32::kWsChild) == 0;
 
     // WM_MOVE reports the upper-left corner of the CLIENT area. For this SFL-
     // style top-level window the client origin is outer + (10,20).
@@ -1162,7 +1163,7 @@ bool test_owned_popup_window_semantics() {
     const uint64_t owner = wm.create_window_ex_w(
         0, u"OwnedSemanticsRoot", u"Main", 0x90000000u, 10, 10, 500, 400, 0);
     const uint64_t child = wm.create_window_ex_w(
-        0, u"OwnedSemanticsRoot", u"Child", 0x50000000u, 4, 4, 100, 80, owner);
+        0, u"OwnedSemanticsRoot", u"Child", (recomp::win32::kWsChild | recomp::win32::kWsVisible), 4, 4, 100, 80, owner);
     const uint64_t popup = wm.create_window_ex_w(
         0, u"OwnedSemanticsRoot", u"FileViewer", 0x90000000u, 20, 30, 200, 150, owner);
     bool ok = owner != 0 && child != 0 && popup != 0;
@@ -1196,7 +1197,7 @@ bool test_gdi_dc_clip_all_primitives() {
     constexpr int32_t kW = 48, kH = 40;
     constexpr int32_t kClipL = 8, kClipT = 6, kClipR = 43, kClipB = 36;
     const uint64_t hwnd = wm.create_window_ex_w(
-        0, u"GdiClipWindow", u"Clip", 0x10000000u, 100, 200, kW, kH, 0);
+        0, u"GdiClipWindow", u"Clip", recomp::win32::kWsVisible, 100, 200, kW, kH, 0);
     WinRect client{};
     bool ok = hwnd != 0 && wm.get_client_bounds(hwnd, &client) &&
               client.left == kClipL && client.top == kClipT && client.right == kClipR && client.bottom == kClipB;
@@ -1868,7 +1869,7 @@ bool run() {
 
     const uint64_t proc = wm.register_native_wndproc(&ime_test_wndproc);
     wm.register_class_w(u"P2AImeClass", proc);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"P2AImeClass", u"Editor", 0x10000000u, 100, 50, 600, 400, 0, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"P2AImeClass", u"Editor", recomp::win32::kWsVisible, 100, 50, 600, 400, 0, 0);
     wm.set_focus(hwnd);
     wm.validate_rect(hwnd, nullptr);
 

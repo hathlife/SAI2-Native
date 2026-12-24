@@ -25,6 +25,7 @@
 #include "saf_lease_table.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
+#include "win32_window_styles.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -225,7 +226,7 @@ bool test_gate2_and_gate3_saf_open_save(bool& out_g2, bool& out_g3) {
     auto& wm = WindowManager::instance();
     wm.reset_for_tests();
     wm.register_class_w(u"SafOwner", kHleDefWindowProcRip);
-    const uint64_t hwnd = wm.create_window_ex_w(0, u"SafOwner", u"SAI2", 0x10000000u, 0, 0, 800, 600, 0);
+    const uint64_t hwnd = wm.create_window_ex_w(0, u"SafOwner", u"SAI2", recomp::win32::kWsVisible, 0, 0, 800, 600, 0);
     wm.validate_rect(hwnd, nullptr);
 
     // ---- Gate 2: SAF Open .sai2 (shadow staging + GetOpenFileNameW + st_ino + repaint) ----
