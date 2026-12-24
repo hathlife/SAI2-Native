@@ -1,6 +1,7 @@
 #pragma once
 
 #include "recomp_helpers.hpp"
+#include "win32_window_commands.hpp"
 #include "win32_status.hpp"
 
 #include <algorithm>
@@ -63,7 +64,6 @@ inline constexpr uint32_t kWmImeEndComposition = 0x010Eu;
 inline constexpr uint32_t kWmImeComposition = 0x010Fu;
 inline constexpr uint32_t kWmTimer = 0x0113u;
 inline constexpr uint32_t kWmSysCommand = 0x0112u;
-inline constexpr uint32_t kScClose = 0xF060u;
 inline constexpr uint32_t kWmMouseMove = 0x0200u;
 inline constexpr uint32_t kWmLButtonDown = 0x0201u;
 inline constexpr uint32_t kWmLButtonUp = 0x0202u;

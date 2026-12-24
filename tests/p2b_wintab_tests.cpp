@@ -9,6 +9,8 @@
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
+#include "win32_input_constants.hpp"
+#include "win32_window_commands.hpp"
 #include "win32_window_styles.hpp"
 
 #include <algorithm>
@@ -23,6 +25,7 @@
 
 using namespace recomp::gui;
 using namespace recomp::input;
+using namespace recomp::win32;
 using namespace recomp::wintab;
 
 namespace {
@@ -1625,13 +1628,13 @@ bool test_stylus_mapping_engine() {
     auto key_down = [](uint32_t vk) {
         return (recomp::input::ImeBridge::instance().get_key_state(vk) & 0x8000) != 0;
     };
-    if (!key_down(0x11) || !key_down('Z') || !key_down(0x20)) {
+    if (!key_down(kVkControl) || !key_down(kVkZ) || !key_down(kVkSpace)) {
         std::fprintf(stderr, "stylus mapping keyboard chord was not injected\n");
         return false;
     }
     keyboard_pkt.mapped_keyboard_mask = 0;
     keyboard_dispatcher.dispatch_mapped_keyboard(keyboard_pkt);
-    if (key_down(0x11) || key_down('Z') || key_down(0x20)) {
+    if (key_down(kVkControl) || key_down(kVkZ) || key_down(kVkSpace)) {
         std::fprintf(stderr, "stylus mapping keyboard chord stuck after release\n");
         return false;
     }

@@ -23,6 +23,8 @@
 #include "sai2_owned_window_policy.hpp"
 #include "sai2_sfl_layout.hpp"
 #include "user32_queue.hpp"
+#include "win32_input_constants.hpp"
+#include "win32_window_commands.hpp"
 #include "win32_window_styles.hpp"
 
 #include <atomic>
@@ -38,6 +40,7 @@ namespace {
 
 using namespace recomp::gui;
 using namespace recomp::input;
+using namespace recomp::win32;
 
 inline constexpr uint32_t kSubclassProbeMessage = kWmApp + 1u;
 inline constexpr uint32_t kCrossThreadPingMessage = kWmApp + 0x10u;
@@ -538,7 +541,7 @@ bool test_cancel_mode_and_syscommand_defaults() {
     ok &= wm.get_capture() == 0; // DefWindowProc cancels the Guest capture.
 
     // SC_MOVE is not a close command.
-    ok &= wm.post_message_hwnd(hwnd, kWmSysCommand, 0xF010ULL, 0LL);
+    ok &= wm.post_message_hwnd(hwnd, kWmSysCommand, kScMove, 0LL);
     ok &= wm.fetch_message(&msg, hwnd, kWmSysCommand, kWmSysCommand, false, true);
     wm.dispatch_message(msg);
     WinRect r{};
@@ -596,8 +599,8 @@ bool test_window_placement_state() {
     // SW_SHOWMAXIMIZED fills the parent's client area and retains the normal
     // rectangle separately from the maximized bounds.
     g_placement_size_state = UINT64_MAX;
-    ok &= !wm.show_window(child, 3); // ShowWindow returns the previous visibility.
-    ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
+    ok &= !wm.show_window(child, kSwShowMaximized); // ShowWindow returns the previous visibility.
+    ok &= g_placement_size_state == kSizeMaximized;
     const uint32_t max_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
     ok &= (max_style & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
@@ -606,7 +609,7 @@ bool test_window_placement_state() {
           normal.left == 40 && normal.top == 60 && normal.right == 140 && normal.bottom == 140;
     // SW_SHOW and SW_SHOWNA are visibility-only commands: they must preserve
     // an existing maximized state.
-    ok &= wm.show_window(child, 5) && wm.show_window(child, 8);
+    ok &= wm.show_window(child, kSwShow) && wm.show_window(child, kSwShowNA);
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 0 && rect.top == 0 &&
           rect.right == 500 && rect.bottom == 400;
@@ -614,8 +617,8 @@ bool test_window_placement_state() {
 
     // SW_RESTORE returns to the saved normal rectangle and clears both state bits.
     g_placement_size_state = UINT64_MAX;
-    ok &= wm.show_window(child, 9);
-    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
+    ok &= wm.show_window(child, kSwRestore);
+    ok &= g_placement_size_state == kSizeRestored;
     const uint32_t restored_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
     ok &= (restored_style & 0x21000000u) == 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
@@ -637,7 +640,7 @@ bool test_window_placement_state() {
 
     // SFL clears WS_MAXIMIZE directly through SetWindowLong before repositioning
     // the restored document. The cached placement state must follow that edit.
-    ok &= wm.show_window(child, 3);
+    ok &= wm.show_window(child, kSwShowMaximized);
     const uint32_t zoomed_style = static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle));
     ok &= (zoomed_style & recomp::win32::kWsMaximize) != 0;
     wm.set_window_long_ptr_w(child, kGwlStyle, static_cast<int64_t>(zoomed_style & ~recomp::win32::kWsMaximize));
@@ -648,24 +651,24 @@ bool test_window_placement_state() {
     // Default SC_MAXIMIZE / SC_RESTORE / SC_MINIMIZE handling follows the same
     // placement state machine used by the caption buttons.
     g_placement_size_state = UINT64_MAX;
-    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF030u, 0) == 0;
-    ok &= g_placement_size_state == 2u /*SIZE_MAXIMIZED*/;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, kScMaximize, 0) == 0;
+    ok &= g_placement_size_state == kSizeMaximized;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMaximize) != 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.right == 500 && rect.bottom == 400;
     g_placement_size_state = UINT64_MAX;
-    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
-    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, kScRestore, 0) == 0;
+    ok &= g_placement_size_state == kSizeRestored;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & 0x21000000u) == 0;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
     g_placement_size_state = UINT64_MAX;
-    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF020u, 0) == 0;
-    ok &= g_placement_size_state == 1u /*SIZE_MINIMIZED*/;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, kScMinimize, 0) == 0;
+    ok &= g_placement_size_state == kSizeMinimized;
     ok &= (static_cast<uint32_t>(wm.get_window_long_ptr_w(child, kGwlStyle)) & recomp::win32::kWsMinimize) != 0;
     ok &= wm.get_window_placement(child, &show, &normal) && show == 2;
     g_placement_size_state = UINT64_MAX;
-    ok &= wm.def_window_proc_w(child, kWmSysCommand, 0xF120u, 0) == 0;
-    ok &= g_placement_size_state == 0u /*SIZE_RESTORED*/;
+    ok &= wm.def_window_proc_w(child, kWmSysCommand, kScRestore, 0) == 0;
+    ok &= g_placement_size_state == kSizeRestored;
     ok &= wm.get_window_rect_local(child, &rect) && rect.left == 10 && rect.top == 20 &&
           rect.right == 110 && rect.bottom == 100;
 
@@ -675,10 +678,10 @@ bool test_window_placement_state() {
     wm.register_class_w(u"PlacementFrameClass", wm.register_native_wndproc(&placement_inset_frame_wndproc));
     const uint64_t framed = wm.create_window_ex_w(
         0, u"PlacementFrameClass", u"Framed", 0, 30, 40, 500, 400, 0);
-    ok &= framed != 0 && !wm.show_window(framed, 3);
+    ok &= framed != 0 && !wm.show_window(framed, kSwShowMaximized);
     ok &= wm.get_window_rect_local(framed, &rect) && rect.left == -4 && rect.top == 0 &&
           rect.right == 804 && rect.bottom == 600;
-    ok &= wm.show_window(framed, 9);
+    ok &= wm.show_window(framed, kSwRestore);
     ok &= wm.get_window_rect_local(framed, &rect) && rect.left == 30 && rect.top == 40 &&
           rect.right == 530 && rect.bottom == 440;
 

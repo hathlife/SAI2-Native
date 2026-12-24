@@ -743,7 +743,7 @@ void k32_GetStartupInfoW(CPUContext* c) {
     if (p) {
         std::memset(p, 0, 104u);
         uint32_t cb = 104u;
-        uint16_t show = 1u; // SW_SHOWNORMAL
+        uint16_t show = static_cast<uint16_t>(recomp::win32::kSwShowNormal);
         std::memcpy(p + 0, &cb, 4);
         std::memcpy(p + 64, &show, 2);
     }
@@ -2078,8 +2078,8 @@ private:
             auto& wm = recomp::gui::WindowManager::instance();
             // FIFO on the Guest queue: no sleep between the paired commands,
             // and no detached thread can outlive a runtime reset.
-            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF020u /*SC_MINIMIZE*/, 0LL);
-            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, 0xF030u /*SC_MAXIMIZE*/, 0LL);
+            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, recomp::win32::kScMinimize, 0LL);
+            wm.post_message_hwnd(hwnd, recomp::gui::kWmSysCommand, recomp::win32::kScMaximize, 0LL);
             lock.lock();
         }
     }
@@ -2104,8 +2104,9 @@ void u32_ShowWindow(CPUContext* c) {
     if (sfl_primary) {
         const bool startup_show = tel().primary_startup_maximize_pending.exchange(
             false, std::memory_order_acq_rel);
-        if (startup_show && (cmd == 1 /*SW_SHOWNORMAL*/ || cmd == 3 /*SW_SHOWMAXIMIZED*/)) {
-            cmd = 3; // The guest is fullscreen in every shell presentation mode.
+        if (startup_show && (cmd == recomp::win32::kSwShowNormal ||
+                             cmd == recomp::win32::kSwShowMaximized)) {
+            cmd = recomp::win32::kSwShowMaximized;
             // Windowed shells keep SAI's restore glyph current. The default
             // fullscreen HUD removes those caption boxes instead.
             notify_primary_maximize = recomp::host::allows_primary_caption_actions(
@@ -2122,11 +2123,13 @@ void u32_ShowWindow(CPUContext* c) {
                                      (old_style & kSflCaptionBits) == kSflCaptionBits;
     if (sfl_decorated_child || sfl_primary) {
         uint32_t predicted = old_style;
-        if (cmd == 3) {
+        if (cmd == recomp::win32::kSwShowMaximized) {
             predicted = (predicted | recomp::win32::kWsMaximize) & ~recomp::win32::kWsMinimize;
-        } else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) {
+        } else if (cmd == recomp::win32::kSwShowMinimized || cmd == recomp::win32::kSwMinimize ||
+                   cmd == recomp::win32::kSwShowMinNoActive ||
+                   cmd == recomp::win32::kSwForceMinimize) {
             predicted = (predicted | recomp::win32::kWsMinimize) & ~recomp::win32::kWsMaximize;
-        } else if (cmd == 9 || cmd == 1) {
+        } else if (cmd == recomp::win32::kSwRestore || cmd == recomp::win32::kSwShowNormal) {
             predicted &= ~recomp::apps::get_sai2_sfl_window_info_layout().placement_mask;
         }
         // Publish the placement bit before ShowWindow sends WM_MOVE/WM_SIZE.
@@ -2653,7 +2656,7 @@ void u32_DefWindowProcW(CPUContext* c) {
     const uint32_t sc = static_cast<uint32_t>(a3(c)) & 0xFFF0u;
     if (primary && msg == recomp::gui::kWmSysCommand &&
         !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode()) &&
-        (sc == 0xF020u /*SC_MINIMIZE*/ || sc == 0xF120u /*SC_RESTORE*/)) {
+        (sc == recomp::win32::kScMinimize || sc == recomp::win32::kScRestore)) {
         // The fullscreen HUD does not expose desktop caption actions. Keep the
         // fixed presentation even if a keyboard or Guest shortcut asks for it.
         c->gpr[0] = 0;
@@ -2662,7 +2665,8 @@ void u32_DefWindowProcW(CPUContext* c) {
     c->gpr[0] = static_cast<uint64_t>(wm.def_window_proc_w(
         a1(c), msg, a3(c), static_cast<int64_t>(a4(c))));
     if (msg == recomp::gui::kWmSysCommand && primary) {
-        if (sc == 0xF020u || sc == 0xF030u || sc == 0xF120u) {
+        if (sc == recomp::win32::kScMinimize || sc == recomp::win32::kScMaximize ||
+            sc == recomp::win32::kScRestore) {
             sfl_set_virtual_placement_style(
                 a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
             wm.invalidate_nonclient_hit_cache(a1(c));

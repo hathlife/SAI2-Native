@@ -5,6 +5,7 @@
 #include "pointer_hle.hpp"
 
 #include "user32_queue.hpp"
+#include "win32_input_constants.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,13 +13,10 @@
 
 namespace recomp::input {
 using namespace recomp::gui;
+using namespace recomp::win32;
 using namespace recomp::wintab;
 
 namespace {
-constexpr uint64_t kMkLButton = 0x0001u;
-constexpr uint64_t kMkRButton = 0x0002u;
-constexpr uint64_t kMkMButton = 0x0010u;
-
 uint8_t keyboard_scancode(uint8_t vk, bool& extended) noexcept {
     extended = false;
     static constexpr uint8_t kLetterScancodes[26] = {
@@ -26,38 +24,38 @@ uint8_t keyboard_scancode(uint8_t vk, bool& extended) noexcept {
         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
     };
     if (vk >= 'A' && vk <= 'Z') return kLetterScancodes[vk - 'A'];
-    if (vk == '0') return 0x0B;
-    if (vk >= '1' && vk <= '9') return static_cast<uint8_t>(vk - '1' + 0x02);
-    if (vk >= 0x70 && vk <= 0x79) return static_cast<uint8_t>(vk - 0x70 + 0x3B);
+    if (vk == kVk0) return 0x0B;
+    if (vk >= kVk1 && vk <= kVk9) return static_cast<uint8_t>(vk - kVk1 + 0x02);
+    if (vk >= kVkF1 && vk <= kVkF10) return static_cast<uint8_t>(vk - kVkF1 + 0x3B);
     switch (vk) {
-    case 0x08: return 0x0E; // Backspace
-    case 0x09: return 0x0F; // Tab
-    case 0x0D: return 0x1C; // Enter
-    case 0x10: return 0x2A; // Shift
-    case 0x11: return 0x1D; // Ctrl
-    case 0x12: return 0x38; // Alt
-    case 0x1B: return 0x01; // Escape
-    case 0x20: return 0x39; // Space
-    case 0x25: extended = true; return 0x4B; // Left
-    case 0x26: extended = true; return 0x48; // Up
-    case 0x27: extended = true; return 0x4D; // Right
-    case 0x28: extended = true; return 0x50; // Down
-    case 0x2D: extended = true; return 0x52; // Insert
-    case 0x2E: extended = true; return 0x53; // Delete
-    case 0x5B: extended = true; return 0x5B; // Left Windows
-    case 0xBA: return 0x27; // ;
-    case 0xBB: return 0x0D; // =
-    case 0xBC: return 0x33; // ,
-    case 0xBD: return 0x0C; // -
-    case 0xBE: return 0x34; // .
-    case 0xBF: return 0x35; // /
-    case 0xC0: return 0x29; // `
-    case 0xDB: return 0x1A; // [
-    case 0xDC: return 0x2B; // backslash
-    case 0xDD: return 0x1B; // ]
-    case 0xDE: return 0x28; // '
-    case 0x7A: return 0x57; // F11
-    case 0x7B: return 0x58; // F12
+    case kVkBack: return 0x0E;
+    case kVkTab: return 0x0F;
+    case kVkReturn: return 0x1C;
+    case kVkShift: return 0x2A;
+    case kVkControl: return 0x1D;
+    case kVkMenu: return 0x38;
+    case kVkEscape: return 0x01;
+    case kVkSpace: return 0x39;
+    case kVkLeft: extended = true; return 0x4B;
+    case kVkUp: extended = true; return 0x48;
+    case kVkRight: extended = true; return 0x4D;
+    case kVkDown: extended = true; return 0x50;
+    case kVkInsert: extended = true; return 0x52;
+    case kVkDelete: extended = true; return 0x53;
+    case kVkLWin: extended = true; return 0x5B;
+    case kVkOem1: return 0x27;
+    case kVkOemPlus: return 0x0D;
+    case kVkOemComma: return 0x33;
+    case kVkOemMinus: return 0x0C;
+    case kVkOemPeriod: return 0x34;
+    case kVkOem2: return 0x35;
+    case kVkOem3: return 0x29;
+    case kVkOem4: return 0x1A;
+    case kVkOem5: return 0x2B;
+    case kVkOem6: return 0x1B;
+    case kVkOem7: return 0x28;
+    case kVkF11: return 0x57;
+    case kVkF12: return 0x58;
     default: return 0;
     }
 }
@@ -228,17 +226,17 @@ void GuestPointerDispatcher::dispatch_mapped_keyboard(
         const uint8_t vk = static_cast<uint8_t>(chord & 0xFFu);
         const uint8_t mods = static_cast<uint8_t>(chord >> 8);
         if (down) {
-            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(0x11, true);
-            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(0x12, true);
-            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(0x10, true);
-            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(0x5B, true);
+            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(kVkControl, true);
+            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(kVkMenu, true);
+            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(kVkShift, true);
+            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(kVkLWin, true);
             emit(vk, true);
         } else {
             emit(vk, false);
-            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(0x5B, false);
-            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(0x10, false);
-            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(0x12, false);
-            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(0x11, false);
+            if ((mods & recomp::wintab::kStylusModifierWin) != 0) emit(kVkLWin, false);
+            if ((mods & recomp::wintab::kStylusModifierShift) != 0) emit(kVkShift, false);
+            if ((mods & recomp::wintab::kStylusModifierAlt) != 0) emit(kVkMenu, false);
+            if ((mods & recomp::wintab::kStylusModifierCtrl) != 0) emit(kVkControl, false);
         }
     };
     for (size_t i = 0; i < wanted.size(); ++i) {
@@ -761,7 +759,6 @@ bool CanvasGestureRecognizer::post_mouse(uint32_t message, uint64_t wparam, int3
 
 void CanvasGestureRecognizer::release_injected_buttons() {
     if (middle_down_) {
-        constexpr uint32_t kVkSpace = 0x20u;
         auto& wm = WindowManager::instance();
         post_mouse(kWmLButtonUp, 0ULL, pan_x_, pan_y_);
         ImeBridge::instance().set_pointer_button_state(kVkSpace, false);
@@ -879,7 +876,6 @@ void CanvasGestureRecognizer::update_gesture(const CanvasTouchContact* contacts,
     // aligned with the message coordinates and avoid starting a pan on the
     // exact frame a pinch notch fires.
     if (!emitted_wheel) {
-        constexpr uint32_t kVkSpace = 0x20u;
         constexpr int64_t kSpaceKeyDownLParam = 0x00390001LL;
         if (!middle_down_ && std::hypot(x - anchor_x_, y - anchor_y_) >= 6.0f) {
             if (wm.get_focus() != pan_hwnd_) wm.request_focus_async(pan_hwnd_);

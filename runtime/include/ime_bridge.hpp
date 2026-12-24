@@ -1,5 +1,7 @@
 #pragma once
 
+#include "win32_input_constants.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -9,20 +11,21 @@
 
 namespace recomp::input {
 
+// Compatibility names for existing IME callers. Canonical Win32 virtual-key
+// values live in runtime/include/win32_input_constants.hpp.
+using recomp::win32::kVkBack;
+using recomp::win32::kVkReturn;
+using recomp::win32::kVkShift;
+using recomp::win32::kVkControl;
+using recomp::win32::kVkMenu;
+using recomp::win32::kVkCapital;
+using recomp::win32::kVkDelete;
+
 // IMM32 GCS_* composition flags
 inline constexpr uint32_t kGcsCompStr = 0x0008u;
 inline constexpr uint32_t kGcsCompAttr = 0x0010u;
 inline constexpr uint32_t kGcsCursorPos = 0x0080u;
 inline constexpr uint32_t kGcsResultStr = 0x0800u;
-
-// Virtual key constants
-inline constexpr uint32_t kVkBack = 0x08u;
-inline constexpr uint32_t kVkReturn = 0x0Du;
-inline constexpr uint32_t kVkShift = 0x10u;
-inline constexpr uint32_t kVkControl = 0x11u;
-inline constexpr uint32_t kVkMenu = 0x12u;
-inline constexpr uint32_t kVkCapital = 0x14u;
-inline constexpr uint32_t kVkDelete = 0x2Eu;
 
 // Touch interaction mode (B.3.3 dual mode)
 enum class TouchMode : uint8_t {

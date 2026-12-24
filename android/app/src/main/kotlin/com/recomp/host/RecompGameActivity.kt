@@ -1524,11 +1524,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
             val vk = when (event.keyCode) {
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0D
-                KeyEvent.KEYCODE_ESCAPE -> 0x1B
-                KeyEvent.KEYCODE_SPACE -> 0x20
-                KeyEvent.KEYCODE_DEL -> 0x08
-                KeyEvent.KEYCODE_TAB -> 0x09
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Win32VirtualKey.Return
+                KeyEvent.KEYCODE_ESCAPE -> Win32VirtualKey.Escape
+                KeyEvent.KEYCODE_SPACE -> Win32VirtualKey.Space
+                KeyEvent.KEYCODE_DEL -> Win32VirtualKey.Back
+                KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
                 else -> 0
             }
             if (vk != 0) {

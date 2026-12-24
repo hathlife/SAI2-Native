@@ -3,12 +3,16 @@
 #include "ime_bridge.hpp"
 #include "pointer_hle.hpp"
 #include "user32_queue.hpp"
+#include "win32_input_constants.hpp"
+#include "win32_window_commands.hpp"
 #include "win32_window_styles.hpp"
 
 #include <algorithm>
 #include <cstring>
 
 namespace recomp::gui {
+
+using namespace recomp::win32;
 
 namespace {
 
@@ -213,7 +217,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
         const int64_t size_lp = static_cast<int64_t>(
             (static_cast<uint32_t>(client_h & 0xFFFF) << 16) |
             static_cast<uint32_t>(client_w & 0xFFFF));
-        call_window_proc_w(wndproc_rip, hwnd, kWmSize, 0u /*SIZE_RESTORED*/, size_lp);
+        call_window_proc_w(wndproc_rip, hwnd, kWmSize, kSizeRestored, size_lp);
     }
     // Real Windows notifies the parent after a child has been created. SFL uses
     // WM_PARENTNOTIFY to register dynamically created document/view windows and
@@ -353,25 +357,19 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
         if (it == windows_.end() || !it->second) return false;
         auto& win = *it->second;
         was_visible = it->second->visible;
-        now_visible = (cmd_show != 0);
+        now_visible = (cmd_show != kSwHide);
         it->second->visible = now_visible;
         if (now_visible) it->second->style |= recomp::win32::kWsVisible;
         else it->second->style &= ~recomp::win32::kWsVisible;
         // SW_SHOWMAXIMIZED / SW_MAXIMIZE and SW_RESTORE change placement, not
         // just visibility. SAI's caption buttons call ShowWindow(SW_SHOWMAXIMIZED)
         // for a document child; maximize it inside its parent's client area.
-        constexpr int32_t kSwShowMinimized = 2;
-        constexpr int32_t kSwShowMaximized = 3;
-        constexpr int32_t kSwMinimize = 6;
-        constexpr int32_t kSwShowMinNoActive = 7;
-        constexpr int32_t kSwRestore = 9;
-        constexpr int32_t kSwForceMinimize = 11;
         const bool want_max = (cmd_show == kSwShowMaximized);
         const bool want_min = (cmd_show == kSwShowMinimized || cmd_show == kSwMinimize ||
                                cmd_show == kSwShowMinNoActive || cmd_show == kSwForceMinimize);
         // SW_SHOW / SW_SHOWNA reveal a window without changing its placement.
         // Only explicit normal/restore commands cancel maximize/minimize.
-        const bool normal_show = (cmd_show == 1 || cmd_show == 4);
+        const bool normal_show = (cmd_show == kSwShowNormal || cmd_show == kSwShowNoActive);
         const bool want_restore = (cmd_show == kSwRestore) ||
                                   (normal_show && (win.maximized || win.minimized));
         if (want_max && !win.maximized) {
@@ -650,8 +648,8 @@ bool WindowManager::get_window_placement(uint64_t hwnd, uint32_t* show_cmd, WinR
     auto it = windows_.find(hwnd);
     if (it == windows_.end() || !it->second) return false;
     const auto& w = *it->second;
-    *show_cmd = w.maximized ? 3u /*SW_SHOWMAXIMIZED*/ :
-                (w.minimized ? 2u /*SW_SHOWMINIMIZED*/ : 1u /*SW_SHOWNORMAL*/);
+    *show_cmd = static_cast<uint32_t>(
+        w.maximized ? kSwShowMaximized : (w.minimized ? kSwShowMinimized : kSwShowNormal));
     // rcNormalPosition is in screen coordinates. Stored placement is in the
     // parent's client space for child windows, so add the client origins of
     // the ancestor chain (the same coordinate transform as GetWindowRect).
@@ -920,8 +918,8 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
             win.restore_w = win.w;
             win.restore_h = win.h;
         }
-        size_state = win.maximized ? 2u /*SIZE_MAXIMIZED*/ :
-                     (win.minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
+        size_state = win.maximized ? kSizeMaximized :
+                     (win.minimized ? kSizeMinimized : kSizeRestored);
         nx = win.x;
         ny = win.y;
         proc = win.wndproc_rip;
@@ -1412,12 +1410,12 @@ int64_t WindowManager::get_class_long_ptr_w(uint64_t hwnd, int32_t index) const 
     auto cit = classes_.find(it->second->class_name);
     if (cit == classes_.end()) return 0;
     switch (index) {
-    case -26 /*GCL_STYLE*/: return static_cast<int64_t>(cit->second.style);
-    case -24 /*GCLP_WNDPROC*/: return static_cast<int64_t>(cit->second.wndproc_rip);
-    case -12 /*GCLP_HCURSOR*/: return static_cast<int64_t>(cit->second.hcursor ? cit->second.hcursor : 0x36000001ULL);
-    case -10 /*GCLP_HBRBACKGROUND*/: return static_cast<int64_t>(cit->second.hbr_background);
-    case -14 /*GCLP_HICON*/: return 0x36000001LL;
-    case -34 /*GCLP_HICONSM*/: return 0x36000001LL;
+    case kGclStyle: return static_cast<int64_t>(cit->second.style);
+    case kGclpWndProc: return static_cast<int64_t>(cit->second.wndproc_rip);
+    case kGclpHCursor: return static_cast<int64_t>(cit->second.hcursor ? cit->second.hcursor : 0x36000001ULL);
+    case kGclpHBrBackground: return static_cast<int64_t>(cit->second.hbr_background);
+    case kGclpHIcon: return 0x36000001LL;
+    case kGclpHIconSm: return 0x36000001LL;
     default: return 0;
     }
 }
@@ -1681,18 +1679,18 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
         if (capture_hwnd_.load(std::memory_order_acquire) == hwnd) release_capture();
         return 0;
     case kWmSysCommand: {
-        const uint32_t sc = static_cast<uint32_t>(wp) & 0xFFF0u;
+        const uint32_t sc = static_cast<uint32_t>(wp) & kScCommandMask;
         if (sc == kScClose) return send_message(hwnd, kWmClose, 0ULL, 0LL);
-        if (sc == 0xF020u /*SC_MINIMIZE*/) {
-            show_window(hwnd, 6 /*SW_MINIMIZE*/);
+        if (sc == kScMinimize) {
+            show_window(hwnd, kSwMinimize);
             return 0;
         }
-        if (sc == 0xF030u /*SC_MAXIMIZE*/) {
-            show_window(hwnd, 3 /*SW_SHOWMAXIMIZED*/);
+        if (sc == kScMaximize) {
+            show_window(hwnd, kSwShowMaximized);
             return 0;
         }
-        if (sc == 0xF120u /*SC_RESTORE*/) {
-            show_window(hwnd, 9 /*SW_RESTORE*/);
+        if (sc == kScRestore) {
+            show_window(hwnd, kSwRestore);
             return 0;
         }
         return 0;
@@ -1712,8 +1710,8 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
             auto it = windows_.find(hwnd);
             if (it == windows_.end() || !it->second) return 0;
             proc = it->second->wndproc_rip;
-            size_state = it->second->maximized ? 2u /*SIZE_MAXIMIZED*/ :
-                         (it->second->minimized ? 1u /*SIZE_MINIMIZED*/ : 0u /*SIZE_RESTORED*/);
+            size_state = it->second->maximized ? kSizeMaximized :
+                         (it->second->minimized ? kSizeMinimized : kSizeRestored);
             wx = it->second->x;
             wy = it->second->y;
         }
@@ -1770,11 +1768,11 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
         if (msg == kWmPointerDown) {
             set_cursor_pos(sx, sy);
             send_promoted(kWmMouseMove, 0ULL);
-            send_promoted(kWmLButtonDown, 0x0001ULL /*MK_LBUTTON*/);
+            send_promoted(kWmLButtonDown, kMkLButton);
         } else if (msg == kWmPointerUpdate) {
             set_cursor_pos(sx, sy);
             const uint64_t mk = (flags & recomp::input::kPointerFlagInContact) != 0u
-                                    ? 0x0001ULL /*MK_LBUTTON*/
+                                    ? kMkLButton
                                     : 0ULL;
             send_promoted(kWmMouseMove, mk);
         } else {
@@ -1823,34 +1821,34 @@ void WindowManager::sync_pointer_button_key_state(uint32_t msg) noexcept {
     case kWmLButtonDblClk:
     case kWmNcLButtonDown:
     case kWmNcLButtonDblClk:
-        vk = 0x01u; // VK_LBUTTON
+        vk = kVkLButton;
         down = true;
         break;
     case kWmLButtonUp:
     case kWmNcLButtonUp:
-        vk = 0x01u;
+        vk = kVkLButton;
         break;
     case kWmRButtonDown:
     case kWmRButtonDblClk:
     case kWmNcRButtonDown:
     case kWmNcRButtonDblClk:
-        vk = 0x02u; // VK_RBUTTON
+        vk = kVkRButton;
         down = true;
         break;
     case kWmRButtonUp:
     case kWmNcRButtonUp:
-        vk = 0x02u;
+        vk = kVkRButton;
         break;
     case kWmMButtonDown:
     case kWmMButtonDblClk:
     case kWmNcMButtonDown:
     case kWmNcMButtonDblClk:
-        vk = 0x04u; // VK_MBUTTON
+        vk = kVkMButton;
         down = true;
         break;
     case kWmMButtonUp:
     case kWmNcMButtonUp:
-        vk = 0x04u;
+        vk = kVkMButton;
         break;
     default:
         return;

@@ -1005,13 +1005,13 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPoint
                         // SFL caption buttons issue the corresponding system-menu
                         // command on release; the hit code selected on press decides
                         // whether this is close, minimize, or maximize/restore.
-                        uint64_t command = recomp::gui::kScClose;
-                        if (s.nc_mouse_hit == 8 /*HTMINBUTTON*/) command = 0xF020u; // SC_MINIMIZE
+                        uint64_t command = recomp::win32::kScClose;
+                        if (s.nc_mouse_hit == 8 /*HTMINBUTTON*/) command = recomp::win32::kScMinimize;
                         else if (s.nc_mouse_hit == 9 /*HTMAXBUTTON*/) {
                             const uint32_t style = static_cast<uint32_t>(
                                 wm.get_window_long_ptr_w(s.close_target, recomp::gui::kGwlStyle));
                             command = (style & recomp::win32::kWsMaximize) != 0
-                                          ? 0xF120u /*SC_RESTORE*/ : 0xF030u /*SC_MAXIMIZE*/;
+                                          ? recomp::win32::kScRestore : recomp::win32::kScMaximize;
                         }
                         wm.post_message_hwnd(s.close_target, recomp::gui::kWmSysCommand, command, 0LL);
                     }
@@ -1415,7 +1415,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnKeyEv
     if (target == 0) return JNI_FALSE;
     const uint32_t msg = (down == JNI_TRUE) ? recomp::gui::kWmKeyDown : recomp::gui::kWmKeyUp;
     wm.post_message_hwnd(target, msg, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
-    if (down == JNI_TRUE && (vk == 0x08 || vk == 0x0D || vk == 0x1B || vk == 0x20 || (vk >= 0x30 && vk <= 0x5A))) {
+    if (down == JNI_TRUE &&
+        (vk == recomp::win32::kVkBack || vk == recomp::win32::kVkReturn ||
+         vk == recomp::win32::kVkEscape || vk == recomp::win32::kVkSpace ||
+         (vk >= recomp::win32::kVk0 && vk <= recomp::win32::kVkZ))) {
         wm.post_message_hwnd(target, recomp::gui::kWmChar, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
     }
     return JNI_TRUE;
