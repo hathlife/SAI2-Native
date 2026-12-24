@@ -1710,6 +1710,34 @@ bool test_wp23_fonts() {
                                     narrow_cx > 0 && wide_cx > narrow_cx;
     ok &= proportional_shape;
 
+    // SAI2 selects the active tablet API / selected radio label with
+    // CreateFontIndirectW(FW_BOLD=700). Vendor Android fonts may expose only
+    // variable or default Regular faces: weight 700 must either move the wght
+    // axis or synthesize bold coverage, never render identically to 400.
+    fr.set_active_locale(UiLocale::ZhCn);
+    const char16_t weight_sample[] = u"使用 Windows API";
+    const int32_t weight_count = static_cast<int32_t>(std::char_traits<char16_t>::length(weight_sample));
+    std::vector<RasterizedGlyph> regular_glyphs, bold_glyphs;
+    int32_t regular_w = 0, regular_h = 0, bold_w = 0, bold_h = 0;
+    const bool regular_ok = fr.rasterize_utf16("Tahoma", 24, 400, false, weight_sample, weight_count,
+                                               &regular_w, &regular_h, &regular_glyphs);
+    const bool bold_ok = fr.rasterize_utf16("Tahoma", 24, 700, false, weight_sample, weight_count,
+                                            &bold_w, &bold_h, &bold_glyphs);
+    auto coverage_sum = [](const std::vector<RasterizedGlyph>& glyphs) {
+        uint64_t total = 0;
+        for (const auto& glyph : glyphs) {
+            for (const auto& layer : glyph.layers) {
+                for (const uint8_t alpha : layer.coverage) total += alpha;
+            }
+        }
+        return total;
+    };
+    const uint64_t regular_coverage = coverage_sum(regular_glyphs);
+    const uint64_t bold_coverage = coverage_sum(bold_glyphs);
+    const bool weight_effect_ok = regular_ok && bold_ok && regular_coverage > 0 &&
+                                  bold_coverage > regular_coverage * 105 / 100;
+    ok &= weight_effect_ok;
+
     // Localized SAI menus write "窗口(&W)" / "其他(&O)": punctuation stays
     // visible, & is removed, and the nearest English letter to the right gets
     // the mnemonic underline. Doubled && is a literal ampersand.
@@ -1767,6 +1795,9 @@ bool test_wp23_fonts() {
     std::printf("[WP2.3-SHAPE] freetype_harfbuzz=%s iiii=%d WWWW=%d cells=%zu ok=%s\n",
                 proportional_shape ? "PROPORTIONAL" : "FALLBACK", narrow_cx, wide_cx,
                 shaped_advances.size(), proportional_shape ? "true" : "false");
+    std::printf("[WP2.3-WEIGHT] regular_coverage=%llu bold_coverage=%llu ok=%s\n",
+                static_cast<unsigned long long>(regular_coverage),
+                static_cast<unsigned long long>(bold_coverage), weight_effect_ok ? "true" : "false");
     std::printf("[WP2.3-PREFIX] menu=&W:&O literal_amp=%s ok=%s\n",
                 literal_amp_ok ? "true" : "false",
                 (menu_text_exact && menu_marks && literal_amp_ok && no_prefix_ok) ? "true" : "false");

@@ -1751,9 +1751,14 @@ uint64_t monotonic_ns() noexcept {
 }
 
 void thunk_VirtualAlloc(CPUContext* ctx) {
-    ctx->gpr[0] = recomp::mem::GuestVmaManager::instance().virtual_alloc(
-        ctx->gpr[1], static_cast<size_t>(ctx->gpr[2]), static_cast<uint32_t>(ctx->gpr[8]),
-        static_cast<uint32_t>(ctx->gpr[9]));
+    const uint64_t desired = ctx->gpr[1];
+    const size_t size = static_cast<size_t>(ctx->gpr[2]);
+    const uint32_t type = static_cast<uint32_t>(ctx->gpr[8]);
+    const uint32_t protect = static_cast<uint32_t>(ctx->gpr[9]);
+    auto& vma = recomp::mem::GuestVmaManager::instance();
+    ctx->gpr[0] = (desired == 0)
+                      ? vma.virtual_alloc_low32(size, type, protect)
+                      : vma.virtual_alloc(desired, size, type, protect);
 }
 
 void thunk_VirtualFree(CPUContext* ctx) {

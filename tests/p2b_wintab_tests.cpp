@@ -128,6 +128,35 @@ bool test_wintab_info_alignment_and_win10() {
         std::fprintf(stderr, "[WP2.6-A] FAIL: eraser CSR_TYPE mismatch (0x%x)\n", eraser_type);
         return false;
     }
+    // SAI2 validates cursor metadata during startup; incomplete WTInfo fields
+    // produce WinTab driver errors. That is a separate issue from the exit
+    // crash: sflWintabCtrlWindow's WndProc passes legacy Get/SetWindowLongW a
+    // GWLP_USERDATA pointer whose high 32 bits are truncated, so teardown
+    // dereferences an invalid low address unless the object fits in 32 bits.
+    for (uint32_t cursor = 0; cursor < 2; ++cursor) {
+        const uint32_t category = kWtiCursors + cursor;
+        uint32_t capabilities = ~0u, type = 0;
+        uint8_t buttons = 0, button_bits = 0;
+        std::array<uint8_t, 32> button_map{};
+        if (wt.wt_info_w(category, kCsrCapabilities, &capabilities) != sizeof(capabilities) ||
+            wt.wt_info_w(category, kCsrButtons, &buttons) != sizeof(buttons) || buttons != 3u ||
+            wt.wt_info_w(category, kCsrButtonBits, &button_bits) != sizeof(button_bits) ||
+            button_bits < buttons ||
+            wt.wt_info_w(category, kCsrButtonMap, button_map.data()) != button_map.size() ||
+            button_map[0] != 1u || button_map[1] != 2u || button_map[2] != 3u ||
+            wt.wt_info_w(category, kCsrType, &type) != sizeof(type)) {
+            std::fprintf(stderr, "[WP2.6-A] FAIL: cursor %u metadata incomplete\n", cursor);
+            return false;
+        }
+    }
+    uint32_t packet_rate = 0, packet_data = 0, cursor_types = 0;
+    if (wt.wt_info_w(kWtiDevices, kDvcPktRate, &packet_rate) != sizeof(packet_rate) || packet_rate != 240u ||
+        wt.wt_info_w(kWtiDevices, kDvcPktData, &packet_data) != sizeof(packet_data) ||
+        packet_data != kSupportedPktData ||
+        wt.wt_info_w(kWtiDevices, kDvcNCsrTypes, &cursor_types) != sizeof(cursor_types) || cursor_types != 2u) {
+        std::fprintf(stderr, "[WP2.6-A] FAIL: device metadata incomplete\n");
+        return false;
+    }
 
     // 4. 8-byte alignment of PACKET with PK_CONTEXT + Y-axis top-down vs bottom-up mapping
     const size_t stride = calc_packet_stride(kSupportedPktData);

@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -938,6 +939,141 @@ bool test_gate7_four_locales_and_lpk_rdata() {
     return true;
 }
 
+// ============================================================================
+// Gate 8: Low-32-bit VirtualAlloc(NULL, ...) & Pure MEM_COMMIT Aliasing Safety
+// ============================================================================
+bool test_gate8_virtual_alloc_low32_and_commit_safety() {
+    using namespace recomp::mem;
+
+    auto& mm = ModuleManager::instance();
+    const uint64_t va_stub = mm.lookup_hle_stub_va("kernel32.dll", "VirtualAlloc");
+    const uint64_t vf_stub = mm.lookup_hle_stub_va("kernel32.dll", "VirtualFree");
+    if (va_stub == 0 || vf_stub == 0) {
+        std::fprintf(stderr, "[P3-G8] FAIL: kernel32 VirtualAlloc/VirtualFree HLE stubs missing\n");
+        return false;
+    }
+
+    ScopedGuestStack guest_env;
+    auto call_virtual_alloc = [&](uint64_t desired, size_t sz, uint32_t type, uint32_t prot) -> uint64_t {
+        return call_guest_from_host(va_stub, desired, static_cast<uint64_t>(sz), type, prot);
+    };
+    auto call_virtual_free = [&](uint64_t addr, size_t sz, uint32_t free_type) -> bool {
+        return call_guest_from_host(vf_stub, addr, static_cast<uint64_t>(sz), free_type, 0ULL) != 0ULL;
+    };
+    auto in_low32 = [](uint64_t addr, size_t len) -> bool {
+        return addr >= kWinLow32AllocMin && addr < kWinLow32AllocMax && len <= kWinLow32AllocMax - addr;
+    };
+
+    // 1. VirtualAlloc(NULL, ...) via kernel32 thunk stays in positive signed-32-bit range.
+    constexpr size_t kBlk = 65536u;
+    const uint64_t va1 = call_virtual_alloc(0ULL, kBlk, kMemReserve | kMemCommit, kPageReadWrite);
+    if (!in_low32(va1, kBlk)) {
+        std::fprintf(stderr, "[P3-G8] FAIL: VirtualAlloc(NULL) returned 0x%llx outside low32\n",
+                     static_cast<unsigned long long>(va1));
+        if (va1) call_virtual_free(va1, 0, kMemRelease);
+        return false;
+    }
+    recomp::mem_w<uint64_t>(va1, 0xDEADBEEFCAFEBABEULL);
+
+    // 2. Pure MEM_COMMIT (without MEM_RESERVE) with NULL base must allocate a distinct region
+    //    and never alias or release an already-live VMA.
+    const uint64_t va2 = call_virtual_alloc(0ULL, kBlk, kMemCommit, kPageReadWrite);
+    if (!in_low32(va2, kBlk) || va2 == va1 || (va2 < va1 + kBlk && va1 < va2 + kBlk)) {
+        std::fprintf(stderr, "[P3-G8] FAIL: pure MEM_COMMIT returned invalid/aliased 0x%llx vs 0x%llx\n",
+                     static_cast<unsigned long long>(va2), static_cast<unsigned long long>(va1));
+        if (va2 && va2 != va1) call_virtual_free(va2, 0, kMemRelease);
+        call_virtual_free(va1, 0, kMemRelease);
+        return false;
+    }
+    recomp::mem_w<uint64_t>(va2, 0xA5A5A5A55A5A5A5AULL);
+    if (recomp::mem_r<uint64_t>(va1) != 0xDEADBEEFCAFEBABEULL) {
+        std::fprintf(stderr, "[P3-G8] FAIL: pure MEM_COMMIT corrupted live VMA 0x%llx\n",
+                     static_cast<unsigned long long>(va1));
+        call_virtual_free(va2, 0, kMemRelease);
+        call_virtual_free(va1, 0, kMemRelease);
+        return false;
+    }
+
+    // 3. Reserve-only VirtualAlloc(NULL, ...) followed by demand-commit subrange (desired != 0, MEM_COMMIT).
+    const uint64_t va_res = call_virtual_alloc(0ULL, 2u * kBlk, kMemReserve, kPageReadWrite);
+    MemoryBasicInformation64 mbi{};
+    if (!in_low32(va_res, 2u * kBlk) ||
+        GuestVmaManager::instance().virtual_query(va_res, &mbi) == 0 || mbi.State != kMemReserve) {
+        std::fprintf(stderr, "[P3-G8] FAIL: reserve-only low32 allocation failed (va=0x%llx state=0x%x)\n",
+                     static_cast<unsigned long long>(va_res), mbi.State);
+        if (va_res) call_virtual_free(va_res, 0, kMemRelease);
+        call_virtual_free(va2, 0, kMemRelease);
+        call_virtual_free(va1, 0, kMemRelease);
+        return false;
+    }
+    const uint64_t va_sub = call_virtual_alloc(va_res + kBlk, 4096u, kMemCommit, kPageReadWrite);
+    if (va_sub != va_res + kBlk ||
+        GuestVmaManager::instance().virtual_query(va_sub, &mbi) == 0 || mbi.State != kMemCommit) {
+        std::fprintf(stderr, "[P3-G8] FAIL: demand-commit on low32 reserved region failed (sub=0x%llx)\n",
+                     static_cast<unsigned long long>(va_sub));
+        call_virtual_free(va_res, 0, kMemRelease);
+        call_virtual_free(va2, 0, kMemRelease);
+        call_virtual_free(va1, 0, kMemRelease);
+        return false;
+    }
+    recomp::mem_w<uint64_t>(va_sub, 0x13579BDF2468ACE0ULL);
+    const bool sub_rw_ok = (recomp::mem_r<uint64_t>(va_sub) == 0x13579BDF2468ACE0ULL);
+    call_virtual_free(va_res, 0, kMemRelease);
+    call_virtual_free(va2, 0, kMemRelease);
+    call_virtual_free(va1, 0, kMemRelease);
+    if (!sub_rw_ok) return false;
+
+    // 4. Isolated GuestVmaManager: occupy the initial low32 hint directly, then verify
+    //    virtual_alloc_low32(..., kMemCommit, ...) skips it without aliasing or freeing it,
+    //    and verify zero/overflow rejection plus >2 GiB high-39-bit fallback.
+    GuestVmaManager local_vma;
+    if (local_vma.virtual_alloc_low32(0u, kMemReserve | kMemCommit, kPageReadWrite) != 0ULL ||
+        local_vma.virtual_alloc_low32(std::numeric_limits<size_t>::max(), kMemReserve | kMemCommit, kPageReadWrite) != 0ULL) {
+        std::fprintf(stderr, "[P3-G8] FAIL: zero or overflow size should return 0\n");
+        return false;
+    }
+    const uint64_t pinned = local_vma.virtual_alloc(0x23000000ULL, kBlk, kMemReserve | kMemCommit, kPageReadWrite);
+    if (pinned == 0) {
+        std::fprintf(stderr, "[P3-G8] FAIL: local_vma pinned alloc failed\n");
+        return false;
+    }
+    recomp::mem_w<uint64_t>(pinned, 0x1122334455667788ULL);
+    const uint64_t fresh = local_vma.virtual_alloc_low32(kBlk, kMemCommit, kPageReadWrite);
+    const bool no_alias = in_low32(fresh, kBlk) && !(fresh < pinned + kBlk && pinned < fresh + kBlk);
+    if (!no_alias) {
+        std::fprintf(stderr, "[P3-G8] FAIL: local_vma low32 pure MEM_COMMIT aliased pinned 0x%llx (got 0x%llx)\n",
+                     static_cast<unsigned long long>(pinned), static_cast<unsigned long long>(fresh));
+        if (fresh && fresh != pinned) local_vma.virtual_free(fresh, 0, kMemRelease);
+        local_vma.virtual_free(pinned, 0, kMemRelease);
+        return false;
+    }
+    recomp::mem_w<uint64_t>(fresh, 0x99AABBCCDDEEFF00ULL);
+    MemoryBasicInformation64 pinned_mbi{};
+    const bool pinned_intact = (local_vma.virtual_query(pinned, &pinned_mbi) != 0) &&
+                               (pinned_mbi.State == kMemCommit) &&
+                               (recomp::mem_r<uint64_t>(pinned) == 0x1122334455667788ULL);
+
+    // Large reserve-only allocation (>= 2 GiB) cannot fit in [0x10000, 0x80000000), must fall back to low-39-bit space.
+    constexpr size_t kLargeReserve = 0x80000000ULL;
+    const uint64_t large_va = local_vma.virtual_alloc_low32(kLargeReserve, kMemReserve, kPageReadWrite);
+    const bool large_ok = (large_va >= 0x200000000ULL) &&
+                          (((large_va + kLargeReserve - 1ULL) >> recomp::kGuestVaBits) == 0ULL);
+    if (large_va) local_vma.virtual_free(large_va, 0, kMemRelease);
+    local_vma.virtual_free(fresh, 0, kMemRelease);
+    local_vma.virtual_free(pinned, 0, kMemRelease);
+
+    if (!pinned_intact || !large_ok) {
+        std::fprintf(stderr, "[P3-G8] FAIL: pinned_intact=%d large_ok=%d (large_va=0x%llx)\n",
+                     pinned_intact ? 1 : 0, large_ok ? 1 : 0, static_cast<unsigned long long>(large_va));
+        return false;
+    }
+    std::printf("[P3-G8] low32_va1=0x%llx pure_commit_va2=0x%llx pinned_skip=ok large_fallback=0x%llx ok=true\n",
+                static_cast<unsigned long long>(va1),
+                static_cast<unsigned long long>(va2),
+                static_cast<unsigned long long>(large_va));
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -958,8 +1094,9 @@ int main(int argc, char** argv) {
     if (!test_gate5_sai2_9_hard_gates()) fail_mask |= (1u << 4);
     if (!test_gate6_ntdll_kernel_and_cleanroom_ini()) fail_mask |= (1u << 5);
     if (!test_gate7_four_locales_and_lpk_rdata()) fail_mask |= (1u << 6);
+    if (!test_gate8_virtual_alloc_low32_and_commit_safety()) fail_mask |= (1u << 7);
 
-    std::printf("[P3-SUITE] fail_mask=0x%x (g1_mod=%s g2_open=%s g3_save=%s g4_com=%s g5_gates=%s g6_os_ini=%s g7_i18n_lpk=%s)\n",
+    std::printf("[P3-SUITE] fail_mask=0x%x (g1_mod=%s g2_open=%s g3_save=%s g4_com=%s g5_gates=%s g6_os_ini=%s g7_i18n_lpk=%s g8_vma_low32=%s)\n",
                 fail_mask,
                 (fail_mask & (1u << 0)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 1)) ? "FAIL" : "PASS",
@@ -967,6 +1104,7 @@ int main(int argc, char** argv) {
                 (fail_mask & (1u << 3)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 4)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 5)) ? "FAIL" : "PASS",
-                (fail_mask & (1u << 6)) ? "FAIL" : "PASS");
+                (fail_mask & (1u << 6)) ? "FAIL" : "PASS",
+                (fail_mask & (1u << 7)) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

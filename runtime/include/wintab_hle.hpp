@@ -30,8 +30,12 @@ inline constexpr uint32_t kWtiDevices = 100u;
 inline constexpr uint32_t kWtiCursors = 200u;
 
 inline constexpr uint32_t kDvcName = 1u;
-inline constexpr uint32_t kDvcPktRate = 6u;
-inline constexpr uint32_t kDvcPktData = 7u;
+inline constexpr uint32_t kDvcHardware = 2u;
+inline constexpr uint32_t kDvcNCsrTypes = 3u;
+inline constexpr uint32_t kDvcFirstCsr = 4u;
+inline constexpr uint32_t kDvcPktRate = 5u;
+inline constexpr uint32_t kDvcPktData = 6u;
+inline constexpr uint32_t kDvcPktMode = 7u;
 inline constexpr uint32_t kDvcX = 12u;
 inline constexpr uint32_t kDvcY = 13u;
 inline constexpr uint32_t kDvcZ = 14u;
@@ -41,9 +45,14 @@ inline constexpr uint32_t kDvcOrientation = 17u;
 inline constexpr uint32_t kCsrName = 1u;
 inline constexpr uint32_t kCsrActive = 2u;
 inline constexpr uint32_t kCsrPktData = 3u;
-inline constexpr uint32_t kCsrType = 8u;
+inline constexpr uint32_t kCsrButtons = 4u;
+inline constexpr uint32_t kCsrButtonBits = 5u;
+inline constexpr uint32_t kCsrButtonMap = 7u;
+inline constexpr uint32_t kCsrSysButtonMap = 8u;
+inline constexpr uint32_t kCsrCapabilities = 19u;
+inline constexpr uint32_t kCsrType = 20u;
 inline constexpr uint32_t kCsrTypeStylus = 0x0822u;
-inline constexpr uint32_t kCsrTypeEraser = 0x0802u;
+inline constexpr uint32_t kCsrTypeEraser = 0x082Au;
 
 // PACKET field bitmask
 inline constexpr uint32_t kPkContext = 0x0001u;
@@ -395,6 +404,18 @@ public:
                 static constexpr char16_t kDevName[] = u"Android Stylus Digitizer";
                 return write_bytes(kDevName, sizeof(kDevName));
             }
+            case kDvcHardware: {
+                const uint32_t hardware = 0u;
+                return write_bytes(&hardware, sizeof(hardware));
+            }
+            case kDvcNCsrTypes: {
+                const uint32_t count = 2u; // pen + eraser, matching WTI_CURSORS + 0/1
+                return write_bytes(&count, sizeof(count));
+            }
+            case kDvcFirstCsr: {
+                const uint32_t first = 0u;
+                return write_bytes(&first, sizeof(first));
+            }
             case kDvcPktRate: {
                 const uint32_t rate = 240u;
                 return write_bytes(&rate, sizeof(rate));
@@ -402,6 +423,10 @@ public:
             case kDvcPktData: {
                 const uint32_t pd = kSupportedPktData;
                 return write_bytes(&pd, sizeof(pd));
+            }
+            case kDvcPktMode: {
+                const uint32_t mode = 0u; // absolute X/Y/pressure
+                return write_bytes(&mode, sizeof(mode));
             }
             case kDvcX: {
                 const WinTabAxis ax{0, w * kSubpixelScale, 1u, 0x03E80000u};
@@ -445,6 +470,28 @@ public:
             case kCsrPktData: {
                 const uint32_t pd = kSupportedPktData;
                 return write_bytes(&pd, sizeof(pd));
+            }
+            case kCsrButtons: {
+                // Packets expose tip, primary side button, secondary side button.
+                const uint8_t buttons = 3u;
+                return write_bytes(&buttons, sizeof(buttons));
+            }
+            case kCsrButtonBits: {
+                const uint8_t bits = 3u;
+                return write_bytes(&bits, sizeof(bits));
+            }
+            case kCsrButtonMap: {
+                std::array<uint8_t, 32> map{};
+                for (uint8_t i = 0; i < 3u; ++i) map[i] = static_cast<uint8_t>(i + 1u);
+                return write_bytes(map.data(), map.size());
+            }
+            case kCsrSysButtonMap: {
+                std::array<uint8_t, 32> map{};
+                return write_bytes(map.data(), map.size());
+            }
+            case kCsrCapabilities: {
+                const uint32_t capabilities = 0u;
+                return write_bytes(&capabilities, sizeof(capabilities));
             }
             case kCsrType: {
                 const uint32_t ctype = is_eraser ? kCsrTypeEraser : kCsrTypeStylus;

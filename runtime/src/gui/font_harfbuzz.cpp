@@ -9,6 +9,8 @@
 #if defined(RECOMP_HAS_FREETYPE) && defined(RECOMP_HAS_HARFBUZZ)
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
+#include FT_SYNTHESIS_H
 #include <hb.h>
 #include <hb-ft.h>
 #endif
@@ -77,7 +79,7 @@ struct Utf32Unit {
 // the first face whose cmap actually contains it. The output remains one
 // advance per input codepoint so ExtTextOutW(lpDx) and measurement share the
 // exact same cell sequence.
-bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px,
+bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t height_px, int32_t requested_weight,
                          const char16_t* text, int32_t count, std::vector<TextGlyphAdvance>* out_advances,
                          int32_t* out_cx, std::vector<RasterizedGlyph>* out_glyphs = nullptr,
                          int32_t* out_ascender_px = nullptr) {
@@ -88,6 +90,7 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
     struct OwnedFace {
         FT_Face face = nullptr;
         hb_font_t* hb_font = nullptr;
+        bool synthetic_bold = false;
         std::vector<uint32_t> glyph_advances;
     };
     std::vector<OwnedFace> faces(std::min<size_t>(chain.size(), 16));
@@ -107,6 +110,38 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
                         static_cast<FT_Long>(chain[i].collection_index), &face) != 0 || !face) {
             continue;
         }
+        bool variable_weight_applied = false;
+        if (requested_weight >= 600 && (face->face_flags & FT_FACE_FLAG_MULTIPLE_MASTERS) != 0) {
+            FT_MM_Var* variation = nullptr;
+            if (FT_Get_MM_Var(face, &variation) == 0 && variation) {
+                std::vector<FT_Fixed> coords(static_cast<size_t>(variation->num_axis));
+                bool has_weight_axis = false;
+                for (FT_UInt a = 0; a < variation->num_axis; ++a) {
+                    const FT_Var_Axis& axis = variation->axis[a];
+                    coords[static_cast<size_t>(a)] = axis.def;
+                    if (axis.tag == FT_MAKE_TAG('w', 'g', 'h', 't')) {
+                        const FT_Fixed lo = axis.minimum;
+                        const FT_Fixed hi = axis.maximum;
+                        // Clamping to a maximum below the bold threshold would
+                        // silently keep the glyphs at regular weight and also
+                        // suppress synthetic emboldening. Only apply the axis
+                        // when it can actually exceed its default and reach
+                        // the bold threshold; otherwise leave it at default
+                        // so the synthetic-bold path handles the request.
+                        if (hi >= static_cast<FT_Fixed>(600) * 65536 && hi > axis.def) {
+                            coords[static_cast<size_t>(a)] = std::clamp<FT_Fixed>(
+                                static_cast<FT_Fixed>(requested_weight) * 65536, lo, hi);
+                            has_weight_axis = true;
+                        }
+                    }
+                }
+                if (has_weight_axis &&
+                    FT_Set_Var_Design_Coordinates(face, variation->num_axis, coords.data()) == 0) {
+                    variable_weight_applied = true;
+                }
+                FT_Done_MM_Var(library, variation);
+            }
+        }
         if (FT_Set_Pixel_Sizes(face, 0, static_cast<FT_UInt>(height_px)) != 0) {
             FT_Done_Face(face);
             continue;
@@ -118,6 +153,13 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
         }
         faces[opened].face = face;
         faces[opened].hb_font = hb_font;
+        const bool face_is_bold = (face->style_flags & FT_STYLE_FLAG_BOLD) != 0;
+        // Android vendors often expose only a variable/default Regular face or
+        // a single Regular file. GDI callers commonly select bold by passing
+        // FW_BOLD=700 to CreateFontIndirectW; without a wght axis or a real
+        // bold face that request used to render identically to weight 400.
+        faces[opened].synthetic_bold = requested_weight >= 600 && !variable_weight_applied &&
+                                        !face_is_bold;
         opened++;
     }
     faces.resize(opened);
@@ -216,12 +258,19 @@ bool shape_with_freetype(const std::vector<SystemFontEntry>& chain, int32_t heig
                 // Android system fonts (e.g. Noto Sans CJK) often lack TrueType
                 // bytecode hints; force FreeType's auto-hinter at small UI sizes
                 // so horizontal and vertical stems snap crisply to pixel edges.
-                const FT_Int32 load_flags = (height_px <= 24)
-                    ? (FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT)
-                    : (FT_LOAD_DEFAULT | FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL);
+                FT_Int32 load_flags = (height_px <= 24)
+                    ? (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT)
+                    : (FT_LOAD_DEFAULT | FT_LOAD_TARGET_NORMAL);
+                // Synthetic bold emboldens the outline before rasterization;
+                // bitmap-only emboldening was too weak and lost hinting.
+                if (!owned.synthetic_bold) load_flags |= FT_LOAD_RENDER;
                 if (cluster < run_len &&
                     FT_Load_Glyph(owned.face, glyph_infos[g].codepoint, load_flags) == 0) {
                     const FT_GlyphSlot slot = owned.face->glyph;
+                    if (owned.synthetic_bold) {
+                        FT_GlyphSlot_Embolden(slot);
+                        if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) != 0) continue;
+                    }
                     const FT_Bitmap& bitmap = slot->bitmap;
                     if (bitmap.width > 0 && bitmap.rows > 0 && bitmap.buffer &&
                         bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
@@ -647,7 +696,7 @@ bool FontRegistry::measure_utf16(const std::string& win_family, int32_t height_p
     if (!lp_dx && text && count > 0) {
         const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
         int32_t shaped_width = 0;
-        if (shape_with_freetype(chain.faces, h, text, count, out_advances, &shaped_width)) {
+        if (shape_with_freetype(chain.faces, h, weight, text, count, out_advances, &shaped_width)) {
             if (out_cx) *out_cx = shaped_width;
             if (out_cy) *out_cy = h;
             return true;
@@ -699,7 +748,7 @@ bool FontRegistry::rasterize_utf16(const std::string& win_family, int32_t height
     if (text && count > 0) {
         const ResolvedFontChain chain = resolve_family(win_family, weight, italic);
         int32_t shaped_width = 0;
-        if (shape_with_freetype(chain.faces, h, text, count, nullptr, &shaped_width, out_glyphs,
+        if (shape_with_freetype(chain.faces, h, weight, text, count, nullptr, &shaped_width, out_glyphs,
                                 out_ascender_px)) {
             if (out_cx) *out_cx = shaped_width;
             if (out_cy) *out_cy = h;

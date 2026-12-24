@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #if defined(__linux__) || defined(__ANDROID__)
@@ -155,27 +157,86 @@ AllocHeader* allocated_header_locked(void* ptr) {
 
 } // namespace
 
-uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint32_t alloc_type, uint32_t protect) {
-    if (size == 0) return 0;
-    const size_t aligned = static_cast<size_t>(align_up(size, kWinAllocGranularity));
-#if defined(__linux__) || defined(__ANDROID__)
-    const int pprot = (alloc_type & kMemCommit) ? win_protect_to_posix(protect) : PROT_NONE;
-    std::lock_guard<std::mutex> lk(mu_);
-
-    auto overlaps_existing = [&](uint64_t base, size_t len) noexcept -> bool {
-        const uint64_t end = base + len;
-        for (const auto& r : regions_) {
-            if (base < r.base + r.size && r.base < end) return true;
+uint64_t GuestVmaManager::find_overlap_end_locked(uint64_t base, size_t len) const noexcept {
+    if (len == 0 || base > std::numeric_limits<uint64_t>::max() - len) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    const uint64_t end = base + len;
+    uint64_t max_end = 0;
+    for (const auto& r : regions_) {
+        const uint64_t r_end = r.base + r.size;
+        if (base < r_end && r.base < end) {
+            if (r_end > max_end) max_end = r_end;
         }
-        return false;
+    }
+    return max_end;
+}
+
+uint64_t GuestVmaManager::alloc_high39_locked(size_t aligned, int pprot) noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+    auto try_map_high = [&](uint64_t hint_va) noexcept -> uint64_t {
+        void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(hint_va)), aligned, pprot,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        const uint64_t va = reinterpret_cast<uint64_t>(p);
+        if (((va + aligned - 1ULL) >> kGuestVaBits) != 0 || find_overlap_end_locked(va, aligned) != 0) {
+            munmap(p, aligned);
+            return 0;
+        }
+        return va;
     };
+
+    // Step deterministically across low-39-bit VA space [0x200000000, 0x7000000000)
+    // avoiding any already-tracked VMA regions (PE images, Guest heap, previous VirtualAllocs).
+    constexpr uint64_t kHighMin = 0x200000000ULL;
+    constexpr uint64_t kHighMax = 0x7000000000ULL;
+    if (aligned > kHighMax - kHighMin) return 0;
+    const uint64_t step = aligned;
+    for (int attempt = 0; attempt < 1024; ++attempt) {
+        uint64_t cand = align_up(next_high39_hint_, kWinAllocGranularity);
+        if (cand < kHighMin || cand > kHighMax - aligned) {
+            cand = kHighMin;
+        }
+        next_high39_hint_ = cand + step;
+        if (const uint64_t overlap_end = find_overlap_end_locked(cand, aligned); overlap_end != 0) {
+            const uint64_t skip = align_up(overlap_end, kWinAllocGranularity);
+            if (skip > next_high39_hint_) next_high39_hint_ = skip;
+            continue;
+        }
+        const uint64_t va = try_map_high(cand);
+        if (va != 0) return va;
+    }
+    return 0;
+#else
+    (void)aligned;
+    (void)pprot;
+    return 0;
+#endif
+}
+
+uint64_t GuestVmaManager::record_region_locked(uint64_t va, size_t aligned, uint32_t alloc_type, uint32_t protect) {
+    const size_t num_pages = aligned >> 12;
+    VmaRegion reg{va, aligned, protect, protect, alloc_type,
+                  std::vector<uint8_t>((num_pages + 7u) >> 3, (alloc_type & kMemCommit) ? 0xFFu : 0x00u)};
+    regions_.push_back(std::move(reg));
+    return va;
+}
+
+uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint32_t alloc_type, uint32_t protect) {
+    if (size == 0 || size > std::numeric_limits<size_t>::max() - (kWinAllocGranularity - 1u)) return 0;
+    const size_t aligned = static_cast<size_t>(align_up(size, kWinAllocGranularity));
+    if (aligned == 0) return 0;
+#if defined(__linux__) || defined(__ANDROID__)
+    const uint32_t effective_type = (desired_addr == 0) ? (alloc_type | kMemReserve) : alloc_type;
+    const int pprot = (effective_type & kMemCommit) ? win_protect_to_posix(protect) : PROT_NONE;
+    std::lock_guard<std::mutex> lk(mu_);
 
     auto try_map_at = [&](uint64_t hint_va) noexcept -> uint64_t {
         void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(hint_va)), aligned, pprot,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return 0;
         const uint64_t va = reinterpret_cast<uint64_t>(p);
-        if (((va + aligned - 1ULL) >> kGuestVaBits) != 0) {
+        if (((va + aligned - 1ULL) >> kGuestVaBits) != 0 || find_overlap_end_locked(va, aligned) != 0) {
             munmap(p, aligned);
             return 0;
         }
@@ -218,29 +279,107 @@ uint64_t GuestVmaManager::virtual_alloc(uint64_t desired_addr, size_t size, uint
         va = try_map_at(desired_addr & ~0xFFFFULL);
     }
     if (va == 0) {
-        // Step deterministically across low-39-bit VA space [0x200000000, 0x7000000000)
-        // avoiding any already-tracked VMA regions (PE images, Guest heap, previous VirtualAllocs).
-        static uint64_t s_next_hint = 0x200000000ULL;
-        const uint64_t step = aligned;
-        for (int attempt = 0; attempt < 1024; ++attempt) {
-            uint64_t cand = align_up(s_next_hint, kWinAllocGranularity);
-            if (cand + aligned >= 0x7000000000ULL) {
-                cand = 0x200000000ULL;
-            }
-            s_next_hint = cand + step;
-            if (overlaps_existing(cand, aligned)) continue;
-            va = try_map_at(cand);
-            if (va != 0) break;
-        }
+        va = alloc_high39_locked(aligned, pprot);
     }
     if (va == 0) return 0;
-    const size_t num_pages = aligned >> 12;
-    VmaRegion reg{va, aligned, protect, protect, alloc_type,
-                  std::vector<uint8_t>((num_pages + 7u) >> 3, (alloc_type & kMemCommit) ? 0xFFu : 0x00u)};
-    regions_.push_back(std::move(reg));
-    return va;
+    return record_region_locked(va, aligned, effective_type, protect);
 #else
     (void)desired_addr;
+    (void)alloc_type;
+    (void)protect;
+    return 0;
+#endif
+}
+
+uint64_t GuestVmaManager::virtual_alloc_low32(size_t size, uint32_t alloc_type, uint32_t protect) {
+    if (size == 0 || size > std::numeric_limits<size_t>::max() - (kWinAllocGranularity - 1u)) return 0;
+    const size_t aligned = static_cast<size_t>(align_up(size, kWinAllocGranularity));
+    if (aligned == 0) return 0;
+#if defined(__linux__) || defined(__ANDROID__)
+    // Windows VirtualAlloc(NULL, ...) always reserves a new region even when
+    // MEM_COMMIT is passed without MEM_RESERVE. Keep this path strictly separate
+    // from demand-committing existing VMAs.
+    const uint32_t effective_type = alloc_type | kMemReserve;
+    const int pprot = (effective_type & kMemCommit) ? win_protect_to_posix(protect) : PROT_NONE;
+    std::lock_guard<std::mutex> lk(mu_);
+
+    auto accept_low32 = [&](uint64_t addr) noexcept -> bool {
+        return addr >= kWinLow32AllocMin && addr < kWinLow32AllocMax &&
+               aligned <= kWinLow32AllocMax - addr &&
+               find_overlap_end_locked(addr, aligned) == 0;
+    };
+
+    auto try_map_low32 = [&](uint64_t hint_va) noexcept -> uint64_t {
+#ifdef MAP_FIXED_NOREPLACE
+        {
+            void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(hint_va)), aligned, pprot,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p != MAP_FAILED) {
+                const uint64_t addr = reinterpret_cast<uint64_t>(p);
+                if (accept_low32(addr)) return addr;
+                munmap(p, aligned);
+                return 0;
+            }
+            if (errno == EEXIST || errno == ENOMEM) return 0;
+        }
+#endif
+        void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(hint_va)), aligned, pprot,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return 0;
+        const uint64_t addr = reinterpret_cast<uint64_t>(p);
+        if (!accept_low32(addr)) {
+            munmap(p, aligned);
+            return 0;
+        }
+        return addr;
+    };
+
+    uint64_t va = 0;
+    // SAI2's WinTab control window stores the pointer returned by
+    // CreateWindowExW(lpCreateParam) with legacy 32-bit SetWindowLongW and
+    // recovers it with GetWindowLongW. Keep VirtualAlloc(NULL, ...) regions in
+    // the positive signed-32-bit range [0x10000, 0x80000000) when possible.
+    if (aligned <= kWinLow32AllocMax - kWinLow32AllocMin) {
+        uint64_t start = align_up(next_low32_hint_, kWinAllocGranularity);
+        if (start < kWinLow32AllocMin || start > kWinLow32AllocMax - aligned) {
+            start = kWinLow32AllocMin;
+        }
+        uint64_t cand = start;
+        bool wrapped = false;
+        for (int attempt = 0; attempt < 32768; ++attempt) {
+            if (cand > kWinLow32AllocMax - aligned) {
+                if (wrapped) break;
+                wrapped = true;
+                cand = kWinLow32AllocMin;
+            }
+            if (wrapped && cand >= start) break;
+
+            if (const uint64_t overlap_end = find_overlap_end_locked(cand, aligned); overlap_end != 0) {
+                const uint64_t skip = align_up(overlap_end, kWinAllocGranularity);
+                cand = (skip > cand) ? skip : (cand + kWinAllocGranularity);
+                continue;
+            }
+
+            const uint64_t mapped = try_map_low32(cand);
+            if (mapped != 0) {
+                va = mapped;
+                uint64_t next_h = align_up(va + aligned, kWinAllocGranularity);
+                if (next_h < kWinLow32AllocMin || next_h >= kWinLow32AllocMax) {
+                    next_h = kWinLow32AllocMin;
+                }
+                next_low32_hint_ = next_h;
+                break;
+            }
+            cand += aligned;
+        }
+    }
+
+    if (va == 0) {
+        va = alloc_high39_locked(aligned, pprot);
+    }
+    if (va == 0) return 0;
+    return record_region_locked(va, aligned, effective_type, protect);
+#else
     (void)alloc_type;
     (void)protect;
     return 0;

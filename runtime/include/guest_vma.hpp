@@ -48,6 +48,9 @@ struct VmaRegion {
     std::vector<uint8_t> committed_bits; // 1 bit per 4 KiB Guest page
 };
 
+inline constexpr uint64_t kWinLow32AllocMin = 0x10000ULL;
+inline constexpr uint64_t kWinLow32AllocMax = 0x80000000ULL;
+
 // 64 KiB granularity VirtualAlloc/VirtualFree/VirtualQuery manager compatible with 16 KiB host pages.
 class GuestVmaManager {
 public:
@@ -61,13 +64,20 @@ public:
     }
 
     uint64_t virtual_alloc(uint64_t desired_addr, size_t size, uint32_t alloc_type, uint32_t protect);
+    uint64_t virtual_alloc_low32(size_t size, uint32_t alloc_type, uint32_t protect);
     bool virtual_free(uint64_t addr, size_t size, uint32_t free_type);
     bool virtual_protect(uint64_t addr, size_t size, uint32_t new_protect, uint32_t* old_protect);
     size_t virtual_query(uint64_t addr, MemoryBasicInformation64* out_info) const;
 
 private:
+    uint64_t find_overlap_end_locked(uint64_t base, size_t len) const noexcept;
+    uint64_t alloc_high39_locked(size_t aligned, int pprot) noexcept;
+    uint64_t record_region_locked(uint64_t va, size_t aligned, uint32_t alloc_type, uint32_t protect);
+
     mutable std::mutex mu_;
     std::vector<VmaRegion> regions_;
+    uint64_t next_low32_hint_ = 0x23000000ULL;
+    uint64_t next_high39_hint_ = 0x200000000ULL;
 };
 
 } // namespace recomp::mem
