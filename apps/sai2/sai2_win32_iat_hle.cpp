@@ -1814,6 +1814,15 @@ static std::mutex g_window_policy_mu;
 static std::unordered_map<uint64_t, bool> g_pending_default_center;
 static std::unordered_map<uint64_t, FloatPanelDockSize> g_float_panel_dock_sizes;
 
+static bool is_sfl_placeholder_frame_size(int32_t w, int32_t h) noexcept {
+    // SAI2's SFL creates detached panel/dialog frames at 140x26 at 100% UI
+    // scale and scales both dimensions proportionally at higher UI scales
+    // (e.g., 280x52 at 200%, 210x39 at 150%).
+    if (w < 140 || w > 560 || h < 26 || h > 104) return false;
+    const int64_t diff = std::abs(static_cast<int64_t>(w) * 26 - static_cast<int64_t>(h) * 140);
+    return diff <= 140;
+}
+
 void u32_CreateWindowExW(CPUContext* c) {
     note_api(1, "user32!CreateWindowExW");
     const uint32_t ex_style = static_cast<uint32_t>(a1(c));
@@ -1850,7 +1859,7 @@ void u32_CreateWindowExW(CPUContext* c) {
             parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
             cname == u"sflRootWindow" && (style & recomp::win32::kWsChild) == 0 &&
             sfl_default_position) {
-            if (w == 140 && h == 26) {
+            if (is_sfl_placeholder_frame_size(w, h)) {
                 // Defer default centering until the first non-zero self-layout
                 // resize; once moved or centered, never hijack (0,0) again.
                 std::lock_guard<std::mutex> lk(g_window_policy_mu);
@@ -1887,7 +1896,7 @@ void u32_CreateWindowExW(CPUContext* c) {
             wm.set_host_primary_window(hwnd);
         }
         if (parent == tel().primary_hwnd.load(std::memory_order_relaxed) &&
-            cname == u"sflRootWindow" && style == 0x820d81a8u && w == 140 && h == 26) {
+            cname == u"sflRootWindow" && style == 0x820d81a8u && is_sfl_placeholder_frame_size(w, h)) {
             tel().file_browser_hwnd.store(hwnd, std::memory_order_release);
             tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
         }
@@ -2383,11 +2392,13 @@ void u32_SetParent(CPUContext* c) {
             wm.get_window_rect(new_parent, &root);
             const int32_t root_w = root.right - root.left;
             const int32_t root_h = root.bottom - root.top;
-            // SAI's panel separation creates a 140x26 sflRootWindow frame in
-            // WM_CREATE, shrinks the docked child to zero and reparents it.
-            // Resize the new floating frame first so the reparented child gets
-            // valid client bounds on its very first WM_WINDOWPOSCHANGED.
-            if ((root_style & recomp::win32::kWsChild) == 0 && root_w == 140 && root_h == 26 &&
+            // SAI's panel separation creates a 140x26 (DPI-scaled, e.g. 280x52
+            // at 200%) sflRootWindow frame in WM_CREATE, shrinks the docked child
+            // to zero and reparents it. Resize the new floating frame first so
+            // the reparented child gets valid client bounds on its very first
+            // WM_WINDOWPOSCHANGED.
+            if ((root_style & recomp::win32::kWsChild) == 0 &&
+                is_sfl_placeholder_frame_size(root_w, root_h) &&
                 wm.get_parent(new_parent) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
                 const auto centered = recomp::host::sai2_centered_default_rect(
                     wm.get_system_metrics(recomp::gui::kSmCxScreen),
