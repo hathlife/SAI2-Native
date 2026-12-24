@@ -6,7 +6,6 @@
 #include "rt.h"
 #include "input.h"
 #include "cursor.h"
-#include "win32_status.hpp"
 
 using namespace rt;
 
@@ -118,7 +117,7 @@ IMP_ID(SHE, "ShellExecuteW", ShellExecuteW, 24) { SET(33); }
 IMP_ID(OLE, "CoInitialize", CoInitialize, 4) { SET(0); }
 IMP_ID(OLE, "CoUninitialize", CoUninitialize, 0) {}
 IMP_ID(OLE, "CoTaskMemFree", CoTaskMemFree, 4) { gfree(ARG(0)); }
-    IMP_ID(OLE, "CoCreateInstance", CoCreateInstance, 20) { if (ARG(4)) guest::store<uint32_t>(ARG(4), 0); SET(recomp::win32::kRegdbEClassNotReg); }
+IMP_ID(OLE, "CoCreateInstance", CoCreateInstance, 20) { if (ARG(4)) guest::store<uint32_t>(ARG(4), 0); SET(0x80040154); }
 IMP_ID(OLE, "OleRun", OleRun, 4) { SET(0); }
 
 // ---- imm32: no IME
@@ -200,8 +199,8 @@ IMP_ID(ADV, "OpenProcessToken", OpenProcessToken, 12) { SET(0); }
 IMP_ID(ADV, "OpenThreadToken", OpenThreadToken, 16) { SET(0); }
 IMP_ID(ADV, "LookupPrivilegeValueA", LookupPrivilegeValueA, 12) { SET(0); }
 IMP_ID(ADV, "AdjustTokenPrivileges", AdjustTokenPrivileges, 24) { SET(0); }
-    IMP_ID("USP10.dll", "ScriptItemize", ScriptItemize, 28) { SET(recomp::win32::kEFail); }
-    IMP_ID("USP10.dll", "ScriptBreak", ScriptBreak, 16) { SET(recomp::win32::kEFail); }
+IMP_ID("USP10.dll", "ScriptItemize", ScriptItemize, 28) { SET(0x80004005); }
+IMP_ID("USP10.dll", "ScriptBreak", ScriptBreak, 16) { SET(0x80004005); }
 IMP_ID("WS2_32.dll", "WSARecv", WSARecv, 28) { SET(0xffffffff); }
 IMP_ID("WS2_32.dll", "WSARecvFrom", WSARecvFrom, 36) { SET(0xffffffff); }
 IMP_ID("WS2_32.dll", "WSAGetOverlappedResult", WSAGetOverlappedResult, 20) { SET(0); }

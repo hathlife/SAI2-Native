@@ -7,7 +7,6 @@
 #include "d3dx_fx.h"
 #include "gfx.h"
 #include "vksh.h"
-#include "win32_status.hpp"
 
 #include <sys/stat.h>
 
@@ -364,7 +363,7 @@ H("Common::Release")
 	if (r <= 0) noteReleased(o);
 	SET(r < 0 ? 0 : r);
 } END;
-    H("Common::QueryInterface") { if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); SET(recomp::win32::kENoInterface); } END;
+H("Common::QueryInterface") { if (ARG(2)) guest::store<uint32_t>(ARG(2), 0); SET(0x80004002); } END;
 H("Common::GetDevice") { if (ARG(1) && theDevice) { guest::store<uint32_t>(ARG(1), theDevice->addr); theDevice->ref++; } SET(0); } END;
 
 // ---- IDirect3D9
@@ -639,7 +638,7 @@ H("IDirect3DSurface9::LockRect")
 	SET(0);
 } END;
 H("IDirect3DSurface9::UnlockRect") { o->ver++; if (o->parent) if (Obj* t = objectAt(o->parent)) t->ver++; SET(0); } END;
-    H("IDirect3DSurface9::GetContainer") { if (o->parent) { guest::store<uint32_t>(ARG(2), o->parent); if (Obj* p = objectAt(o->parent)) p->ref++; SET(0); } else SET(recomp::win32::kENoInterface); } END;
+H("IDirect3DSurface9::GetContainer") { if (o->parent) { guest::store<uint32_t>(ARG(2), o->parent); if (Obj* p = objectAt(o->parent)) p->ref++; SET(0); } else SET(0x80004002); } END;
 H("IDirect3DVertexBuffer9::Lock") { reviveStorage(o); guest::store<uint32_t>(ARG(3), o->data + ARG(1)); markLocked(o, ARG(1), ARG(2)); SET(0); } END;
 H("IDirect3DVertexBuffer9::GetDesc") { uint32_t p = ARG(1); guest::store<uint32_t>(p, 0); guest::store<uint32_t>(p + 4, 3); guest::store<uint32_t>(p + 8, o->usage); guest::store<uint32_t>(p + 12, o->pool); guest::store<uint32_t>(p + 16, o->size); guest::store<uint32_t>(p + 20, o->fvf); SET(0); } END;
 H("IDirect3DIndexBuffer9::Lock") { reviveStorage(o); guest::store<uint32_t>(ARG(3), o->data + ARG(1)); markLocked(o, ARG(1), ARG(2)); SET(0); } END;
