@@ -48,7 +48,7 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 对应关系与边界 |
 |---|---|---|---|
-| Android 输入到 Guest 输入 | `runtime/input.h/.cpp`：`namespace input`、`onTouch`、`onMouse`、`onKey`、`onChar`、`setViewProj`、`dragTick`、`keyEvent`、RA3 HUD/小地图手势状态 | `runtime/src/input/agdk_stylus_bridge.cpp`、`runtime/include/wintab_hle.hpp`；`runtime/src/input/guest_pointer_dispatch.cpp`、`runtime/include/guest_pointer_dispatch.hpp`；`runtime/include/pointer_hle.hpp`、`runtime/include/canvas_gesture.hpp` | **角色类似、实现分化**。旧侧直接把 Android 输入变成 RA3 游戏动作和少数 Win32 消息；新侧先归一化 pen/finger/mouse，再分派 WinTab、Windows Ink `WM_POINTER`、legacy mouse 和画布双指手势。旧 `onTouch` 不是新 HLE 的入口替代品。 |
+| Android 输入到 Guest 输入 | `runtime/input.h/.cpp`：`namespace input`、`onTouch`、`onMouse`、`onKey`、`onChar`、`setViewProj`、`dragTick`、`keyEvent`、RA3 HUD/小地图手势状态 | `runtime/src/input/agdk_stylus_bridge.cpp`、`runtime/include/wintab_hle.hpp`；`runtime/src/input/guest_pointer_dispatch.cpp`、`runtime/include/guest_pointer_dispatch.hpp`；`runtime/include/pointer_hle.hpp`、`runtime/include/canvas_gesture.hpp`（通用手势状态机与 `CanvasGesturePolicy` 契约） | **角色类似、实现分化**。旧侧直接把 Android 输入变成 RA3 游戏动作和少数 Win32 消息；新侧先归一化 pen/finger/mouse，再分派 WinTab、Windows Ink `WM_POINTER`、legacy mouse 和画布双指手势（SAI2 画布识别与手势映射策略位于 `apps/sai2/sai2_canvas_gesture.cpp`）。旧 `onTouch` 不是新 HLE 的入口替代品。 |
 | IME/文本输入 | 旧 `runtime/input.cpp` 的 `onChar` 及少量消息模拟；无完整 IMM32 桥 | `runtime/include/ime_bridge.hpp`、`runtime/src/input/ime_bridge.cpp` | **新侧独有/扩展**。不可把旧 `onChar` 当 IME API。 |
 | 窗口树、消息队列、按钮/键盘状态 | 旧 `runtime/misc.cpp`、`input.cpp` 里只模拟 RA3 所需窗口句柄/消息；`GetMessageA/PeekMessageA` 等直接服务游戏循环 | `runtime/include/user32_queue.hpp`、`runtime/src/gui/user32_wm.cpp`；`WindowManager`、`WinMsg64`、`ThreadMessageQueue`、`VisibleWindowSnap`、`def_window_proc_w`；捕获/焦点/原子同步由 `guest_thread.cpp`、`ime_bridge.cpp` 配合 | **职责替换/扩展**。旧侧没有可对应的完整 WindowManager；新侧是 SAI2/SFL 真正依赖的 Win32 窗口模型。 |
 | GDI/字体/离屏栅格 | 旧 runtime 没有独立 GDI/FreeType/HarfBuzz HLE，主要走 `gfx`/Direct3D 路径 | `runtime/include/gdi_cpu.hpp`、`runtime/src/gui/gdi_skia.cpp`、`runtime/include/font_registry.hpp`、`runtime/src/gui/font_harfbuzz.cpp`、`runtime/src/dialog/com_file_dialog.cpp` 等 | **新侧独有**。`third_party/freetype` 与 `third_party/harfbuzz` 提供共享字形测量和抗锯齿字形位图；顶层 `third_party/skia` 是可选 CPU 栅格依赖。旧 `runtime/third_party/etcpak/vma` 不服务它们。 |
@@ -60,8 +60,8 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 对应关系与边界 |
 |---|---|---|---|
-| 应用适配与平台服务边界 | 旧侧没有独立应用层；RA3 特化逻辑直接混在旧 runtime 中 | `runtime/include/application_runtime.hpp` 定义通用契约；`apps/sai2/application_runtime.cpp` 实现 Win32 HLE 注册/遥测、profile/LPK 设置与输入策略 | **新侧独有**。通用调用方只依赖契约，SAI2 私有路径不得回到 `runtime/`。 |
-| SAI2 专用 HLE、窗口策略与 PE profile | 旧侧无对应的 SAI2/SFL 层 | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **目标应用层**。Win32 IAT 注册与 SAI2/SFL 窗口策略随 app 保存；JSON 布局按 PE 指纹加载并校验。 |
+| 应用适配与平台服务边界 | 旧侧没有独立应用层；RA3 特化逻辑直接混在旧 runtime 中 | `runtime/include/application_runtime.hpp` 定义通用契约；`apps/sai2/application_runtime.cpp` 实现 Win32 HLE 注册/遥测、profile/LPK 设置、输入策略与画布手势策略注入 | **新侧独有**。通用调用方只依赖契约，SAI2 私有路径不得回到 `runtime/`。 |
+| SAI2 专用 HLE、窗口/手势策略与 PE profile | 旧侧无对应的 SAI2/SFL 层 | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`sai2_canvas_gesture.cpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **目标应用层**。Win32 IAT 注册、SAI2/SFL 窗口策略与画布手势策略随 app 保存；JSON 布局按 PE 指纹加载并校验。 |
 | 公共 Win32 HRESULT 词汇 | 旧侧各模块直接写 `0x8007xxxx` 字面量或文件局部常量 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`/`S_*` 常量、`hresult_from_win32()`、`hresult_to_guest_rax()` | **共享 runtime 词汇**。活动 HLE 使用统一类型；D3D/DSound 专属设施码、位标志与 LastError 小整数保持独立。 |
 | 公共 Win32 窗口样式词汇 | 旧侧以字面量或局部值表示窗口 style | `runtime/include/win32_window_styles.hpp`：unsigned typed `kWs*` / `kWsEx*` 常量与组合掩码 | **共享 ABI 常量**。窗口管理器、SAI2 HLE 与测试共用；纠正 `WS_EX_NOPARENTNOTIFY=0x4` 与 `WS_EX_DLGMODALFRAME=0x1` 的区别；SFL 私有 style 位和菜单/其他 flags 保持独立。 |
 
@@ -86,12 +86,12 @@
 | `runtime/include/gdi_cpu.hpp`、`src/gui/gdi_skia.cpp`、`font_registry.hpp`、`font_harfbuzz.cpp` | 旧侧无独立 GDI/字体 HLE；只能参考 `runtime/gfx*` 的呈现角色 | 新侧独有，不造旧符号别名。 |
 | `runtime/include/ntdll_kernel_hle.hpp`、`src/os/ntdll_kernel_hle.cpp` | `runtime/kernel32.cpp`、`runtime/misc.cpp`、`ws2.cpp` 等 OS 垫片 | 新侧重构成通用 Win32/ntdll 内核对象与 HLE 层。 |
 | `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` 的绑定/分派思想；具体目标 API 无 RA3 对应 | SAI2 专用，命名 `k32_*`/`u32_*` 是有意的分层。 |
-| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧侧无独立应用层或 PE 指纹 profile | SAI2 专用 HLE、窗口策略、profile/LPK 与输入策略通过通用边界注入；通用 runtime 不 include SAI2 应用头。 |
+| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/sai2_canvas_gesture.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧侧无独立应用层或 PE 指纹 profile | SAI2 专用 HLE、窗口策略、画布手势策略、profile/LPK 与输入策略通过通用边界注入；通用 runtime 不 include SAI2 应用头。 |
 | `runtime/include/win32_status.hpp` | 旧侧各模块的局部常量或直接字面量 | 统一 signed HRESULT；Win32 facility 状态由 `hresult_from_win32` 生成，guest RAX 用零扩展 helper。 |
 | `runtime/include/win32_window_styles.hpp` | 旧侧直接写窗口 style 的局部值/字面量 | 统一 `WS_*` 与 `WS_EX_*` typed constexpr；WindowManager、SAI2 HLE、GUI/WinTab 测试共用，SFL 私有位留在 app。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `runtime/kernel32.cpp` 的线程/LS/同步片段、`imports.cpp` 的 `thread_local current` | 新侧显式化 + Win64 扩展；旧侧没有逐函数等价的同名 API。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` 的 `GuestLongjmp`（仅局部参照） | 新侧 Win64 EH/SEH 与诊断，新侧独有。 |
-| `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` 的 Android→输入桥接角色 | 输入空间、设备和手势模型已拆分；旧 `onTouch` 不是新 API。 |
+| `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` 的 Android→输入桥接角色 | 输入空间、设备和手势模型已拆分；`canvas_gesture.hpp` 仅保留通用状态机，应用策略由 app 层提供；旧 `onTouch` 不是新 API。 |
 | `runtime/src/gfx/hybrid_compositor.cpp`、`d3d11_dxvk_proxy.cpp`、`wgl_angle_proxy.cpp` | `runtime/gfx.h`、`gfx_gles.cpp`、`d3d9*.cpp` 的最终呈现/GPU 角色 | 目标图形 API 不同，只共享“翻译并呈现”这一概念。 |
 | `runtime/src/dialog/com_file_dialog.cpp`、`saf_lease_table.cpp`、`lpk_patcher.cpp`、`android_jni_bridge.cpp` | 无旧 runtime 对应 | SAI2/Android 宿主专有。 |
 | `tests/*` 的 x64 回归（EH、GUI、WinTab、SAF、D3D11/GL、约束、性能 hash） | 旧 RA3 的 `tests/` 差分/运行测试思路 | 测试名和层次按新风险重排，并非同名移植。 |

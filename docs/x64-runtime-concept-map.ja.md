@@ -48,7 +48,7 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 対応関係と境界 |
 |---|---|---|---|
-| Android 入力から Guest 入力へ | `runtime/input.h/.cpp`：`namespace input`、`onTouch`、`onMouse`、`onKey`、`onChar`、`setViewProj`、`dragTick`、`keyEvent`、RA3 HUD／ミニマップのジェスチャ状態 | `runtime/src/input/agdk_stylus_bridge.cpp`、`runtime/include/wintab_hle.hpp`、`guest_pointer_dispatch.cpp`／`.hpp`、`pointer_hle.hpp`、`canvas_gesture.hpp` | **役割は類似、実装は分化**。旧側は Android 入力を RA3 のゲーム操作や少数の Win32 メッセージへ直接変換。新側は pen/finger/mouse を正規化し、WinTab、Windows Ink `WM_POINTER`、レガシー mouse、キャンバスジェスチャへ分岐。旧 `onTouch` は新 HLE の入口の代替ではありません。 |
+| Android 入力から Guest 入力へ | `runtime/input.h/.cpp`：`namespace input`、`onTouch`、`onMouse`、`onKey`、`onChar`、`setViewProj`、`dragTick`、`keyEvent`、RA3 HUD／ミニマップのジェスチャ状態 | `runtime/src/input/agdk_stylus_bridge.cpp`、`runtime/include/wintab_hle.hpp`、`guest_pointer_dispatch.cpp`／`.hpp`、`pointer_hle.hpp`、`canvas_gesture.hpp`（汎用ジェスチャ状態機械と `CanvasGesturePolicy` 契約） | **役割は類似、実装は分化**。旧側は Android 入力を RA3 のゲーム操作や少数の Win32 メッセージへ直接変換。新側は pen/finger/mouse を正規化し、WinTab、Windows Ink `WM_POINTER`、レガシー mouse、キャンバスジェスチャへ分岐（SAI2 のキャンバス判定と操作方針は `apps/sai2/sai2_canvas_gesture.cpp` に分離）。旧 `onTouch` は新 HLE の入口の代替ではありません。 |
 | IME／テキスト入力 | 旧 `runtime/input.cpp` の `onChar` と小規模なメッセージ模擬。完全な IMM32 ブリッジなし | `runtime/include/ime_bridge.hpp`、`runtime/src/input/ime_bridge.cpp` | **新側のみ／拡張**。旧 `onChar` を IME API として扱わないでください。 |
 | ウィンドウツリー、メッセージキュー、ボタン／キー状態 | 旧 `runtime/misc.cpp`、`input.cpp` で RA3 が必要なハンドル／メッセージだけを模擬。`GetMessageA/PeekMessageA` がゲームループに直接対応 | `runtime/include/user32_queue.hpp`、`runtime/src/gui/user32_wm.cpp`：`WindowManager`、`WinMsg64`、`ThreadMessageQueue`、`VisibleWindowSnap`、`def_window_proc_w`、capture/focus/atomic 状態は `guest_thread.cpp`、`ime_bridge.cpp` と連携 | **責務の置換／拡張**。旧側に完全な WindowManager の対応物はなく、新側は SAI2/SFL が実際に依存する Win32 ウィンドウモデルです。 |
 | GDI／フォント／オフスクリーンラスタライズ | 独立した GDI/FreeType/HarfBuzz HLE はなく、主に `gfx`／Direct3D 経路 | `runtime/include/gdi_cpu.hpp`、`runtime/src/gui/gdi_skia.cpp`、`font_registry.hpp`、`font_harfbuzz.cpp`、`runtime/src/dialog/com_file_dialog.cpp` など | **新側のみ**。`third_party/freetype` と `third_party/harfbuzz` が共通の字形計測とアンチエイリアス字形ビットマップを提供し、トップレベル `third_party/skia` は任意の CPU ラスタ依存です。旧 `runtime/third_party/etcpak/vma` は関係ありません。 |
@@ -60,8 +60,8 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 対応関係と境界 |
 |---|---|---|---|
-| アプリケーション適応とプラットフォームサービス境界 | 旧側には独立したアプリ層がなく、RA3 固有処理は旧 runtime 内に直接あります | `runtime/include/application_runtime.hpp` が共通契約を定義し、`apps/sai2/application_runtime.cpp` が Win32 HLE 登録／テレメトリ、profile/LPK 設定、入力方針を実装 | **新側のみ**。共通呼び出し元は契約だけに依存し、SAI2 固有パスを `runtime/` に戻してはいけません。 |
-| SAI2 専用 HLE、ウィンドウ方針、PE profile | 旧側に対応する SAI2/SFL 層はありません | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **対象アプリ層**。Win32 IAT 登録と SAI2/SFL ウィンドウ方針は app 側に置き、JSON レイアウトは PE フィンガープリント付きで読み込み時に検証します。 |
+| アプリケーション適応とプラットフォームサービス境界 | 旧側には独立したアプリ層がなく、RA3 固有処理は旧 runtime 内に直接あります | `runtime/include/application_runtime.hpp` が共通契約を定義し、`apps/sai2/application_runtime.cpp` が Win32 HLE 登録／テレメトリ、profile/LPK 設定、入力方針、キャンバスジェスチャ方針の注入を実装 | **新側のみ**。共通呼び出し元は契約だけに依存し、SAI2 固有パスを `runtime/` に戻してはいけません。 |
+| SAI2 専用 HLE、ウィンドウ／ジェスチャ方針、PE profile | 旧側に対応する SAI2/SFL 層はありません | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`sai2_canvas_gesture.cpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **対象アプリ層**。Win32 IAT 登録、SAI2/SFL ウィンドウ方針、キャンバスジェスチャ方針は app 側に置き、JSON レイアウトは PE フィンガープリント付きで読み込み時に検証します。 |
 | 共通 Win32 HRESULT 語彙 | 旧側の各モジュールは `0x8007xxxx` を直接記述するかファイル内局所定数を使用 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`／`S_*` 定数、`hresult_from_win32()`、`hresult_to_guest_rax()` | **runtime 共通語彙**。稼働中の HLE は共通型を使用し、D3D/DSound 固有の施設コード、ビットフラグ、LastError の小整数は分離したままです。 |
 | 共通 Win32 ウィンドウスタイル語彙 | 旧側はウィンドウ style をリテラルまたは局所値で表現 | `runtime/include/win32_window_styles.hpp`：unsigned typed の `kWs*`／`kWsEx*` 定数と組合せマスク | **共有 ABI 定数**。ウィンドウマネージャ、SAI2 HLE、テストで共用し、`WS_EX_NOPARENTNOTIFY=0x4` と `WS_EX_DLGMODALFRAME=0x1` を区別します。SFL 専用 style ビットとメニュー等のフラグは別管理です。 |
 
@@ -86,12 +86,12 @@
 | `runtime/include/gdi_cpu.hpp`、`src/gui/gdi_skia.cpp`、`font_registry.hpp`、`font_harfbuzz.cpp` | 独立した旧 GDI／フォント HLE なし。`runtime/gfx*` の表示役割だけ類似 | 新側のみ。旧シンボルの別名を作らない。 |
 | `runtime/include/ntdll_kernel_hle.hpp`、`src/os/ntdll_kernel_hle.cpp` | `runtime/kernel32.cpp`、`misc.cpp`、`ws2.cpp` などの OS シム | 汎用 Win32/ntdll オブジェクトと HLE 層へ再構成。 |
 | `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` のバインド／ディスパッチ思想。具体的 API の RA3 対応物なし | SAI2 専用。`k32_*`／`u32_*` は意図した層分け。 |
-| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧側には独立したアプリ層も PE フィンガープリント profile もありません | SAI2 専用 HLE、ウィンドウ方針、profile/LPK、入力方針を共通境界から注入し、汎用 runtime は SAI2 アプリ用ヘッダーを include しません。 |
+| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/sai2_canvas_gesture.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧側には独立したアプリ層も PE フィンガープリント profile もありません | SAI2 専用 HLE、ウィンドウ方針、キャンバスジェスチャ方針、profile/LPK、入力方針を共通境界から注入し、汎用 runtime は SAI2 アプリ用ヘッダーを include しません。 |
 | `runtime/include/win32_status.hpp` | 旧側のモジュール内局所定数または直接リテラル | signed HRESULT の語彙を統一。Win32 施設の状態は `hresult_from_win32`、guest RAX はゼロ拡張 helper を使います。 |
 | `runtime/include/win32_window_styles.hpp` | 旧側はウィンドウ style を局所値またはリテラルで記述 | `WS_*`／`WS_EX_*` の typed constexpr を統一。WindowManager、SAI2 HLE、GUI／WinTab テストで共用し、SFL 専用ビットは app に残します。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `kernel32.cpp` のスレッド／LS／同期、`imports.cpp` の `thread_local current` | 明示的な Win64 拡張。関数単位の同名旧 API はありません。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` の `GuestLongjmp` は遠い参考のみ | Win64 EH/SEH と診断は新側の機能。 |
-| `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` の Android→入力ブリッジ役割 | デバイス、ポインタ、ジェスチャのモデルを分割。旧 `onTouch` は新 API ではない。 |
+| `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` の Android→入力ブリッジ役割 | デバイス、ポインタ、ジェスチャのモデルを分割。`canvas_gesture.hpp` は汎用状態機械のみを持ち、アプリ固有方針は app 層から供給。旧 `onTouch` は新 API ではない。 |
 | `runtime/src/gfx/hybrid_compositor.cpp`、`d3d11_dxvk_proxy.cpp`、`wgl_angle_proxy.cpp` | `runtime/gfx.h`、`gfx_gles.cpp`、`d3d9*.cpp` の表示／GPU 役割 | 対象グラフィックス API は異なり、「変換して表示」の役割だけが共通。 |
 | `runtime/src/dialog/com_file_dialog.cpp`、`saf_lease_table.cpp`、`lpk_patcher.cpp`、`android_jni_bridge.cpp` | 旧 runtime に対応物なし | SAI2/Android ホスト固有。 |
 | `tests/*` の x64 回帰（EH、GUI、WinTab、SAF、D3D11/GL、制約、性能ハッシュ） | 旧 RA3 の `tests/` における差分／実行テストの考え方 | 名前と層は新リスクに合わせて再構成。同名移植ではありません。 |
