@@ -1095,14 +1095,43 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             IntArray(0)
         }
         val slotSupported = slotState.size >= 19 && slotState[18] != 0
+        val overrideLabelText = hudContext.getString(R.string.recomp_stylus_slot_override)
+        val overrideEnabled = slotSupported || overrideState.enabled
         val overrideBox = CheckBox(this).apply {
-            text = hudContext.getString(R.string.recomp_stylus_slot_override)
-            textSize = 14f
+            contentDescription = overrideLabelText
+            text = null
             isChecked = overrideState.enabled
-            isEnabled = slotSupported || overrideState.enabled
-            setPadding(0, dp(16), 0, 0)
+            isEnabled = overrideEnabled
+            minimumWidth = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            buttonDrawable = resources.getDrawable(R.drawable.ic_stylus_slot_checkbox, theme)
+            buttonTintList = null
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
         }
-        content.addView(overrideBox)
+        val overrideLabel = TextView(this).apply {
+            text = overrideLabelText
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, 0, 0)
+            isEnabled = overrideEnabled
+            alpha = if (overrideEnabled) 1f else 0.5f
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
+            )
+        }
+        val overrideRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(2))
+            addView(overrideBox)
+            addView(overrideLabel)
+            setOnClickListener {
+                if (overrideBox.isEnabled) overrideBox.toggle()
+            }
+        }
+        content.addView(overrideRow)
         content.addView(TextView(this).apply {
             text = hudContext.getString(R.string.recomp_stylus_slot_override_note)
             textSize = 12f
