@@ -241,6 +241,37 @@ jobs:
           test -s build/lpk/current/sai2_zh_tw.lpk
           echo "available=true" >> "$GITHUB_OUTPUT"
 
+      # Optional private launcher-artwork asset in the same private release as
+      # the LPK baseline. If absent, app/build.gradle falls back to the existing
+      # inherited icon; a supplied icon is decoded/resampled at Gradle build time.
+      - name: Fetch optional private SAI2 launcher icon
+        id: launcher_icon
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SAI2_LPK_BASELINE_TOKEN }}
+          LPK_REPO: ${{ vars.SAI2_LPK_BASELINE_REPO }}
+          LPK_TAG: ${{ vars.SAI2_LPK_BASELINE_TAG }}
+          ICON_SHA256: ${{ vars.SAI2_LAUNCHER_ICON_SHA256 }}
+        run: |
+          ICON="private/sai2-alpha-20261221/sai-icon.ico"
+          if [ -n "$LPK_REPO" ] && [ -n "$LPK_TAG" ] && [ -n "$GH_TOKEN" ]; then
+            mkdir -p private/sai2-alpha-20261221
+            if gh release download "$LPK_TAG" --repo "$LPK_REPO" \
+                --pattern 'sai-icon.ico' --dir private/sai2-alpha-20261221 --clobber; then
+              if [ -n "$ICON_SHA256" ]; then
+                echo "${ICON_SHA256}  ${ICON}" | sha256sum -c -
+              else
+                echo "::warning title=Launcher icon is not pinned::Set repository variable SAI2_LAUNCHER_ICON_SHA256 for reproducible icons."
+                sha256sum "$ICON"
+              fi
+              echo "available=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice title=Optional launcher icon not found::The private release has no sai-icon.ico asset; keeping the inherited launcher icon."
+            fi
+          else
+            echo "::notice title=Optional launcher icon not configured::Supply the ICO through the private baseline release to generate the SAI2 launcher icon in CI."
+          fi
+
       # CMake configure invokes tools/lifter_x64.py for RECOMP_EXTRA_PE_MODULES.
       # The generated C++ stays in build/ci-apk-arm64/gen_sai2 and is never committed.
       - name: Configure lifted ARM64 APK module

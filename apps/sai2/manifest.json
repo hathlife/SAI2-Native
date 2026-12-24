@@ -14,7 +14,9 @@
     "versionCodeSource": "pe_product_version_date",
     "versionCodeFallback": 20261206,
     "resDir": "",
-    "assetsDir": ""
+    "assetsDir": "",
+    "launcherIconIco": "private/sai2-alpha-20261221/sai-icon.ico",
+    "launcherIconName": "ic_launcher_sai2"
   },
   "pe": {
     "entryBinary": "sai2.exe",

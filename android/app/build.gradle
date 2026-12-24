@@ -2,6 +2,7 @@ import groovy.json.JsonSlurper
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import org.ra3native.icons.GenerateSai2LauncherIcons
 
 plugins {
     id 'com.android.application'
@@ -137,6 +138,10 @@ def prebuiltAssetsProp = providers.gradleProperty('prebuiltAssetsDir').orNull
 def targetAppManifest = null
 def resolvedAppId = 'org.ra3native'
 def resolvedAppLabel = 'RA3 Native'
+def resolvedAppIcon = '@mipmap/ic_launcher'
+def targetLauncherIconFile = null
+def targetLauncherIconName = null
+def generatedLauncherResDir = null
 def resolvedMinSdk = 29
 def resolvedTargetSdk = 34
 def resolvedVersionName = providers.gradleProperty('versionName').orNull ?: 'dev'
@@ -180,6 +185,25 @@ if (targetAppProp) {
 
     if (acfg.resDir) targetAppResDir = "../../apps/${targetAppProp}/${acfg.resDir}"
     if (acfg.assetsDir) targetAppAssetsDir = "../../apps/${targetAppProp}/${acfg.assetsDir}"
+    if (acfg.launcherIconIco) {
+        // Manifest paths are repository-root relative. The private ICO is not
+        // checked in; override it with -PlauncherIconIco=<absolute-or-project-path>.
+        def iconOverride = providers.gradleProperty('launcherIconIco').orNull
+        def configuredLauncherIcon = rootProject.file(iconOverride ?: "../${acfg.launcherIconIco}")
+        if (configuredLauncherIcon.isFile()) {
+            targetLauncherIconFile = configuredLauncherIcon
+            targetLauncherIconName = acfg.launcherIconName ?: "ic_launcher_${targetAppProp}"
+            resolvedAppIcon = "@mipmap/${targetLauncherIconName}"
+            generatedLauncherResDir = layout.buildDirectory.dir("generated/launcherIcons/${targetAppProp}/res")
+        } else if (iconOverride) {
+            throw new GradleException("launcherIconIco does not exist: ${configuredLauncherIcon}")
+        } else {
+            logger.warn(
+                "SAI2 launcher icon not found at ${configuredLauncherIcon}; " +
+                    "keeping the inherited launcher icon. Supply -PlauncherIconIco=<path> to generate it."
+            )
+        }
+    }
 }
 
 android {
@@ -193,7 +217,7 @@ android {
         versionCode resolvedVersionCode
         versionName resolvedVersionName
         ndk { abiFilters 'arm64-v8a' }
-        manifestPlaceholders = [appLabel: resolvedAppLabel]
+        manifestPlaceholders = [appLabel: resolvedAppLabel, appIcon: resolvedAppIcon]
         buildConfigField "String", "BUILD_ID", "\"${project.findProperty('buildId') ?: 'local'}\""
         buildConfigField "String", "TARGET_APP", "\"${targetAppProp ?: 'ra3_legacy'}\""
         buildConfigField "boolean", "STEAM", "false"
@@ -230,6 +254,7 @@ android {
             }
             if (targetAppResDir) res.srcDirs += [targetAppResDir]
             if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]
+            if (generatedLauncherResDir) res.srcDirs += [generatedLauncherResDir.get().asFile]
         }
     }
     if (!prebuiltJniLibsProp) {
@@ -275,4 +300,14 @@ android {
     buildTypes {
         debug { debuggable true; signingConfig signingConfigs.main }
     }
+}
+
+if (targetLauncherIconFile != null) {
+    def generateLauncherIcons = tasks.register('generateSai2LauncherIcons', GenerateSai2LauncherIcons) {
+        icoFile.set(targetLauncherIconFile)
+        outputDirectory.set(generatedLauncherResDir)
+        resourceName.set(targetLauncherIconName)
+    }
+    // Generated main-source resources must exist before AGP merges assets.
+    tasks.named('preBuild').configure { dependsOn(generateLauncherIcons) }
 }

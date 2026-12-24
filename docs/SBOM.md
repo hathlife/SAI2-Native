@@ -21,6 +21,7 @@
 | **Skia** | Optional prebuilt CPU Raster (`third_party/skia`) | **BSD-3-Clause** and bundled third-party notices | Optional | Include BSD-3/FTL/MIT notices for the Skia artifact actually linked. FreeType/HarfBuzz text shaping no longer depends on this optional prebuilt directory. |
 | **Android Game Development Kit (`GameActivity`)** | AndroidX Prefab AAR (`D-01` Route B) | **Apache-2.0** | Yes | Retain Apache-2.0 `NOTICE`; keep subclass overrides bounded and regression-tested. |
 | **Localization Dictionaries (`.lpk`)** | Build-time extracted from local `userenv.dll`, then per-PE rebound with `tools/rebind_lpk.py` (**internal testing only**) | **NOT cleared for public redistribution** | Internal dev/test only | **Mandatory Release Gate (R-17)**: Never commit `userenv.dll` or extracted `.lpk` payloads to Git; private CI baselines and `docs/localization-lpk.md` are testing-only. Replace with clean-room authored or explicitly licensed translation packs (or omit third-party dictionaries, falling back to native `en`/`ja`) prior to any public release. |
+| **SAI2 Launcher Artwork (`sai-icon.ico` → generated PNGs)** | Build-time Kotlin/JVM `GenerateSai2LauncherIcons` from locally supplied private ICO (**internal testing only**) | **NOT cleared for public redistribution** | Internal dev/test only | Never commit the private ICO or generated launcher resources. See `docs/sai2-launcher-icons.md`; replace/omit before public release. |
 
 ---
 
