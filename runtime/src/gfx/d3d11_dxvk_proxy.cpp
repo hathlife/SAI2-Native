@@ -6,6 +6,7 @@
 #include "d3d11_dxvk_proxy.hpp"
 #include "guest_heap.hpp"
 #include "module_manager.hpp"
+#include "win32_status.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -33,10 +34,10 @@ namespace recomp::gfx {
 
 namespace {
 
-inline constexpr int32_t kSOk = 0;
-inline constexpr int32_t kEFail = static_cast<int32_t>(0x80004005u);
-inline constexpr int32_t kEInvalidArg = static_cast<int32_t>(0x80070057u);
-inline constexpr int32_t kEOutOfMemory = static_cast<int32_t>(0x8007000Eu);
+using recomp::win32::kSOk;
+using recomp::win32::kEFail;
+using recomp::win32::kEInvalidArg;
+using recomp::win32::kEOutOfMemory;
 inline constexpr uint32_t kD3dFeatureLevel11_0 = 0xB000u;
 
 enum class ProxyKind : uint32_t {
@@ -721,7 +722,7 @@ void thunk_d3d_qi(CPUContext* ctx) {
     const uint64_t self_va = ctx->gpr[1];
     const uint64_t ppv_va = ctx->gpr[8];
     if (!is_low39_va(self_va) || !ppv_va) {
-        ctx->gpr[0] = static_cast<uint32_t>(kEInvalidArg);
+    ctx->gpr[0] = recomp::win32::hresult_to_guest_rax(kEInvalidArg);
         return;
     }
     d3d11_proxy_addref(self_va);

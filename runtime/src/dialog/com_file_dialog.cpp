@@ -6,6 +6,7 @@
 #include "recomp_helpers.hpp"
 #include "saf_lease_table.hpp"
 #include "user32_queue.hpp"
+#include "win32_status.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -16,11 +17,11 @@ namespace recomp::dialog {
 
 namespace {
 
-inline constexpr int32_t kSOk = 0;
-inline constexpr int32_t kEFail = static_cast<int32_t>(0x80004005u);
-inline constexpr int32_t kEInvalidArg = static_cast<int32_t>(0x80070057u);
-inline constexpr int32_t kEOutOfMemory = static_cast<int32_t>(0x8007000Eu);
-inline constexpr int32_t kErrorCancelledHr = static_cast<int32_t>(0x800704C7u);
+using recomp::win32::kSOk;
+using recomp::win32::kEFail;
+using recomp::win32::kEInvalidArg;
+using recomp::win32::kEOutOfMemory;
+using recomp::win32::kHrCancelled;
 
 enum class ComObjKind : uint32_t {
     FileDialog = 1,
@@ -54,7 +55,7 @@ void thunk_com_qi(CPUContext* ctx) {
     const uint64_t self_va = ctx->gpr[1];
     const uint64_t ppv_va = ctx->gpr[8];
     if (!self_va || !ppv_va) {
-        ctx->gpr[0] = static_cast<uint64_t>(static_cast<uint32_t>(kEInvalidArg));
+        ctx->gpr[0] = recomp::win32::hresult_to_guest_rax(kEInvalidArg);
         return;
     }
     auto* hdr = reinterpret_cast<GuestShellItem*>(static_cast<uintptr_t>(self_va));
@@ -246,7 +247,7 @@ int32_t hle_co_create_file_dialog(const WinGuid& clsid, uint64_t* out_ppv) {
     const bool is_open = guid_equal(clsid, kClsidFileOpenDialog);
     const bool is_save = guid_equal(clsid, kClsidFileSaveDialog);
     if (!is_open && !is_save) {
-        return static_cast<int32_t>(0x80040154u); // REGDB_E_CLASSNOTREG
+    return recomp::win32::kRegdbEClassNotReg;
     }
     init_com_vtables();
     auto* fd = static_cast<GuestFileDialog*>(recomp::mem::hle_calloc(1, sizeof(GuestFileDialog)));
@@ -286,7 +287,7 @@ int32_t invoke_file_dialog_show(uint64_t obj_va, uint64_t hwnd_owner) {
     if (hwnd_owner != 0) {
         recomp::gui::WindowManager::instance().invalidate_rect(hwnd_owner, nullptr);
     }
-    if (!ok) return kErrorCancelledHr;
+        if (!ok) return kHrCancelled;
 
     auto* item = static_cast<GuestShellItem*>(recomp::mem::hle_calloc(1, sizeof(GuestShellItem)));
     if (!item) return kEOutOfMemory;

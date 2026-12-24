@@ -1,6 +1,7 @@
 #pragma once
 
 #include "recomp_helpers.hpp"
+#include "win32_status.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -756,29 +757,29 @@ private:
 
 // Lightweight dwmapi.dll HLE stubs (WP2.1: desktop composition queries never crash or return bogus handles)
 inline int32_t hle_DwmIsCompositionEnabled(int32_t* out_enabled) noexcept {
-    if (!out_enabled) return static_cast<int32_t>(0x80070057u); // E_INVALIDARG
+    if (!out_enabled) return recomp::win32::kEInvalidArg;
     *out_enabled = 1; // Win10+ DWM composition is always enabled
-    return 0;         // S_OK
+    return recomp::win32::kSOk;
 }
 
 inline int32_t hle_DwmGetWindowAttribute(uint64_t hwnd, uint32_t attr, void* out_buf, uint32_t cb) noexcept {
-    if (!out_buf || cb == 0) return static_cast<int32_t>(0x80070057u);
+    if (!out_buf || cb == 0) return recomp::win32::kEInvalidArg;
     if (attr == 9u /*DWMWA_EXTENDED_FRAME_BOUNDS*/ && cb >= sizeof(WinRect)) {
         WinRect r{};
         if (WindowManager::instance().get_window_rect(hwnd, &r)) {
             std::memcpy(out_buf, &r, sizeof(r));
-            return 0;
+            return recomp::win32::kSOk;
         }
     }
     std::memset(out_buf, 0, cb);
-    return 0;
+    return recomp::win32::kSOk;
 }
 
 inline int32_t hle_DwmSetWindowAttribute(uint64_t /*hwnd*/, uint32_t /*attr*/, const void* /*buf*/,
                                          uint32_t /*cb*/) noexcept {
-    return 0; // S_OK
+    return recomp::win32::kSOk;
 }
 
-inline int32_t hle_DwmFlush() noexcept { return 0; }
+inline int32_t hle_DwmFlush() noexcept { return recomp::win32::kSOk; }
 
 } // namespace recomp::gui

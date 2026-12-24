@@ -9,6 +9,7 @@
 #include "private_profile_ini.hpp"
 #include "saf_lease_table.hpp"
 #include "wintab_hle.hpp"
+#include "win32_status.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1941,7 +1942,7 @@ void thunk_CoCreateInstance(CPUContext* ctx) {
             recomp::dialog::hle_co_create_file_dialog(*clsid, out_ppv)));
         return;
     }
-    ctx->gpr[0] = 0x80040154ULL; // REGDB_E_CLASSNOTREG
+    ctx->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kRegdbEClassNotReg);
 }
 
 void thunk_CoTaskMemAlloc(CPUContext* ctx) {

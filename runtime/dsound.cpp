@@ -11,13 +11,18 @@
 #include <vector>
 
 #include "rt.h"
+#include "win32_status.hpp"
 
 #define D "DSOUND.dll"
 using namespace rt;
 
 namespace
 {
-const uint32_t DS_OK = 0, DSERR_NOINTERFACE = 0x80004002, DSERR_INVALIDPARAM = 0x80070057, DSERR_UNSUPPORTED = 0x80004001, DSERR_OUTOFMEMORY = 0x8007000e;
+inline constexpr uint32_t DS_OK = 0;
+inline constexpr uint32_t DSERR_NOINTERFACE = static_cast<uint32_t>(recomp::win32::kENoInterface);
+inline constexpr uint32_t DSERR_INVALIDPARAM = static_cast<uint32_t>(recomp::win32::kEInvalidArg);
+inline constexpr uint32_t DSERR_UNSUPPORTED = static_cast<uint32_t>(recomp::win32::kENotImpl);
+inline constexpr uint32_t DSERR_OUTOFMEMORY = static_cast<uint32_t>(recomp::win32::kEOutOfMemory);
 enum Kind { KDirectSound, KBuffer };
 struct Method { const char* name; int nargs; };
 const std::vector<Method> kUnk = {{"QueryInterface", 2}, {"AddRef", 0}, {"Release", 0}};

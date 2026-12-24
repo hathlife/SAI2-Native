@@ -28,6 +28,7 @@
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
+#include "win32_status.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3057,7 +3058,7 @@ void shcore_GetDpiForMonitor(CPUContext* c) {
     auto* dpi_x = ptr_of<uint32_t>(a3(c));
     auto* dpi_y = ptr_of<uint32_t>(a4(c));
     if (!dpi_x || !dpi_y) {
-        c->gpr[0] = 0x80070057ULL; // E_INVALIDARG
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); // E_INVALIDARG
         return;
     }
     const uint32_t dpi = recomp::gui::get_host_dpi();
@@ -4100,7 +4101,7 @@ void ole_StringFromIID(CPUContext* c) {
         c->gpr[0] = 0ULL;
         return;
     }
-    c->gpr[0] = 0x8007000EULL; // E_OUTOFMEMORY
+    c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); // E_OUTOFMEMORY
 }
 
 void imm_ImmGetContext(CPUContext* c) {
@@ -4396,7 +4397,7 @@ void isf_Release(CPUContext* c) {
     if (release_object) recomp::mem::hle_free(reinterpret_cast<void*>(static_cast<uintptr_t>(a1(c))));
     c->gpr[0] = refs;
 }
-void isf_NotImpl(CPUContext* c) { c->gpr[0] = 0x80004001ULL; }
+void isf_NotImpl(CPUContext* c) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kENotImpl); }
 
 } // namespace shell_hle
 
@@ -4406,7 +4407,7 @@ void isf_EnumObjects(CPUContext* c);
 void isf_GetAttributesOf(CPUContext* c);
 void isf_GetDisplayNameOf(CPUContext* c);
 void isf_EnumNext(CPUContext* c);
-void isf_EnumNotImpl(CPUContext* c) { note_api(3, "IShellFolder::IEnumIDList_notimpl"); c->gpr[0] = 0x80004001ULL; }
+void isf_EnumNotImpl(CPUContext* c) { note_api(3, "IShellFolder::IEnumIDList_notimpl"); c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kENotImpl); }
 
 uint64_t get_shell_folder_vtable() {
     static uint64_t vtbl = 0;
@@ -4468,13 +4469,13 @@ void isf_ParseDisplayName(CPUContext* c) {
     auto* ppidl = ptr_of<uint64_t>(a6(c));
     if (ppidl) *ppidl = 0;
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const auto* raw_name = ptr_of<const char16_t>(a4(c));
     std::u16string input = raw_name ? std::u16string(raw_name) : std::u16string();
     for (char16_t& ch : input) if (ch == u'/') ch = u'\\';
     while (input.size() > 4u && input.rfind(u"\\\\?\\", 0) == 0u) input.erase(0, 4u);
     while (input.size() > 4u && input.rfind(u"\\??\\", 0) == 0u) input.erase(0, 4u);
-    if (!ppidl) { c->gpr[0] = 0x80004003ULL; return; }
+    if (!ppidl) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEPointer); return; }
     std::vector<PidlComponent> comps;
     std::u16string target;
     const std::u16string guid = u"::{59031A47-3F72-44A7-89C5-5595FE6B30EE}";
@@ -4494,7 +4495,7 @@ void isf_ParseDisplayName(CPUContext* c) {
             target = input;
             split_absolute(input, &comps);
         } else {
-            c->gpr[0] = 0x80070057ULL;
+            c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
             return;
         }
     } else {
@@ -4505,7 +4506,7 @@ void isf_ParseDisplayName(CPUContext* c) {
             if (lower_input.rfind(lower_base, 0) != 0u ||
                 (lower_input.size() > lower_base.size() && lower_base.back() != u'\\' &&
                  lower_input[lower_base.size()] != u'\\')) {
-                c->gpr[0] = 0x80070057ULL;
+                c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
                 return;
             }
             relative = relative.substr(base.size());
@@ -4516,17 +4517,17 @@ void isf_ParseDisplayName(CPUContext* c) {
         split_absolute(target, &full);
         std::vector<PidlComponent> base_parts;
         split_absolute(base, &base_parts);
-        if (full.size() < base_parts.size() || base_parts.empty()) { c->gpr[0] = 0x80070057ULL; return; }
+        if (full.size() < base_parts.size() || base_parts.empty()) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
         comps.assign(full.begin() + static_cast<long>(base_parts.size()), full.end());
     }
     std::string target_host;
     struct stat target_st{};
     if (comps.empty() || !stat_host_path(target, &target_host, &target_st)) {
-        c->gpr[0] = 0x80070002ULL;
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrFileNotFound);
         return;
     }
     uint64_t pidl = 0;
-    if (!make_pidl(comps, &pidl)) { c->gpr[0] = 0x8007000EULL; return; }
+    if (!make_pidl(comps, &pidl)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     if (a5(c)) *ptr_of<uint32_t>(a5(c)) = static_cast<uint32_t>(input.size());
     if (a7(c)) {
         uint32_t attributes = kSfgaoFileSystem;
@@ -4541,10 +4542,10 @@ void isf_BindToObject(CPUContext* c) {
     note_api(3, "IShellFolder::BindToObject");
     using namespace shell_hle;
     auto* ppv = ptr_of<uint64_t>(a5(c));
-    if (!ppv) { c->gpr[0] = 0x80004003ULL; return; }
+    if (!ppv) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEPointer); return; }
     *ppv = 0;
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     if (!a2(c)) {
         *ppv = a1(c);
         std::lock_guard<std::mutex> lk(shell_mu());
@@ -4555,13 +4556,13 @@ void isf_BindToObject(CPUContext* c) {
     }
     std::u16string target;
     std::u16string leaf;
-    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     if (!is_dir_host(target)) {
-        c->gpr[0] = 0x80070002ULL;
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrFileNotFound);
         return;
     }
     const uint64_t obj = create_shell_folder(target);
-    if (!obj) { c->gpr[0] = 0x8007000EULL; return; }
+    if (!obj) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     *ppv = obj;
     c->gpr[0] = 0ULL;
 }
@@ -4570,10 +4571,10 @@ void isf_EnumObjects(CPUContext* c) {
     note_api(3, "IShellFolder::EnumObjects");
     using namespace shell_hle;
     auto* ppenum = ptr_of<uint64_t>(a4(c));
-    if (!ppenum) { c->gpr[0] = 0x80004003ULL; return; }
+    if (!ppenum) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEPointer); return; }
     *ppenum = 0;
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const uint32_t flags = static_cast<uint32_t>(a3(c));
     std::vector<std::u16string> names;
     if (base.empty()) {
@@ -4581,9 +4582,9 @@ void isf_EnumObjects(CPUContext* c) {
     } else {
         std::string host;
         struct stat root_st{};
-        if (!is_dir_host(base, &host, &root_st)) { c->gpr[0] = 0x80070003ULL; return; }
+        if (!is_dir_host(base, &host, &root_st)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrPathNotFound); return; }
         DIR* dir = opendir(host.c_str());
-        if (!dir) { c->gpr[0] = 0x80070003ULL; return; }
+        if (!dir) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrPathNotFound); return; }
         while (struct dirent* ent = readdir(dir)) {
             const std::string leaf = ent->d_name;
             if (leaf == "." || leaf == "..") continue;
@@ -4602,9 +4603,9 @@ void isf_EnumObjects(CPUContext* c) {
         });
     }
     auto* obj = static_cast<uint64_t*>(recomp::mem::hle_calloc(2, sizeof(uint64_t)));
-    if (!obj) { c->gpr[0] = 0x8007000EULL; return; }
+    if (!obj) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     obj[0] = get_shell_enum_vtable();
-    if (!obj[0]) { recomp::mem::hle_free(obj); c->gpr[0] = 0x8007000EULL; return; }
+    if (!obj[0]) { recomp::mem::hle_free(obj); c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     {
         std::lock_guard<std::mutex> lk(shell_mu());
         enums()[reinterpret_cast<uintptr_t>(obj)] = EnumState{names, 0};
@@ -4620,13 +4621,13 @@ void isf_EnumNext(CPUContext* c) {
     auto* rgelt = ptr_of<uint64_t>(a3(c));
     auto* fetched = ptr_of<uint32_t>(a4(c));
     if (fetched) *fetched = 0;
-    if (!rgelt && celt != 0) { c->gpr[0] = 0x80004003ULL; return; }
+    if (!rgelt && celt != 0) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEPointer); return; }
     uint32_t produced = 0;
     for (uint32_t i = 0; i < celt; ++i) rgelt[i] = 0;
     {
         std::lock_guard<std::mutex> lk(shell_mu());
         auto it = enums().find(a1(c));
-        if (it == enums().end()) { c->gpr[0] = 0x80070057ULL; return; }
+        if (it == enums().end()) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
         auto& state = it->second;
         for (uint32_t i = 0; i < celt && state.cursor < state.names.size(); ++i) {
             const std::u16string& leaf = state.names[state.cursor];
@@ -4635,7 +4636,7 @@ void isf_EnumNext(CPUContext* c) {
             uint64_t pidl = 0;
             if (!make_pidl(one, &pidl)) {
                 if (fetched) *fetched = produced;
-                c->gpr[0] = 0x8007000EULL;
+                c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory);
                 return;
             }
             rgelt[i] = pidl;
@@ -4653,9 +4654,9 @@ void isf_GetAttributesOf(CPUContext* c) {
     const uint32_t cidl = static_cast<uint32_t>(a2(c));
     const auto* pidls = ptr_of<const uint64_t>(a3(c));
     auto* mask = ptr_of<uint32_t>(a4(c));
-    if (!mask) { c->gpr[0] = 0x80004003ULL; return; }
+    if (!mask) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEPointer); return; }
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     uint32_t actual = cidl == 0 ? 0u : 0xFFFFFFFFu;
     for (uint32_t i = 0; i < cidl; ++i) {
         if (!pidls || !pidls[i]) { actual = 0; break; }
@@ -4686,16 +4687,16 @@ void isf_GetDisplayNameOf(CPUContext* c) {
     note_api(3, "IShellFolder::GetDisplayNameOf");
     using namespace shell_hle;
     auto* sr = ptr_of<uint8_t>(a4(c));
-    if (!sr) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!sr) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     std::memset(sr, 0, 272u);
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     std::u16string full, leaf;
-    if (!decode_pidl(a2(c), base, &full, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!decode_pidl(a2(c), base, &full, &leaf)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const uint32_t flags = static_cast<uint32_t>(a3(c));
     std::u16string value = ((flags & 0x8000u) != 0u && (flags & 1u) == 0u) || leaf.empty() ? full : leaf;
     auto* dup = static_cast<char16_t*>(recomp::mem::hle_calloc(value.size() + 1u, sizeof(char16_t)));
-    if (!dup) { c->gpr[0] = 0x8007000EULL; return; }
+    if (!dup) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     std::memcpy(dup, value.data(), value.size() * sizeof(char16_t));
     const uint32_t utype = 0u; // STRRET_WSTR
     const uint64_t pstr = reinterpret_cast<uintptr_t>(dup);
@@ -4710,14 +4711,14 @@ void sh32_SHGetDataFromIDListW(CPUContext* c) {
     const uint32_t format = static_cast<uint32_t>(a3(c));
     auto* out = ptr_of<Win32FindDataW>(a4(c));
     const uint32_t cb = static_cast<uint32_t>(a5(c));
-    if (format != 1u || !out || cb < sizeof(Win32FindDataW)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (format != 1u || !out || cb < sizeof(Win32FindDataW)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     std::u16string base;
-    if (!folder_path(a1(c), &base)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!folder_path(a1(c), &base)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     std::u16string target, leaf;
-    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!decode_pidl(a2(c), base, &target, &leaf)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const std::string host = resolve_win_path_to_host(recomp::io::utf16_to_utf8(target.c_str()), true);
     struct stat st{};
-    if (stat(host.c_str(), &st) != 0) { c->gpr[0] = 0x80070002ULL; return; }
+    if (stat(host.c_str(), &st) != 0) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrFileNotFound); return; }
     const size_t slash = host.find_last_of('/');
     const std::string parent = slash == std::string::npos ? host : host.substr(0, slash);
     const std::string host_leaf = slash == std::string::npos ? host : host.substr(slash + 1);
@@ -4740,10 +4741,10 @@ void sh32_SHGetPathFromIDListW(CPUContext* c) {
 
 void sh32_SHGetDesktopFolder(CPUContext* c) {
     note_api(3, "shell32!SHGetDesktopFolder");
-    if (!a1(c)) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!a1(c)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const uint64_t obj = get_or_create_desktop_shell_folder();
     *ptr_of<uint64_t>(a1(c)) = obj;
-    c->gpr[0] = obj ? 0ULL : 0x8007000EULL;
+    c->gpr[0] = obj ? 0ULL : recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory);
 }
 
 void shlw_StrRetToBufW(CPUContext* c) {
@@ -4751,7 +4752,7 @@ void shlw_StrRetToBufW(CPUContext* c) {
     const auto* sr = ptr_of<const uint8_t>(a1(c));
     auto* dst = ptr_of<char16_t>(a3(c));
     const uint32_t cap = static_cast<uint32_t>(a4(c));
-    if (!sr || !dst || cap == 0) { c->gpr[0] = 0x80070057ULL; return; }
+    if (!sr || !dst || cap == 0) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     uint32_t utype = 0;
     std::memcpy(&utype, sr, 4);
     std::u16string val;
