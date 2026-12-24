@@ -1,7 +1,7 @@
 #pragma once
 
+#include "application_runtime.hpp"
 #include "recomp_helpers.hpp"
-#include "sai2_runtime_profile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 
 namespace recomp::wintab {
 
-using recomp::apps::Sai2StylusSlotProfile;
+using recomp::apps::StylusSlotLayout;
 
 // In-memory POC for SAI2's internal "tool button id" slots. All SAI2 addresses
 // and structure offsets come from the PE-fingerprinted JSON runtime profile.
@@ -59,8 +59,8 @@ public:
     bool apply_if_needed() noexcept {
         if (!needs_check_.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(mu_);
-        const recomp::apps::Sai2StylusSlotProfile* layout =
-            recomp::apps::get_sai2_stylus_slot_profile();
+        const StylusSlotLayout* layout =
+            recomp::apps::get_application_stylus_slot_layout();
         if (layout == nullptr) {
             supported_ = false;
             current_ = {};
@@ -125,13 +125,13 @@ private:
                bytes <= recomp::kGuestVaLimit - va;
     }
 
-    static bool slots_va_valid(const Sai2StylusSlotProfile& layout) noexcept {
+    static bool slots_va_valid(const StylusSlotLayout& layout) noexcept {
         const size_t count =
             std::min<size_t>(6u, static_cast<size_t>(layout.slot_count) * 2u);
         return count != 0 && is_valid_guest_va(layout.slots_va, count * sizeof(uint32_t));
     }
 
-    static bool slots_match_ref(const Sai2StylusSlotProfile& layout, const Slots& slots,
+    static bool slots_match_ref(const StylusSlotLayout& layout, const Slots& slots,
                                 uint32_t ref) noexcept {
         for (uint32_t slot = 0; slot < layout.slot_count; ++slot) {
             if ((layout.override_slot_mask & (1u << slot)) == 0) continue;
@@ -157,7 +157,7 @@ private:
         return out;
     }
 
-    static Slots read_slots(const Sai2StylusSlotProfile& layout) noexcept {
+    static Slots read_slots(const StylusSlotLayout& layout) noexcept {
         Slots out{};
         const size_t count =
             std::min<size_t>(out.size(), static_cast<size_t>(layout.slot_count) * 2u);
@@ -167,7 +167,7 @@ private:
         return out;
     }
 
-    static void write_alternate_slots(const Sai2StylusSlotProfile& layout,
+    static void write_alternate_slots(const StylusSlotLayout& layout,
                                       const Slots& values) noexcept {
         for (uint32_t slot = 0; slot < layout.slot_count; ++slot) {
             if ((layout.override_slot_mask & (1u << slot)) == 0) continue;
@@ -178,7 +178,7 @@ private:
         }
     }
 
-    static bool find_eraser_bid(const Sai2StylusSlotProfile& layout, uint32_t& bid_out) noexcept {
+    static bool find_eraser_bid(const StylusSlotLayout& layout, uint32_t& bid_out) noexcept {
         if (!is_valid_guest_va(layout.workspace_index_va, sizeof(uint32_t))) return false;
         const uint32_t ws_index = recomp::mem_r<uint32_t>(layout.workspace_index_va);
         if (ws_index >= layout.workspace_capacity) return false;

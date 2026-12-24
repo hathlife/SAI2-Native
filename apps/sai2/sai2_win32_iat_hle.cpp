@@ -24,7 +24,6 @@
 #include "pe_runner.hpp"
 #include "pointer_hle.hpp"
 #include "private_profile_ini.hpp"
-#include "sai2_base_abi.hpp"
 #include "sai2_owned_window_policy.hpp"
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
@@ -1951,7 +1950,7 @@ static bool sfl_known_layout_supported() {
     if (!snapshot_ok ||
         mod.kind != recomp::ldr::ModKind::RecompiledPe || mod.base == 0 ||
         mod.size_of_image != kPinnedSai2SizeOfImage ||
-        (static_cast<uint64_t>(mod.base) >> sai2::x64::kGuestVaBits) != 0) return false;
+                 (static_cast<uint64_t>(mod.base) >> recomp::kGuestVaBits) != 0) return false;
     const auto* image = reinterpret_cast<const uint8_t*>(mod.base);
     uint16_t dos_magic = 0;
     int32_t pe_offset = 0;
@@ -1983,7 +1982,7 @@ static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
     auto pit = hit->second.find("SYSTEMAX-WININFO");
     constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
     if (pit == hit->second.end() || pit->second == 0 ||
-        !sai2::x64::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
+        !recomp::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
     std::memcpy(out_style, ptr_of<const uint8_t>(pit->second) + kSflWinInfoStyleOffset,
                 sizeof(*out_style));
     return true;
@@ -1997,7 +1996,7 @@ static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
     auto pit = hit->second.find("SYSTEMAX-WININFO");
     constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
     if (pit == hit->second.end() || pit->second == 0 ||
-        !sai2::x64::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
+        !recomp::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
     std::memcpy(ptr_of<uint8_t>(pit->second) + kSflWinInfoStyleOffset, &style, sizeof(style));
     return true;
 }
@@ -3926,7 +3925,7 @@ void gdi_ExtCreateRegion(CPUContext* c) {
     recomp::gui::GdiXformF xform{};
     const recomp::gui::GdiXformF* transform = nullptr;
     if (a1(c) != 0) {
-        if (!sai2::x64::is_valid_guest_range(a1(c), sizeof(xform))) {
+    if (!recomp::is_valid_guest_range(a1(c), sizeof(xform))) {
             c->gpr[0] = 0;
             return;
         }
@@ -3934,7 +3933,7 @@ void gdi_ExtCreateRegion(CPUContext* c) {
         transform = &xform;
     }
     recomp::gui::GdiRegionRects region;
-    if (data_va == 0 || !sai2::x64::is_valid_guest_range(data_va, byte_count) ||
+    if (data_va == 0 || !recomp::is_valid_guest_range(data_va, byte_count) ||
         !recomp::gui::gdi_region_from_rgndata(
             reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(data_va)), byte_count,
             transform, &region)) {

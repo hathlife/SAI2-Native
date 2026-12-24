@@ -48,7 +48,6 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/os/guest_seh.cpp
     runtime/src/os/crash_reporter.cpp
     runtime/src/os/ntdll_kernel_hle.cpp
-    runtime/src/os/sai2_win32_iat_hle.cpp
     runtime/src/os/private_profile_ini.cpp
     runtime/src/os/ucrt_printf.cpp
     runtime/src/gui/user32_wm.cpp
@@ -64,9 +63,14 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/gfx/hybrid_compositor.cpp
 )
 
-if(EXISTS "${TARGET_APP_DIR}/overrides.cpp")
-    list(APPEND RECOMP_RUNTIME_CORE_SRCS "${TARGET_APP_DIR}/overrides.cpp")
-endif()
+# Application-owned sources are collected here. Generic runtime code depends
+# only on runtime/include/application_runtime.hpp, never on SAI2 headers.
+foreach(_app_source IN ITEMS overrides.cpp application_runtime.cpp sai2_win32_iat_hle.cpp)
+    if(EXISTS "${TARGET_APP_DIR}/${_app_source}")
+        list(APPEND RECOMP_RUNTIME_CORE_SRCS "${TARGET_APP_DIR}/${_app_source}")
+    endif()
+endforeach()
+unset(_app_source)
 
 if(ANDROID)
     list(APPEND RECOMP_RUNTIME_CORE_SRCS runtime/src/core/android_jni_bridge.cpp)
@@ -173,6 +177,9 @@ if(RECOMP_BUILD_TESTS)
     target_link_libraries(eh_tests PRIVATE recomp_runtime_core)
 
     add_executable(gui_p2a_tests tests/gui_p2a_tests.cpp)
+    # This suite still asserts SAI2-owned-window placement policy in addition
+    # to generic GUI behavior; only this app-aware test sees the app headers.
+    target_include_directories(gui_p2a_tests PRIVATE "${TARGET_APP_DIR}")
     target_link_libraries(gui_p2a_tests PRIVATE recomp_runtime_core)
 
     add_executable(p2b_wintab_tests tests/p2b_wintab_tests.cpp)

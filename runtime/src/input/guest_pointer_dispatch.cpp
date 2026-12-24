@@ -1,8 +1,8 @@
 #include "guest_pointer_dispatch.hpp"
+#include "application_runtime.hpp"
 #include "canvas_gesture.hpp"
 #include "ime_bridge.hpp"
 #include "pointer_hle.hpp"
-#include "stylus_slot_override.hpp"
 
 #include "user32_queue.hpp"
 
@@ -343,10 +343,10 @@ GuestPointerDispatchResult GuestPointerDispatcher::dispatch(const NormalizedMoti
     // WM_POINTER again: it now resolves to Eraser and this is the channel that
     // delivers the actual erasing stroke.
     const bool win_tab_active = WinTabManager::instance().active_context() != nullptr;
-    const auto slot_state = recomp::wintab::StylusSlotOverride::instance().snapshot();
-    const bool slot_override_active = slot_state.enabled && slot_state.applied;
+    const auto input_policy = recomp::apps::get_application_input_policy();
     const bool win_tab_only_eraser =
-        win_tab_active && pkt.tool == InputToolType::Eraser && !slot_override_active;
+        win_tab_active && pkt.tool == InputToolType::Eraser &&
+        input_policy.suppress_win_tab_eraser_pointer;
     if (pen_tool && !win_tab_only_eraser) {
         // A pen entering proximity owns the input stream immediately. Cancel
         // any finger-emulated mouse stroke before publishing the hover/DOWN

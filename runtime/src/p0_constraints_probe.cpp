@@ -1,7 +1,8 @@
 // WP0.2 constraints probe: verifies Android ARM64 host page size, low-39-bit no-TBI mmap arena,
 // and 4 MiB pthread host stack configuration before entering P1 SEH/unwind work.
 
-#include "sai2_base_abi.hpp"
+#include "guest_vma.hpp"
+#include "recomp_helpers.hpp"
 
 #include <cerrno>
 #include <cinttypes>
@@ -13,7 +14,10 @@
 
 namespace {
 
-using namespace sai2::x64;
+using namespace recomp;
+using namespace recomp::mem;
+
+inline constexpr size_t kHostThreadStackBytes = 4u * 1024u * 1024u;
 
 struct StackProbeResult {
     bool ok = false;

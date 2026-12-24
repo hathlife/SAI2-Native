@@ -6,7 +6,7 @@
 #include "lpk_patcher.hpp"
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
-#include "sai2_runtime_profile.hpp"
+#include "application_runtime.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -45,7 +45,7 @@ static std::string g_lpk_dir;
 static std::string g_profiles_dir;
 static recomp::i18n::LpkApplyResult g_last_lpk_result{};
 static Sai2RuntimeProfile g_active_profile{};
-static Sai2StylusSlotProfile g_stylus_slot_profile{};
+static StylusSlotLayout g_stylus_slot_profile{};
 
 namespace {
 
@@ -157,8 +157,8 @@ bool sha256_matches(const std::string& expected_hex, const std::vector<uint8_t>&
 // the POC capability is unavailable on this build; malformed or unsafe values
 // reject the layout without disabling the existing text-tool profile.
 bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
-                               uint64_t image_size, Sai2StylusSlotProfile& out) {
-    out = Sai2StylusSlotProfile{};
+                               uint64_t image_size, StylusSlotLayout& out) {
+    out = StylusSlotLayout{};
     bool present = false;
     bool enabled = false;
     if (!bool_field(json, "tool_slot_override_supported", enabled, present)) return false;
@@ -244,7 +244,7 @@ bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
 void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
                               const std::vector<uint8_t>& raw_pe) {
     g_active_profile = Sai2RuntimeProfile{};
-    g_stylus_slot_profile = Sai2StylusSlotProfile{};
+    g_stylus_slot_profile = StylusSlotLayout{};
 
     uint32_t pe_ts = 0;
     uint32_t pe_soi = 0;
@@ -309,7 +309,7 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
             g_active_profile.status = "profile_rva_oob";
             return;
         }
-        Sai2StylusSlotProfile slot_profile{};
+        StylusSlotLayout slot_profile{};
         if (!parse_stylus_slot_profile(content, mod.base, pe_soi, slot_profile)) {
             g_active_profile.stylus_slot_status = "invalid";
         } else if (slot_profile.supported) {
@@ -378,7 +378,7 @@ bool is_sai2_text_tool_active(uint64_t image_base) noexcept {
     return active_tool == g_active_profile.text_tool_vma;
 }
 
-const Sai2StylusSlotProfile* get_sai2_stylus_slot_profile() noexcept {
+const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {
     return g_stylus_slot_profile.supported ? &g_stylus_slot_profile : nullptr;
 }
 

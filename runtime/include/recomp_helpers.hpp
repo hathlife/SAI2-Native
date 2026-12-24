@@ -16,6 +16,16 @@ inline constexpr uint32_t kGuestVaBits = 39;
 inline constexpr uint64_t kGuestVaLimit = 1ULL << kGuestVaBits;
 inline constexpr uint64_t kGuestVaMask = kGuestVaLimit - 1ULL;
 
+inline constexpr bool is_valid_guest_ptr(uint64_t addr) noexcept {
+    return addr != 0 && (addr >> kGuestVaBits) == 0;
+}
+
+inline constexpr bool is_valid_guest_range(uint64_t addr, size_t size) noexcept {
+    if (size == 0) return is_valid_guest_ptr(addr);
+    const uint64_t end = addr + static_cast<uint64_t>(size) - 1ULL;
+    return addr != 0 && end >= addr && (end >> kGuestVaBits) == 0;
+}
+
 inline constexpr uint64_t kCF = 1ULL << 0;
 inline constexpr uint64_t kPF = 1ULL << 2;
 inline constexpr uint64_t kAF = 1ULL << 4;

@@ -1,12 +1,12 @@
 #include "ntdll_kernel_hle.hpp"
 
+#include "application_runtime.hpp"
 #include "font_registry.hpp"
 #include "guest_heap.hpp"
 #include "guest_path.hpp"
 #include "guest_vma.hpp"
 #include "module_manager.hpp"
 #include "private_profile_ini.hpp"
-#include "sai2_win32_iat_hle.hpp"
 #include "saf_lease_table.hpp"
 #include "wintab_hle.hpp"
 
@@ -1806,7 +1806,7 @@ void thunk_WriteFile(CPUContext* ctx) {
         recomp::mem_w<uint64_t>(ov, 0); // Internal = STATUS_SUCCESS
         recomp::mem_w<uint64_t>(ov + 8, written); // InternalHigh = bytes transferred
         const uint64_t event_handle = recomp::mem_r<uint64_t>(ov + 24);
-        if (event_handle != 0) signal_sai2_completion_event(event_handle);
+        if (event_handle != 0) signal_application_completion_event(event_handle);
     }
     ctx->gpr[0] = ok ? 1ULL : 0ULL;
 }

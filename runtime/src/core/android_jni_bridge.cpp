@@ -28,7 +28,7 @@
 #include "pe_runner.hpp"
 #include "recomp_neon_fixed.hpp"
 #include "saf_lease_table.hpp"
-#include "sai2_win32_iat_hle.hpp"
+#include "application_runtime.hpp"
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wgl_angle_proxy.hpp"
@@ -55,15 +55,6 @@
 #include <vector>
 
 extern thread_local recomp::CPUContext* t_current_ctx;
-
-namespace recomp::apps {
-void register_app_overrides() noexcept;
-void set_sai2_lpk_directory(const std::string& dir);
-void set_sai2_profiles_directory(const std::string& dir);
-const recomp::i18n::LpkApplyResult& get_last_lpk_result() noexcept;
-std::string get_last_sai2_profile_summary();
-bool is_sai2_text_tool_active(uint64_t image_base) noexcept;
-}
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SAI2Native", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "SAI2Native", __VA_ARGS__)
@@ -429,8 +420,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
 
     if (!s.initialized) {
         recomp::mem::init_guest_heap();
-        recomp::os::register_sai2_win32_iat_hle();
-        recomp::apps::register_app_overrides();
+        recomp::os::register_application_hle();
+        recomp::apps::register_application_overrides();
         recomp::gfx::register_d3d11_dxgi_hle();
         recomp::gfx::register_wgl_opengl_hle();
         recomp::eh::install_hardware_fault_handlers();
@@ -480,9 +471,9 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
     // before nativeInitRuntime(). Point the pre-boot .rdata patcher at the
     // packaged localization dictionaries; en/ja keep using native tables.
     if (!sandbox_root.empty()) {
-        recomp::apps::set_sai2_lpk_directory(
+        recomp::apps::set_application_lpk_directory(
             sandbox_root + "/Program Files/PaintTool SAI Ver.2/i18n");
-        recomp::apps::set_sai2_profiles_directory(
+        recomp::apps::set_application_profiles_directory(
             sandbox_root + "/Program Files/PaintTool SAI Ver.2/profiles");
     }
 
@@ -1320,7 +1311,7 @@ Java_com_recomp_host_RecompNativeBridge_nativeSetStylusSlotOverride(
         // later on the guest HLE message-loop thread.
         auto& s = rt();
         std::lock_guard<std::mutex> lk(s.mu);
-        const auto* layout = recomp::apps::get_sai2_stylus_slot_profile();
+        const auto* layout = recomp::apps::get_application_stylus_slot_layout();
         if (s.sai2_boot_started && layout != nullptr) {
             const size_t count =
                 std::min<size_t>(backup.size(), static_cast<size_t>(layout->slot_count) * 2u);
@@ -1542,7 +1533,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetTelem
     JNIEnv* env, jclass /*cls*/) {
     auto& s = rt();
     std::lock_guard<std::mutex> lk(s.mu);
-    const auto bt = recomp::os::get_sai2_win32_telemetry();
+    const auto bt = recomp::os::get_win32_hle_telemetry();
     char buf[640];
     if (s.sai2_loaded) {
         std::snprintf(buf, sizeof(buf),
@@ -1642,7 +1633,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsSai2T
         base = s.sai2_base;
     }
     if (!base) return JNI_FALSE;
-    return recomp::apps::is_sai2_text_tool_active(base) ? JNI_TRUE : JNI_FALSE;
+    return recomp::apps::is_application_text_tool_active(base) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfDiagnostics(
@@ -1653,7 +1644,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeRunSelfD
     const size_t fonts = recomp::gui::FontRegistry::instance().discovered_font_count();
     const size_t leases = recomp::dialog::SafLeaseTable::instance().active_lease_count();
     const bool low39_ok = (s.dib_va != 0 && (s.dib_va >> recomp::kGuestVaBits) == 0);
-    const auto bt = recomp::os::get_sai2_win32_telemetry();
+        const auto bt = recomp::os::get_win32_hle_telemetry();
 
     // Quick Q15 NEON pmulhrsw exact self-check
     const uint8x16_t a = vreinterpretq_u8_s16(vdupq_n_s16(-32768));
@@ -1762,7 +1753,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadReal
         return env->NewStringUTF(buf);
     }
 
-    recomp::os::register_sai2_win32_iat_hle();
+    recomp::os::register_application_hle();
     auto& mm = recomp::ldr::ModuleManager::instance();
     recomp::ldr::RegisteredRecompSource src{};
     src.pe_host_path = pe_path;
@@ -1776,11 +1767,11 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLoadReal
         LOGW("nativeLoadRealSai2 FAILED pe=%s so=%s", pe_path.c_str(), so_path.c_str());
         return env->NewStringUTF("sai2=LOAD_FAILED");
     }
-    const auto& lpk = recomp::apps::get_last_lpk_result();
+    const auto& lpk = recomp::apps::get_last_application_lpk_result();
     LOGI("SAI2 LPK: locale=%s status=%u entries=%u pool_bytes=%zu",
          recomp::os::get_active_locale().c_str(), static_cast<unsigned>(lpk.status),
          lpk.patched_entries, lpk.pool_bytes);
-    const std::string profile_summary = recomp::apps::get_last_sai2_profile_summary();
+    const std::string profile_summary = recomp::apps::get_last_application_profile_summary();
     LOGI("SAI2 Profile: %s", profile_summary.c_str());
 
     const uint64_t entry_va = base + snap.entry_rva;
@@ -1838,7 +1829,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         recomp::gui::WindowManager::instance().destroy_window(demo_hwnd_to_destroy);
     }
 
-    recomp::os::reset_sai2_win32_telemetry();
+    recomp::os::reset_win32_hle_telemetry();
     if (!crash_log.empty()) {
         std::remove(crash_log.c_str());
         recomp::diag::set_crash_log_path(crash_log.c_str());
@@ -1846,7 +1837,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         const std::string trace_log = (slash != std::string::npos)
             ? (crash_log.substr(0, slash + 1) + "sai2_boot_trace.log")
             : "sai2_boot_trace.log";
-        recomp::os::set_sai2_boot_trace_file(trace_log);
+        recomp::os::set_win32_hle_trace_file(trace_log);
     }
 
     std::thread([base, entry_va]() {
@@ -1888,7 +1879,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         recomp::mem_w<uint64_t>(teb_va + 0x40ULL, 1000ULL);                  // PID
         recomp::mem_w<uint64_t>(teb_va + 0x48ULL, 1004ULL);                  // TID
         recomp::mem_w<uint64_t>(teb_va + 0x60ULL, peb_va);                   // PEB*
-        recomp::os::init_guest_thread_tls_from_pe(base, teb_va, &tls_va);
+        recomp::os::init_application_guest_thread_tls(base, teb_va, &tls_va);
 
         recomp::CPUContext ctx{};
         ctx.gpr[4] = stack_top - 0x48ULL;
@@ -1922,7 +1913,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
             final_status = "UNKNOWN_EX";
         }
 
-        const auto bt = recomp::os::get_sai2_win32_telemetry();
+    const auto bt = recomp::os::get_win32_hle_telemetry();
         LOGI("Real sai2.exe entry finished: %s (total_calls=%llu last=%s recent=[%s])",
              final_status.c_str(), static_cast<unsigned long long>(bt.total_api_calls),
              bt.last_api.c_str(), bt.recent_apis.c_str());
