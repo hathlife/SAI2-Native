@@ -76,8 +76,19 @@ struct ApplicationInputPolicy {
     bool suppress_win_tab_eraser_pointer = true;
 };
 
+// SAI2's SFL stores a private virtual style word inside the heap object
+// returned by GetPropW(hwnd, L"SYSTEMAX-WININFO"). The field layout is
+// build-specific and must only be enabled by a matching, SHA-checked profile.
+struct SflWindowInfoLayout {
+    bool supported = false;
+    uint32_t style_offset = 0;
+    uint32_t caption_box_mask = 0;
+    uint32_t placement_mask = 0;
+};
+
 ApplicationInputPolicy get_application_input_policy();
 const StylusSlotLayout* get_application_stylus_slot_layout() noexcept;
+SflWindowInfoLayout get_application_sfl_window_info_layout() noexcept;
 
 // Application-specific override/profile services used by the Android shell.
 void register_application_overrides() noexcept;

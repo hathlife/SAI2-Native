@@ -21,6 +21,7 @@
 #include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
 #include "sai2_owned_window_policy.hpp"
+#include "sai2_sfl_layout.hpp"
 #include "user32_queue.hpp"
 #include "win32_window_styles.hpp"
 
@@ -469,6 +470,29 @@ bool test_queue_synchronized_pointer_button_state() {
     ok &= !recomp::host::allows_primary_caption_drag(HostPresentationMode::AndroidFullscreenHud);
     ok &= recomp::host::allows_primary_caption_actions(HostPresentationMode::NativeWindowed);
     ok &= recomp::host::allows_primary_caption_drag(HostPresentationMode::NativeWindowed);
+    using recomp::apps::SflWindowInfoLayout;
+    const SflWindowInfoLayout sfl_layout{
+        true, 0xc0u,
+        recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox,
+        recomp::win32::kWsMaximize | recomp::win32::kWsMinimize};
+    const uint32_t sfl_current =
+        recomp::win32::kWsVisible | recomp::win32::kWsMaximize |
+        recomp::win32::kWsSysMenu | recomp::win32::kWsMaximizeBox |
+        recomp::win32::kWsMinimizeBox;
+    const uint32_t sfl_restricted = recomp::apps::apply_sai2_sfl_virtual_style_policy(
+        sfl_current, sfl_current, true, true, sfl_layout);
+    ok &= sfl_restricted ==
+          (recomp::win32::kWsVisible | recomp::win32::kWsMaximize | recomp::win32::kWsSysMenu);
+    const uint32_t sfl_unrestricted = recomp::apps::apply_sai2_sfl_virtual_style_policy(
+        sfl_current, sfl_current, true, false, sfl_layout);
+    ok &= sfl_unrestricted == sfl_current;
+    // A decorated child keeps its own caption boxes; only the primary window
+    // is subject to the fullscreen-HUD close-only policy.
+    ok &= recomp::apps::apply_sai2_sfl_virtual_style_policy(
+              sfl_current, sfl_current, false, true, sfl_layout) == sfl_current;
+    const SflWindowInfoLayout no_sfl_layout{};
+    ok &= recomp::apps::apply_sai2_sfl_virtual_style_policy(
+              sfl_current, sfl_current, true, true, no_sfl_layout) == sfl_current;
     const auto saved_presentation = recomp::host::host_presentation_mode();
     recomp::host::set_host_presentation_mode(HostPresentationMode::NativeWindowed);
     ok &= recomp::host::host_presentation_mode() == HostPresentationMode::NativeWindowed;

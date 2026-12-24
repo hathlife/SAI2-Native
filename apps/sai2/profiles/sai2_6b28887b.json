@@ -6,6 +6,10 @@
   "sha256": "41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109",
   "active_tool_ptr_rva": "0x4a8070",
   "text_tool_vma": "0x23101600",
+  "sfl_layout_supported": "1",
+  "sfl_wininfo_style_offset": "0xc0",
+  "sfl_caption_box_mask": "0x00030000",
+  "sfl_placement_mask": "0x21000000",
   "tool_slot_override_supported": "1",
   "tool_slot_eraser_name": "eraser",
   "tool_slot_slots_rva": "0x4a7660",
@@ -23,5 +27,5 @@
   "tool_slot_max_bid": "0x0fffffff",
   "tool_slot_count": "3",
   "tool_slot_override_mask": "0x6",
-  "notes": "Alpha 2026.12.21: active-tool pointer, toolbids slots, workspace index/table recovered by cross-build function matching and Ghidra decompilation; text_tool_vma validated on device with runtime active-tool probe (newtext). New-build default slot0 reference observed as 0x80000004; workspace tools still use 0x90000000|bid and eraser bid is 6."
+  "notes": "Alpha 2026.12.21: active-tool pointer, toolbids slots, workspace index/table recovered by cross-build function matching and Ghidra decompilation; text_tool_vma validated on device with runtime active-tool probe (newtext). New-build default slot0 reference observed as 0x80000004; workspace tools still use 0x90000000|bid and eraser bid is 6. SFL virtual style at SYSTEMAX-WININFO+0xc0 was validated against old 2026.12.06 by Ghidra decompilation (same style/exstyle/state/button fields and bit coercion)."
 }

@@ -25,6 +25,7 @@
 #include "pointer_hle.hpp"
 #include "private_profile_ini.hpp"
 #include "sai2_owned_window_policy.hpp"
+#include "sai2_sfl_layout.hpp"
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
@@ -1937,90 +1938,55 @@ void u32_DestroyWindow(CPUContext* c) {
         tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
     }
 }
-// SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO+0xc0.
-// That layout is private to the pinned sai2.exe build: every access below is
-// gated by the mapped PE image identity and a low-39-bit range check.
+// SFL keeps its own copy of the virtual frame style in SYSTEMAX-WININFO at a
+// build-specific offset. The offset and bit masks come only from a matched,
+// SHA-checked PE profile; every access is also bounded as guest memory.
 static constexpr uint32_t kSflCaptionBits =
     recomp::win32::kWsThickFrame | 0x00009000u; // SFL-private caption flags
-static constexpr uint32_t kSflPlacementBits =
-    recomp::win32::kWsMaximize | recomp::win32::kWsMinimize;
-static constexpr uint32_t kSflWinInfoStyleOffset = 0xc0u;
-static constexpr uint32_t kPinnedSai2SizeOfImage = 0x00534000u;
-static constexpr uint32_t kPinnedSai2Timestamp = 0x6b1540f5u;
-static constexpr uint32_t kPinnedSai2Checksum = 0x0050f6b3u;
-
-static bool sfl_known_layout_supported() {
-    recomp::ldr::LoadedModule mod;
-    const bool snapshot_ok = recomp::ldr::ModuleManager::instance().get_module_snapshot("sai2.exe", mod);
-    if (!snapshot_ok ||
-        mod.kind != recomp::ldr::ModKind::RecompiledPe || mod.base == 0 ||
-        mod.size_of_image != kPinnedSai2SizeOfImage ||
-                 (static_cast<uint64_t>(mod.base) >> recomp::kGuestVaBits) != 0) return false;
-    const auto* image = reinterpret_cast<const uint8_t*>(mod.base);
-    uint16_t dos_magic = 0;
-    int32_t pe_offset = 0;
-    std::memcpy(&dos_magic, image, sizeof(dos_magic));
-    std::memcpy(&pe_offset, image + 0x3c, sizeof(pe_offset));
-    if (dos_magic != 0x5a4du || pe_offset < 0 || pe_offset > 0x1000 ||
-        static_cast<uint64_t>(pe_offset) + 24u + 68u > mod.size_of_image) return false;
-    const uint8_t* nt = image + pe_offset;
-    if (std::memcmp(nt, "PE\0\0", 4) != 0) return false;
-    uint16_t machine = 0, optional_magic = 0;
-    uint32_t timestamp = 0, size_of_image = 0, checksum = 0;
-    std::memcpy(&machine, nt + 4, sizeof(machine));
-    std::memcpy(&timestamp, nt + 8, sizeof(timestamp));
-    std::memcpy(&optional_magic, nt + 24, sizeof(optional_magic));
-    std::memcpy(&size_of_image, nt + 24 + 56, sizeof(size_of_image));
-    std::memcpy(&checksum, nt + 24 + 64, sizeof(checksum));
-    return machine == 0x8664u && optional_magic == 0x20bu &&
-           timestamp == kPinnedSai2Timestamp && size_of_image == kPinnedSai2SizeOfImage &&
-           checksum == kPinnedSai2Checksum;
-}
 
 static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
-    if (!out_style || !sfl_known_layout_supported()) {
+    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    if (!out_style || !layout.supported) {
         return false;
     }
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto hit = u32_aux().hwnd_props.find(hwnd);
     if (hit == u32_aux().hwnd_props.end()) return false;
     auto pit = hit->second.find("SYSTEMAX-WININFO");
-    constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
+    const uint64_t win_info_bytes =
+        static_cast<uint64_t>(layout.style_offset) + sizeof(uint32_t);
     if (pit == hit->second.end() || pit->second == 0 ||
-        !recomp::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
-    std::memcpy(out_style, ptr_of<const uint8_t>(pit->second) + kSflWinInfoStyleOffset,
+        !recomp::is_valid_guest_range(pit->second, win_info_bytes)) return false;
+    std::memcpy(out_style, ptr_of<const uint8_t>(pit->second) + layout.style_offset,
                 sizeof(*out_style));
     return true;
 }
 
 static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
-    if (!sfl_known_layout_supported()) return false;
+    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    if (!layout.supported) return false;
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto hit = u32_aux().hwnd_props.find(hwnd);
     if (hit == u32_aux().hwnd_props.end()) return false;
     auto pit = hit->second.find("SYSTEMAX-WININFO");
-    constexpr uint64_t kWinInfoBytes = kSflWinInfoStyleOffset + sizeof(uint32_t);
+    const uint64_t win_info_bytes =
+        static_cast<uint64_t>(layout.style_offset) + sizeof(uint32_t);
     if (pit == hit->second.end() || pit->second == 0 ||
-        !recomp::is_valid_guest_range(pit->second, kWinInfoBytes)) return false;
-    std::memcpy(ptr_of<uint8_t>(pit->second) + kSflWinInfoStyleOffset, &style, sizeof(style));
+        !recomp::is_valid_guest_range(pit->second, win_info_bytes)) return false;
+    std::memcpy(ptr_of<uint8_t>(pit->second) + layout.style_offset, &style, sizeof(style));
     return true;
 }
 
 static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
+    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    if (!layout.supported) return;
     uint32_t current = 0;
     if (!sfl_read_virtual_style(hwnd, &current)) return;
-    uint32_t keep_bits = kSflPlacementBits;
     const bool primary = hwnd == tel().primary_hwnd.load(std::memory_order_relaxed);
-    if (primary) {
-        // SFL paints and hit-tests its own caption boxes from these style bits.
-        constexpr uint32_t kMinMaxBoxes =
-            recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox;
-        keep_bits |= kMinMaxBoxes;
-        if (!recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode())) {
-            placement_bits &= ~kMinMaxBoxes;
-        }
-    }
-    const uint32_t next = (current & ~keep_bits) | (placement_bits & keep_bits);
+    const bool restricted =
+        !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
+    const uint32_t next = recomp::apps::apply_sai2_sfl_virtual_style_policy(
+        current, placement_bits, primary, restricted, layout);
     if (next != current) sfl_write_virtual_style(hwnd, next);
 }
 
@@ -2030,6 +1996,7 @@ static void sfl_sync_primary_caption_controls() {
     auto& wm = recomp::gui::WindowManager::instance();
     const bool restricted =
         !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
+    const auto sfl_layout = recomp::apps::get_application_sfl_window_info_layout();
     uint32_t before_os = static_cast<uint32_t>(wm.get_window_long_ptr_w(primary, -16));
     uint32_t virtual_policy = before_os;
     if (restricted) {
@@ -2037,7 +2004,8 @@ static void sfl_sync_primary_caption_controls() {
         // native GWL_STYLE rather than the virtual SFL caption bits. Removing
         // the two action-box style bits here keeps the fullscreen HUD's
         // close-only titlebar invariant even during disabled-state redraws.
-        const uint32_t close_only = before_os & ~0x00030000u;
+        const uint32_t close_only =
+            before_os & ~(recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox);
         if (close_only != before_os) {
             wm.set_window_long_ptr_w(primary, -16, static_cast<int64_t>(close_only));
             before_os = close_only;
@@ -2045,7 +2013,7 @@ static void sfl_sync_primary_caption_controls() {
         // SAI's inactive/disabled titlebar renderer derives the two action
         // boxes from the placement state even when the caption style bits are
         // gone. Suppress both for the HUD's modal-disabled owner frame.
-        virtual_policy &= ~kSflPlacementBits;
+        virtual_policy &= ~sfl_layout.placement_mask;
     }
     // SAI's modal-operation refresh rewrites the owner's virtual frame style.
     // Reinstate the shell policy (the fullscreen HUD exposes only Close) after
@@ -2159,7 +2127,7 @@ void u32_ShowWindow(CPUContext* c) {
         } else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) {
             predicted = (predicted | recomp::win32::kWsMinimize) & ~recomp::win32::kWsMaximize;
         } else if (cmd == 9 || cmd == 1) {
-            predicted &= ~kSflPlacementBits;
+            predicted &= ~recomp::apps::get_application_sfl_window_info_layout().placement_mask;
         }
         // Publish the placement bit before ShowWindow sends WM_MOVE/WM_SIZE.
         // SFL's layout code reads this word while deciding whether the new

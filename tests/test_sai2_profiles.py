@@ -1,0 +1,39 @@
+"""Static invariants for PE-fingerprinted SAI2 capability profiles."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+PROFILES = REPO / "apps" / "sai2" / "profiles"
+
+
+class SflProfileTests(unittest.TestCase):
+    def test_every_supported_profile_has_the_validated_sfl_layout(self) -> None:
+        files = sorted(PROFILES.glob("sai2_*.json"))
+        self.assertGreaterEqual(len(files), 2)
+        for path in files:
+            with self.subTest(profile=path.name):
+                profile = json.loads(path.read_text(encoding="utf8"))
+                self.assertEqual(profile["schema_version"], 2)
+                self.assertEqual(profile["sfl_layout_supported"], "1")
+                self.assertEqual(profile["sfl_wininfo_style_offset"], "0xc0")
+                self.assertEqual(profile["sfl_caption_box_mask"], "0x00030000")
+                self.assertEqual(profile["sfl_placement_mask"], "0x21000000")
+
+    def test_known_profile_fingerprints_are_distinct_and_named_by_timestamp(self) -> None:
+        expected = {
+            "sai2_6b1540f5.json": ("0x6b1540f5", "0x00534000"),
+            "sai2_6b28887b.json": ("0x6b28887b", "0x00536000"),
+        }
+        for filename, (timestamp, size_of_image) in expected.items():
+            profile = json.loads((PROFILES / filename).read_text(encoding="utf8"))
+            self.assertEqual(profile["pe_timestamp"], timestamp)
+            self.assertEqual(profile["size_of_image"], size_of_image)
+            self.assertEqual(len(profile["sha256"]), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,6 +7,7 @@
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
 #include "application_runtime.hpp"
+#include "win32_window_styles.hpp"
 
 #include <cctype>
 #include <cerrno>
@@ -36,6 +37,7 @@ struct Sai2RuntimeProfile {
     uint64_t active_tool_ptr_rva = 0;
     uint64_t text_tool_vma = 0;
     std::string stylus_slot_status = "unavailable";
+    std::string sfl_layout_status = "disabled";
     std::string profile_name;
     std::string status = "unloaded";
 };
@@ -46,6 +48,7 @@ static std::string g_profiles_dir;
 static recomp::i18n::LpkApplyResult g_last_lpk_result{};
 static Sai2RuntimeProfile g_active_profile{};
 static StylusSlotLayout g_stylus_slot_profile{};
+static SflWindowInfoLayout g_sfl_window_info_layout{};
 
 namespace {
 
@@ -241,10 +244,44 @@ bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
     return true;
 }
 
+// The SFL virtual-style word is private heap layout, validated independently
+// for each PE build. Only the two documented bit groups may be touched.
+bool parse_sfl_window_info_layout(const std::string& json, SflWindowInfoLayout& out) {
+    out = SflWindowInfoLayout{};
+    bool present = false;
+    bool enabled = false;
+    if (!bool_field(json, "sfl_layout_supported", enabled, present)) return false;
+    if (!present || !enabled) return true;
+
+    uint64_t style_offset = 0, caption_box_mask = 0, placement_mask = 0;
+    if (!u64_field(json, "sfl_wininfo_style_offset", style_offset) ||
+        !u64_field(json, "sfl_caption_box_mask", caption_box_mask) ||
+        !u64_field(json, "sfl_placement_mask", placement_mask)) {
+        return false;
+    }
+    constexpr uint64_t kMaxWinInfoOffset = 0x10000u;
+    constexpr uint64_t kSafeCaptionMask =
+        recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox;
+    constexpr uint64_t kSafePlacementMask =
+        recomp::win32::kWsMaximize | recomp::win32::kWsMinimize;
+    if (style_offset < sizeof(uint32_t) || style_offset > kMaxWinInfoOffset ||
+        (style_offset & 3u) != 0 ||
+        caption_box_mask == 0 || (caption_box_mask & ~kSafeCaptionMask) != 0 ||
+        placement_mask == 0 || (placement_mask & ~kSafePlacementMask) != 0) {
+        return false;
+    }
+    out.supported = true;
+    out.style_offset = static_cast<uint32_t>(style_offset);
+    out.caption_box_mask = static_cast<uint32_t>(caption_box_mask);
+    out.placement_mask = static_cast<uint32_t>(placement_mask);
+    return true;
+}
+
 void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
                               const std::vector<uint8_t>& raw_pe) {
     g_active_profile = Sai2RuntimeProfile{};
     g_stylus_slot_profile = StylusSlotLayout{};
+    g_sfl_window_info_layout = SflWindowInfoLayout{};
 
     uint32_t pe_ts = 0;
     uint32_t pe_soi = 0;
@@ -316,6 +353,13 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
             g_stylus_slot_profile = slot_profile;
             g_active_profile.stylus_slot_status = "matched";
         }
+        SflWindowInfoLayout sfl_layout{};
+        if (!parse_sfl_window_info_layout(content, sfl_layout)) {
+            g_active_profile.sfl_layout_status = "invalid";
+        } else if (sfl_layout.supported) {
+            g_sfl_window_info_layout = sfl_layout;
+            g_active_profile.sfl_layout_status = "matched";
+        }
 
         g_active_profile.enabled = true;
         g_active_profile.pe_timestamp = static_cast<uint32_t>(ts);
@@ -356,15 +400,16 @@ std::string get_last_sai2_profile_summary() {
     if (!g_active_profile.enabled) {
         return "disabled(" + g_active_profile.status + ")";
     }
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s)",
+                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s sfl=%s)",
                   g_active_profile.profile_name.c_str(),
                   g_active_profile.pe_timestamp,
                   g_active_profile.size_of_image,
                   static_cast<unsigned long long>(g_active_profile.active_tool_ptr_rva),
                   static_cast<unsigned long long>(g_active_profile.text_tool_vma),
-                  g_active_profile.stylus_slot_status.c_str());
+                  g_active_profile.stylus_slot_status.c_str(),
+                  g_active_profile.sfl_layout_status.c_str());
     return buf;
 }
 
@@ -380,6 +425,10 @@ bool is_sai2_text_tool_active(uint64_t image_base) noexcept {
 
 const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {
     return g_stylus_slot_profile.supported ? &g_stylus_slot_profile : nullptr;
+}
+
+SflWindowInfoLayout get_application_sfl_window_info_layout() noexcept {
+    return g_sfl_window_info_layout;
 }
 
 void register_app_overrides() noexcept {
