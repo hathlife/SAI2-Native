@@ -11,6 +11,16 @@ PROFILES = REPO / "apps" / "sai2" / "profiles"
 
 
 class SflProfileTests(unittest.TestCase):
+    def test_sfl_layout_contract_stays_app_owned(self) -> None:
+        runtime_boundary = (REPO / "runtime" / "include" / "application_runtime.hpp").read_text(
+            encoding="utf8"
+        )
+        app_header = (REPO / "apps" / "sai2" / "sai2_sfl_layout.hpp").read_text(encoding="utf8")
+        self.assertNotIn("SflWindowInfoLayout", runtime_boundary)
+        self.assertNotIn("sfl_window_info_layout", runtime_boundary)
+        self.assertIn("struct SflWindowInfoLayout", app_header)
+        self.assertIn("get_sai2_sfl_window_info_layout", app_header)
+
     def test_every_supported_profile_has_the_validated_sfl_layout(self) -> None:
         files = sorted(PROFILES.glob("sai2_*.json"))
         self.assertGreaterEqual(len(files), 2)

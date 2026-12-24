@@ -7,6 +7,7 @@
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
 #include "application_runtime.hpp"
+#include "sai2_sfl_layout.hpp"
 #include "win32_window_styles.hpp"
 
 #include <cctype>
@@ -427,7 +428,7 @@ const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {
     return g_stylus_slot_profile.supported ? &g_stylus_slot_profile : nullptr;
 }
 
-SflWindowInfoLayout get_application_sfl_window_info_layout() noexcept {
+SflWindowInfoLayout get_sai2_sfl_window_info_layout() noexcept {
     return g_sfl_window_info_layout;
 }
 

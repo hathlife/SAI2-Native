@@ -1945,7 +1945,7 @@ static constexpr uint32_t kSflCaptionBits =
     recomp::win32::kWsThickFrame | 0x00009000u; // SFL-private caption flags
 
 static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
-    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    const auto layout = recomp::apps::get_sai2_sfl_window_info_layout();
     if (!out_style || !layout.supported) {
         return false;
     }
@@ -1963,7 +1963,7 @@ static bool sfl_read_virtual_style(uint64_t hwnd, uint32_t* out_style) {
 }
 
 static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
-    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    const auto layout = recomp::apps::get_sai2_sfl_window_info_layout();
     if (!layout.supported) return false;
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     auto hit = u32_aux().hwnd_props.find(hwnd);
@@ -1978,7 +1978,7 @@ static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
 }
 
 static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
-    const auto layout = recomp::apps::get_application_sfl_window_info_layout();
+    const auto layout = recomp::apps::get_sai2_sfl_window_info_layout();
     if (!layout.supported) return;
     uint32_t current = 0;
     if (!sfl_read_virtual_style(hwnd, &current)) return;
@@ -1996,7 +1996,7 @@ static void sfl_sync_primary_caption_controls() {
     auto& wm = recomp::gui::WindowManager::instance();
     const bool restricted =
         !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
-    const auto sfl_layout = recomp::apps::get_application_sfl_window_info_layout();
+    const auto sfl_layout = recomp::apps::get_sai2_sfl_window_info_layout();
     uint32_t before_os = static_cast<uint32_t>(wm.get_window_long_ptr_w(primary, -16));
     uint32_t virtual_policy = before_os;
     if (restricted) {
@@ -2127,7 +2127,7 @@ void u32_ShowWindow(CPUContext* c) {
         } else if (cmd == 2 || cmd == 6 || cmd == 7 || cmd == 11) {
             predicted = (predicted | recomp::win32::kWsMinimize) & ~recomp::win32::kWsMaximize;
         } else if (cmd == 9 || cmd == 1) {
-            predicted &= ~recomp::apps::get_application_sfl_window_info_layout().placement_mask;
+            predicted &= ~recomp::apps::get_sai2_sfl_window_info_layout().placement_mask;
         }
         // Publish the placement bit before ShowWindow sends WM_MOVE/WM_SIZE.
         // SFL's layout code reads this word while deciding whether the new
