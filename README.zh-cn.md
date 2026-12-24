@@ -154,6 +154,24 @@ android/app/build/outputs/apk/debug/app-debug.apk
 - 可选 Wine PE 模块可用受控 LLVM/MinGW 单独构建，并通过 `RECOMP_EXTRA_PE_MODULES` 提供。这与运行完整 Wine 不同，而且只针对已验证的 recipe/产物。
 - 旧的继承 RA3 D3D9/OpenGL/Vulkan runtime 源仍为树兼容而保留；这不能作为 SAI2 使用这些路径的证据。
 
+### 运行架构
+
+下图是从主机 Windows x64 架构计划中提取的产品运行时逻辑分层。它刻意不包含上方的 Windows x64 开发主机与构建流水线；路线名称沿用原计划。
+
+```text
+┌──────────────────────────── Android ARM64 宿主 ────────────────────────────┐
+│ 宿主壳：Activity / GameActivity（路线 B）或自研薄壳（路线 A）              │
+│ SurfaceView / ANativeWindow / Choreographer / SAF / InputMethodManager      │
+│ 原生服务：Skia CPU + FreeType/HarfBuzz、WinTab HLE、HLE 桩、字体与剪贴板     │
+├──────────────────────────── ABI 与调度边界 ────────────────────────────────┤
+│ MS x64 ↔ AAPCS64 Thunk；call_guest_from_host；四级消息队列；SPSC 输入环    │
+│ GuestHeap / GuestVma（低 39 位、无 TBI）；COM Proxy；SAF 影子路径租约        │
+├──────────────────────── Guest x64 语义运行层 ──────────────────────────────┤
+│ 重编译 ARM64 代码与 Lifter 产物、CPUContext、异常展开、模块管理、HLE 分发   │
+│ 文件/对话框、Win32 状态机（窗口、HDC、IMM32）、WinTab 上下文与数据包封包    │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
 详细边界历史与映射见 [runtime 概念图](docs/x64-runtime-concept-map.zh-cn.md)。
 
 ## 仓库布局

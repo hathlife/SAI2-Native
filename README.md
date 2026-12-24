@@ -154,6 +154,24 @@ android/app/build/outputs/apk/debug/app-debug.apk
 - Optional Wine PE modules can be built separately with controlled LLVM/MinGW and supplied through `RECOMP_EXTRA_PE_MODULES`. This is distinct from running full Wine and is only exercised for recipes/artifacts that have been validated.
 - The older inherited RA3 D3D9/OpenGL/Vulkan runtime sources remain for tree compatibility only. They are not evidence that those paths are used by SAI2.
 
+### Runtime architecture
+
+The product-runtime layering below is extracted from the host-Windows x64 architecture plan. It is intentionally separate from the Windows x64 development host and the build pipeline above; the route labels are those of the plan.
+
+```text
+┌──────────────────────────────────────────────Android ARM64 host──────────────────────────────────────────────┐
+│ Host shell: Activity / GameActivity (Route B) or a custom thin shell (Route A)                               │
+│ SurfaceView / ANativeWindow / Choreographer / SAF / InputMethodManager                                       │
+│ Native services: Skia CPU + FreeType/HarfBuzz, WinTab HLE, HLE stubs, fonts, clipboard                       │
+├─────────────────────────────────────────ABI and scheduling boundary──────────────────────────────────────────┤
+│ MS x64 ↔ AAPCS64 thunk; call_guest_from_host; four-level message queue; SPSC input ring                      │
+│ GuestHeap / GuestVma (low 39-bit, no TBI); COM proxy; SAF shadow-path lease                                  │
+├──────────────────────────────────────────Guest x64 semantic runtime──────────────────────────────────────────┤
+│ Recompiled ARM64 code and lifter output, CPUContext, exception unwind, module manager, HLE dispatch          │
+│ File/dialog HLE, Win32 state machines (windows, HDC, IMM32), WinTab context and packet packing               │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
 See the [runtime concept map](docs/x64-runtime-concept-map.en.md) for the detailed boundary history and maps.
 
 ## Repository layout

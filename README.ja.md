@@ -154,6 +154,24 @@ android/app/build/outputs/apk/debug/app-debug.apk
 - 任意の Wine PE モジュールは制御された LLVM/MinGW で別個にビルドし `RECOMP_EXTRA_PE_MODULES` で渡せます。完全な Wine の実行とは異なり、検証済み recipe/artifact のみ対象です。
 - 継承 RA3 の D3D9/OpenGL/Vulkan ソースは互換のためツリーに残りますが、SAI2 がその経路を使用する証拠ではありません。
 
+### ランタイムアーキテクチャ
+
+下図は、Windows x64 ホスト向けアーキテクチャ計画から抽出した製品 runtime の論理階層です。上記の Windows x64 開発ホストとビルド経路は意図的に含みません。ルート名は原計画の表記を引き継いでいます。
+
+```text
+┌─────────────────────────────────────────────Android ARM64 ホスト─────────────────────────────────────────────┐
+│ ホストシェル：Activity / GameActivity（ルート B）または独自薄型シェル（ルート A）                            │
+│ SurfaceView / ANativeWindow / Choreographer / SAF / InputMethodManager                                       │
+│ ネイティブサービス：Skia CPU + FreeType/HarfBuzz、WinTab HLE、HLE スタブ、フォント、クリップボード           │
+├──────────────────────────────────────────ABI・スケジューリング境界───────────────────────────────────────────┤
+│ MS x64 ↔ AAPCS64 Thunk；call_guest_from_host；4段階メッセージキュー；SPSC 入力リング                         │
+│ GuestHeap / GuestVma（下位39ビット、TBIなし）；COM Proxy；SAF シャドウパス lease                             │
+├────────────────────────────────────────Guest x64 セマンティック実行層────────────────────────────────────────┤
+│ 再コンパイル済み ARM64 コードと Lifter 出力、CPUContext、例外展開、モジュール管理、HLE ディスパッチ          │
+│ ファイル／ダイアログ HLE、Win32 状態機械（ウィンドウ、HDC、IMM32）、WinTab コンテキストとパケット封包        │
+└───────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
 詳細な境界と対応は [ランタイム概念マップ](docs/x64-runtime-concept-map.ja.md) を参照。
 
 ## リポジトリ構成
