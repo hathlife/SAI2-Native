@@ -1513,6 +1513,12 @@ void VirtualRegistry::seed_locked() {
     set_sz_locked("hkcr\\clsid\\{c0b4e2f3-ba21-4773-8dba-335ec946eb8b}", u"", u"SAF Native FileSaveDialog");
     set_sz_locked("hkcr\\clsid\\{c0b4e2f3-ba21-4773-8dba-335ec946eb8b}\\inprocserver32", u"",
                   u"recomp_saf_hle.dll");
+    // SAI2 uses the presence of the RealTimeStylus COM registration as its
+    // Windows Ink availability probe. On Win8+ it does not instantiate this
+    // legacy object, but a missing key still forces the saved Windows API
+    // selection back to WinTab during configuration load.
+    set_sz_locked("hkcr\\clsid\\{e26b366d-f998-43ce-836f-cb6d904432b0}", u"",
+                  u"RealTimeStylus Class");
     // 3. Ensure Fonts key exists even before scan_system_fonts()
     g_reg_tree["hklm\\software\\microsoft\\windows nt\\currentversion\\fonts"].path_low =
         u"hklm\\software\\microsoft\\windows nt\\currentversion\\fonts";

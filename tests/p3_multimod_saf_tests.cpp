@@ -382,6 +382,20 @@ bool test_gate4_com_file_dialog_low39() {
         return false;
     }
     VirtualRegistry::instance().close_key(hk);
+    uint64_t ink_clsid_key = 0;
+    if (VirtualRegistry::instance().open_key_w(
+            kHkeyClassesRoot, u"CLSID\\{E26B366D-F998-43CE-836F-CB6D904432B0}", &ink_clsid_key) != 0) {
+        std::fprintf(stderr, "[P3-G4] FAIL: RealTimeStylus CLSID key missing (Windows API fallback)\n");
+        return false;
+    }
+    VirtualRegistry::instance().close_key(ink_clsid_key);
+    uint64_t missing_clsid_key = 0;
+    if (VirtualRegistry::instance().open_key_w(
+            kHkeyClassesRoot, u"CLSID\\{00000000-0000-0000-0000-000000000000}", &missing_clsid_key) == 0) {
+        std::fprintf(stderr, "[P3-G4] FAIL: unrelated CLSID unexpectedly opened\n");
+        VirtualRegistry::instance().close_key(missing_clsid_key);
+        return false;
+    }
 
     uint64_t fd_va = 0;
     if (hle_co_create_file_dialog(kClsidFileSaveDialog, &fd_va) != 0 || fd_va == 0 || (fd_va >> 39) != 0) {
