@@ -116,7 +116,9 @@ bool run() {
     const int64_t sub_res = wm.send_message(hwnd, 0x8001u, 7ULL, 0LL);
     ok &= (g_subclass_trace == "SO" && sub_res == 22LL); // (7 + 5) + 10
 
-    // 4-level priority & WM_MOUSEMOVE coalescing
+    // Fair-paint budget & WM_MOUSEMOVE coalescing. A pending unfiltered
+    // WM_MOUSEMOVE yields to pending paints before the coalesced mouse/key
+    // message, matching the 16ms splitter-drag fairness contract.
     for (int i = 0; i < 10; ++i) {
         wm.post_message_hwnd(hwnd, kWmMouseMove, 0ULL, static_cast<int64_t>(i));
     }
@@ -125,11 +127,11 @@ bool run() {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     WinMsg64 m1{}, m2{}, m3{}, m4{}, m5{};
-    ok &= wm.fetch_message(&m1, 0, 0, 0, false, true) && m1.message == kWmMouseMove && m1.lParam == 9LL;
-    ok &= wm.fetch_message(&m2, 0, 0, 0, false, true) && m2.message == kWmKeyDown && m2.wParam == 0x41ULL;
     // Both parent and nested child are visible with needs_paint=true, so both WM_PAINTs must precede WM_TIMER (4a > 4b)
-    ok &= wm.fetch_message(&m3, 0, 0, 0, false, true) && m3.message == kWmPaint;
-    ok &= wm.fetch_message(&m4, 0, 0, 0, false, true) && m4.message == kWmPaint;
+    ok &= wm.fetch_message(&m1, 0, 0, 0, false, true) && m1.message == kWmPaint;
+    ok &= wm.fetch_message(&m2, 0, 0, 0, false, true) && m2.message == kWmPaint;
+    ok &= wm.fetch_message(&m3, 0, 0, 0, false, true) && m3.message == kWmMouseMove && m3.lParam == 9LL;
+    ok &= wm.fetch_message(&m4, 0, 0, 0, false, true) && m4.message == kWmKeyDown && m4.wParam == 0x41ULL;
     ok &= wm.fetch_message(&m5, 0, 0, 0, false, true) && m5.message == kWmTimer && m5.wParam == 42ULL;
     wm.kill_timer(hwnd, 42ULL);
 
@@ -154,7 +156,12 @@ bool run() {
         while (g_hwnd_b.load(std::memory_order_acquire) == 0) std::this_thread::yield();
         const uint64_t hb = g_hwnd_b.load(std::memory_order_acquire);
         for (uint64_t i = 0; i < 50; ++i) {
-            if (wm.send_message(hb, 0x8010u, i, 0) != static_cast<int64_t>(i * 2ULL + 1ULL)) {
+            const int64_t expected = static_cast<int64_t>(i * 2ULL + 1ULL);
+            const int64_t actual = wm.send_message(hb, 0x8010u, i, 0);
+            if (actual != expected) {
+                std::fprintf(stderr, "[WP2.1-MISMATCH] A->B i=%llu expected=%lld actual=%lld\n",
+                             static_cast<unsigned long long>(i),
+                             static_cast<long long>(expected), static_cast<long long>(actual));
                 ab_ok.store(false);
             }
         }
@@ -172,7 +179,12 @@ bool run() {
         while (g_hwnd_a.load(std::memory_order_acquire) == 0) std::this_thread::yield();
         const uint64_t ha = g_hwnd_a.load(std::memory_order_acquire);
         for (uint64_t i = 0; i < 50; ++i) {
-            if (wm.send_message(ha, 0x8010u, i + 100ULL, 0) != static_cast<int64_t>((i + 100ULL) * 2ULL + 1ULL)) {
+            const int64_t expected = static_cast<int64_t>((i + 100ULL) * 2ULL + 1ULL);
+            const int64_t actual = wm.send_message(ha, 0x8010u, i + 100ULL, 0);
+            if (actual != expected) {
+                std::fprintf(stderr, "[WP2.1-MISMATCH] B->A i=%llu expected=%lld actual=%lld\n",
+                             static_cast<unsigned long long>(i),
+                             static_cast<long long>(expected), static_cast<long long>(actual));
                 ab_ok.store(false);
             }
         }
@@ -185,11 +197,26 @@ bool run() {
 
     ta.join();
     tb.join();
+    if (!ok) {
+        std::fprintf(stderr,
+                     "[WP2.1-DETAIL] wake=%d sub_res=%lld trace=%s m1=(0x%x,%lld) "
+                     "m2=(0x%x,0x%llx) m3=(0x%x,0x%llx) m4=(0x%x,0x%llx) m5=(0x%x,0x%llx) "
+                     "dwm_on=%d dwm_rc=(%d,%d) dpi=%u screen=%d ab=%d pings=%d\n",
+                     wakeup_count.load(), static_cast<long long>(sub_res), g_subclass_trace.c_str(),
+                     m1.message, static_cast<long long>(m1.lParam),
+                     m2.message, static_cast<unsigned long long>(m2.wParam),
+                     m3.message, static_cast<long long>(m3.lParam),
+                     m4.message, static_cast<unsigned long long>(m4.wParam),
+                     m5.message, static_cast<unsigned long long>(m5.wParam),
+                     dwm_on, dwm_rc.right, dwm_rc.bottom,
+                     wm.get_dpi(), wm.get_system_metrics(kSmCxScreen),
+                     ab_ok.load() ? 1 : 0, g_ping_handled.load());
+    }
     ok &= (ab_ok.load() && g_ping_handled.load() == 100);
 
     std::printf("[WP2.1-USER32] nested_create=%d subclass=%s coalesced=%d cross_thread_pings=%d ok=%s\n",
                 g_nested_child_hwnd != 0 ? 1 : 0, g_subclass_trace.c_str(),
-                (m1.message == kWmMouseMove && m1.lParam == 9LL) ? 1 : 0,
+                (m3.message == kWmMouseMove && m3.lParam == 9LL) ? 1 : 0,
                 g_ping_handled.load(), ok ? "true" : "false");
     return ok;
 }
