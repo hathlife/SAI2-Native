@@ -7,8 +7,9 @@
 ## 1. 対象範囲と読み方
 
 - **旧側**：`runtime/*.cpp` と `runtime/*.h` に残る、RA3-Native から継承した x86→ARM64 runtime、およびその `runtime/third_party/`。
-- **新側**：`runtime/include/` と `runtime/src/` にある SAI2 x64 リコンパイルと Win32/WinTab HLE。トップレベルの `CMakeLists.txt` でビルドされます。
+- **新側**：`runtime/include/` と `runtime/src/` にある SAI2 x64 リコンパイルと Win32/WinTab HLE、さらに `apps/sai2/` にある SAI2 専用 HLE、profile/LPK アダプター、ウィンドウ方針、入力方針。双方ともトップレベル `CMakeLists.txt` でビルドされます。
 - 記録時点：RA3-Native `origin/main` = `420f4bf`、`feature/x64-base` = `fe64cf3`。当時 `git diff --name-status origin/main..HEAD -- runtime` は新 runtime の追加のみで、継承した `runtime/*.cpp` / `runtime/*.h` の変更・削除はありませんでした。
+- アーキテクチャ移行の更新（2026-12-24、`9da4c51`）：SAI2 専用 Win32/WinTab HLE、ウィンドウ方針、profile/LPK アダプター、入力方針を `apps/sai2/` へ移しました。runtime は `runtime/include/application_runtime.hpp` の契約を通じてアプリ層を呼びます。重複していた旧 `sai2_base_abi.hpp` は廃止し、共通の Guest 範囲検証は `recomp_helpers.hpp` に統合しました。継承した旧側は凍結したままです。
 - 対応の種類：
   - **概念的対応**：責務は近いが、型・ビット幅・スレッドモデル・呼び出し規約は異なる場合があります。
   - **責務の分割・拡張**：旧側の一つのファイルまたは namespace を、新側で複数モジュールに再構成したもの。
@@ -36,8 +37,8 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 対応関係と境界 |
 |---|---|---|---|
-| Win32 インポート登録とディスパッチ | `runtime/imports.h/.cpp`：`namespace imports`、`HostFn=void(*)(CPU*)`、`Entry`、`registerFn`、`registerData`、`bind`、`addDynamic`、`lookup` | `runtime/include/module_manager.hpp`：`register_hle_module`、`register_hle_export`、`lookup_hle_stub_va`、`try_dispatch_hle`、`get_proc_address`、`runtime/src/os/sai2_win32_iat_hle.cpp` の `reg(...)` 表と `k32_*`／`u32_*` | **責務の拡張**。旧側は RA3 の IAT／動的 stub バインド寄り。新側は静的 Win32 IAT を保ち、DLL フォワーダーやモジュールも解決します。x64 thunk は `CPU*` 引数を使いません。 |
-| Kernel32／OS API HLE | `runtime/kernel32.cpp`、`runtime/misc.cpp`、必要に応じ `dsound.cpp`、`ws2.cpp` | `runtime/include/ntdll_kernel_hle.hpp`、`runtime/src/os/ntdll_kernel_hle.cpp`、`runtime/src/os/sai2_win32_iat_hle.cpp` | **責務の分割**。旧側は RA3 が必要なサブセットとゲーム固有処理。新側は汎用 ntdll／カーネルオブジェクト、ファイル、レジストリ、同期と SAI2 専用インポート層を分離。API はファイル名ではなく登録表で対応させます。 |
+| Win32 インポート登録とディスパッチ | `runtime/imports.h/.cpp`：`namespace imports`、`HostFn=void(*)(CPU*)`、`Entry`、`registerFn`、`registerData`、`bind`、`addDynamic`、`lookup` | `runtime/include/module_manager.hpp`：`register_hle_module`、`register_hle_export`、`lookup_hle_stub_va`、`try_dispatch_hle`、`get_proc_address`、`apps/sai2/sai2_win32_iat_hle.cpp` の `reg(...)` 表と `k32_*`／`u32_*` | **責務の拡張**。旧側は RA3 の IAT／動的 stub バインド寄り。新側は静的 Win32 IAT を保ち、DLL フォワーダーやモジュールも解決します。x64 thunk は `CPU*` 引数を使いません。 |
+| Kernel32／OS API HLE | `runtime/kernel32.cpp`、`runtime/misc.cpp`、必要に応じ `dsound.cpp`、`ws2.cpp` | `runtime/include/ntdll_kernel_hle.hpp`、`runtime/src/os/ntdll_kernel_hle.cpp`、`apps/sai2/sai2_win32_iat_hle.cpp` | **責務の分割**。旧側は RA3 が必要なサブセットとゲーム固有処理。新側は汎用 ntdll／カーネルオブジェクト、ファイル、レジストリ、同期と SAI2 専用インポート層を分離。API はファイル名ではなく登録表で対応させます。 |
 | TEB、LastError、スレッド識別 | `runtime/cpu.h`：`CPU::fsbase`、`runtime/kernel32.cpp` の `lastErrorAddr()`、`setLastError`、`getLastError` が共有ゲーム TEB を読み書き、`imports.cpp`：`thread_local Entry* current` | `CPUContext::gs_base`、`t_current_ctx`、`current_guest_tid`（`abi_thunks.cpp`／`guest_thread.cpp`）、`ntdll_kernel_hle.cpp` の `t_last_error`、`hle_GetLastError/setLastError` | **同じ役割、異なる機構**。x86 FS/TEB は x64 GS/TEB オフセットへ。LastError はスレッドローカル状態を Guest TEB に同期します。旧 `CPU::fsbase` 名に依存できません。 |
 | Guest スレッドと終了コールバック | 旧 runtime はゲームスレッドをホスト上で直接実行し、詳細は `kernel32.cpp` などに分散。独立した x64 風スレッド抽象はなし | `runtime/src/os/guest_thread.cpp`：`call_guest_from_host`、`current_guest_tid`、`FlsManager::run_thread_exit_callbacks`、`runtime/include/guest_fls.hpp`、`guest_sync.hpp` | **新側での再構成／拡張**。旧側の類似物は TEB と kernel32 スレッド API。新側はホストスレッドと Guest TID を明確に分け、FLS コールバック意味論も実装します。 |
 | クリティカルセクション／SRW ロック | 旧側は `runtime/kernel32.cpp` のインライン／ゲーム専用実装。独立した同名型なし | `runtime/include/guest_sync.hpp`：`RtlCriticalSection64`、`SrwLock64`、`hle_enter/leave_critical_section`、`hle_acquire/release_srw_lock_*`、実装は `guest_thread.cpp` | **概念的対応／新側の WOW 意味論拡張**。名前の違いは妥当。新 futex／SRW 実装を旧簡略クリティカルセクションに置き換えないでください。 |
@@ -55,7 +56,15 @@
 | Direct3D／GPU API 変換 | `runtime/d3d9.h`、`runtime/d3d9*.cpp`、`d3d9_fx*`、`d3d9_sh*`、`d3d9_ui*`：RA3 の D3D9 オブジェクト層、例 `d3d::Obj`、`d3d::makeSurface` | `runtime/include/d3d11_dxvk_proxy.hpp`、`runtime/src/gfx/d3d11_dxvk_proxy.cpp`、`wgl_angle_proxy.hpp`、`src/gfx/wgl_angle_proxy.cpp` | **役割の一部が対応、移植関係ではない**。旧側は RA3 の D3D9/D3DX9 向け。新プロキシは D3D11/DXGI→DXVK/Vulkan と WGL→ANGLE/GLES で、SAI2 のオプション GPU 経路を担当。旧 `d3d::` 記号を新プロキシ名へ移さないでください。 |
 | ファイル／ダイアログ／SAF | 主に `kernel32.cpp` の列挙・読み書き。SAF リースモデルなし | `runtime/src/dialog/com_file_dialog.cpp`、`saf_lease_table.cpp`、`include/saf_lease_table.hpp`、`ntdll_kernel_hle.cpp` の GuestHandleTable／ファイルマッピング | **部分的に重複、全体は拡張**。基本的なファイルハンドルの役割は近いが、SAF/COM ダイアログは Android ホスト固有の新概念です。 |
 
-### 2.4 サードパーティ依存の境界
+### 2.4 SAI2 アプリ層とランタイムの境界
+
+| 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 対応関係と境界 |
+|---|---|---|---|
+| アプリケーション適応とプラットフォームサービス境界 | 旧側には独立したアプリ層がなく、RA3 固有処理は旧 runtime 内に直接あります | `runtime/include/application_runtime.hpp` が共通契約を定義し、`apps/sai2/application_runtime.cpp` が Win32 HLE 登録／テレメトリ、profile/LPK 設定、入力方針を実装 | **新側のみ**。共通呼び出し元は契約だけに依存し、SAI2 固有パスを `runtime/` に戻してはいけません。 |
+| SAI2 専用 HLE、ウィンドウ方針、PE profile | 旧側に対応する SAI2/SFL 層はありません | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **対象アプリ層**。Win32 IAT 登録と SAI2/SFL ウィンドウ方針は app 側に置き、JSON レイアウトは PE フィンガープリント付きで読み込み時に検証します。 |
+| 共通 Win32 HRESULT 語彙 | 旧側の各モジュールは `0x8007xxxx` を直接記述するかファイル内局所定数を使用 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`／`S_*` 定数、`hresult_from_win32()`、`hresult_to_guest_rax()` | **runtime 共通語彙**。稼働中の HLE は共通型を使用し、D3D/DSound 固有の施設コード、ビットフラグ、LastError の小整数は分離したままです。 |
+
+### 2.5 サードパーティ依存の境界
 
 | 依存の位置 | 旧 runtime の対応 | 新 runtime の対応 | 結論 |
 |---|---|---|---|
@@ -75,7 +84,9 @@
 | `runtime/include/user32_queue.hpp`、`src/gui/user32_wm.cpp` | `runtime/misc.cpp`／`input.cpp` のウィンドウメッセージ模擬片 | 旧側に完全な対応物なし。本物のウィンドウ／キュー／AWM HLE。 |
 | `runtime/include/gdi_cpu.hpp`、`src/gui/gdi_skia.cpp`、`font_registry.hpp`、`font_harfbuzz.cpp` | 独立した旧 GDI／フォント HLE なし。`runtime/gfx*` の表示役割だけ類似 | 新側のみ。旧シンボルの別名を作らない。 |
 | `runtime/include/ntdll_kernel_hle.hpp`、`src/os/ntdll_kernel_hle.cpp` | `runtime/kernel32.cpp`、`misc.cpp`、`ws2.cpp` などの OS シム | 汎用 Win32/ntdll オブジェクトと HLE 層へ再構成。 |
-| `runtime/src/os/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` のバインド／ディスパッチ思想。具体的 API の RA3 対応物なし | SAI2 専用。`k32_*`／`u32_*` は意図した層分け。 |
+| `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` のバインド／ディスパッチ思想。具体的 API の RA3 対応物なし | SAI2 専用。`k32_*`／`u32_*` は意図した層分け。 |
+| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧側には独立したアプリ層も PE フィンガープリント profile もありません | SAI2 専用 HLE、ウィンドウ方針、profile/LPK、入力方針を共通境界から注入し、汎用 runtime は SAI2 アプリ用ヘッダーを include しません。 |
+| `runtime/include/win32_status.hpp` | 旧側のモジュール内局所定数または直接リテラル | signed HRESULT の語彙を統一。Win32 施設の状態は `hresult_from_win32`、guest RAX はゼロ拡張 helper を使います。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `kernel32.cpp` のスレッド／LS／同期、`imports.cpp` の `thread_local current` | 明示的な Win64 拡張。関数単位の同名旧 API はありません。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` の `GuestLongjmp` は遠い参考のみ | Win64 EH/SEH と診断は新側の機能。 |
 | `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` の Android→入力ブリッジ役割 | デバイス、ポインタ、ジェスチャのモデルを分割。旧 `onTouch` は新 API ではない。 |

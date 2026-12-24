@@ -1,8 +1,10 @@
 # Software Bill of Materials (SBOM) & License Compliance Matrix
 
 - **Project**: `SAI2-Native` (`feature/x64-base`)
-- **Last Updated**: 2026-12-23 (WP2.3 FreeType/HarfBuzz submodules)
+- **Last Updated**: 2026-12-24 (runtime/app boundary migration and HRESULT consolidation; no dependency or license change)
 - **Related ADRs**: `docs/adr/WP0.3-decisions.md`, `docs/adr/WP4.6-p4-decisions-and-release-checklist.md`
+
+**Revision note (2026-12-24):** SAI2-specific runtime sources moved to `apps/sai2/`, the application boundary was made explicit, and Win32 HRESULT constants were centralized. These are source-organization changes only: no new third-party component, license obligation, or linkage was introduced. The component inventory and compliance obligations below remain unchanged.
 
 ---
 

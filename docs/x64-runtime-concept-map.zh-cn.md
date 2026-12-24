@@ -7,8 +7,9 @@
 ## 1. 范围与读法
 
 - 旧侧指从 RA3-Native 继承、留在 `runtime/*.cpp` 与 `runtime/*.h` 的 x86→ARM64 runtime，以及它的 `runtime/third_party/`。
-- 新侧指 SAI2 x64 重编译与 Win32/WinTab HLE，位于 `runtime/include/` 和 `runtime/src/`，由顶层 `CMakeLists.txt` 构建。
+- 新侧指 SAI2 x64 重编译与 Win32/WinTab HLE，位于 `runtime/include/` 和 `runtime/src/`；SAI2 专用 HLE、profile/LPK 适配器、窗口策略和输入策略位于 `apps/sai2/`。两者由顶层 `CMakeLists.txt` 构建。
 - 快照基线：RA3-Native `origin/main` = `420f4bf`，本表编写时 `feature/x64-base` = `fe64cf3`。当时 `git diff --name-status origin/main..HEAD -- runtime` 对新 runtime 只有新增文件，没有修改或删除继承的 `runtime/*.cpp` / `runtime/*.h`。
+- 架构迁移更新（2026-12-24，`9da4c51`）：SAI2 专用 Win32/WinTab HLE、窗口策略、profile/LPK 适配与输入策略已迁入 `apps/sai2/`；runtime 通过 `runtime/include/application_runtime.hpp` 调用应用层。重复的旧 `sai2_base_abi.hpp` 已退役，通用 Guest 范围校验归入 `recomp_helpers.hpp`。继承的旧侧仍保持冻结。
 - 对应强度：
   - **概念对应**：职责相近，但类型、位宽、线程模型或调用约定可能不同。
   - **职责拆分/扩展**：旧侧一个文件或命名空间，在新侧重构成多个模块。
@@ -36,8 +37,8 @@
 
 | 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 对应关系与边界 |
 |---|---|---|---|
-| Win32 导入注册与分派 | `runtime/imports.h/.cpp`：`namespace imports`、`HostFn=void(*)(CPU*)`、`Entry`、`registerFn`、`registerData`、`bind`、`addDynamic`、`lookup` | `runtime/include/module_manager.hpp`：`register_hle_module`、`register_hle_export`、`lookup_hle_stub_va`、`try_dispatch_hle`、`get_proc_address`；`runtime/src/os/sai2_win32_iat_hle.cpp` 的 `reg(...)` 表与 `k32_*` / `u32_*` | **职责扩展**。旧侧偏 RA3 的 IAT/动态 stub 绑定；新侧同时保留静态 Win32 IAT、DLL 转发与模块解析，64位 thunk 不再使用 `CPU*` 签名。 |
-| Kernel32/OS API HLE | `runtime/kernel32.cpp`、`runtime/misc.cpp`（以及按需的 `dsound.cpp`、`ws2.cpp`） | `runtime/include/ntdll_kernel_hle.hpp`、`runtime/src/os/ntdll_kernel_hle.cpp`、`runtime/src/os/sai2_win32_iat_hle.cpp` | **职责拆分**。旧侧是 RA3 所需子集和游戏特判；新侧分为 ntdll/内核对象/文件/注册表/同步等通用设施及 SAI2 专用导入层。具体 API 应逐个查注册表，不能靠文件名一一映射。 |
+| Win32 导入注册与分派 | `runtime/imports.h/.cpp`：`namespace imports`、`HostFn=void(*)(CPU*)`、`Entry`、`registerFn`、`registerData`、`bind`、`addDynamic`、`lookup` | `runtime/include/module_manager.hpp`：`register_hle_module`、`register_hle_export`、`lookup_hle_stub_va`、`try_dispatch_hle`、`get_proc_address`；`apps/sai2/sai2_win32_iat_hle.cpp` 的 `reg(...)` 表与 `k32_*` / `u32_*` | **职责扩展**。旧侧偏 RA3 的 IAT/动态 stub 绑定；新侧同时保留静态 Win32 IAT、DLL 转发与模块解析，64位 thunk 不再使用 `CPU*` 签名。 |
+| Kernel32/OS API HLE | `runtime/kernel32.cpp`、`runtime/misc.cpp`（以及按需的 `dsound.cpp`、`ws2.cpp`） | `runtime/include/ntdll_kernel_hle.hpp`、`runtime/src/os/ntdll_kernel_hle.cpp`、`apps/sai2/sai2_win32_iat_hle.cpp` | **职责拆分**。旧侧是 RA3 所需子集和游戏特判；新侧分为 ntdll/内核对象/文件/注册表/同步等通用设施及 SAI2 专用导入层。具体 API 应逐个查注册表，不能靠文件名一一映射。 |
 | TEB、LastError、线程标识 | `runtime/cpu.h`：`CPU::fsbase`；`runtime/kernel32.cpp` 的 `lastErrorAddr()`、`setLastError`、`getLastError`，经游戏共享 TEB 读写；`imports.cpp` 的 `thread_local Entry* current` | `CPUContext::gs_base`；`t_current_ctx`、`current_guest_tid`（`abi_thunks.cpp`/`guest_thread.cpp`）；`ntdll_kernel_hle.cpp` 的 `t_last_error`、`hle_GetLastError/setLastError` | **职责对应，机制不同**。x86 的 FS/TEB 改为 x64 的 GS/TEB 偏移；LastError 由同一线程本地状态同步到 Guest TEB，不能再依赖旧 `CPU::fsbase` 字段名。 |
 | Guest 线程/线程退出回调 | 旧 runtime 以宿主线程承载游戏线程，线程细节散在 `kernel32.cpp` 等；没有独立 x64 风格线程抽象 | `runtime/src/os/guest_thread.cpp`：`call_guest_from_host`、`current_guest_tid`、`FlsManager::run_thread_exit_callbacks`；`runtime/include/guest_fls.hpp`、`runtime/include/guest_sync.hpp` | **新侧重组/扩展**。旧侧可类比的是 TEB 与 kernel32 线程 API；新侧明确区分宿主线程与 Guest TID，并支持 FLS 回调等 Win64 语义。 |
 | 临界区/SRW 锁 | 旧侧由 `runtime/kernel32.cpp` 内联/游戏专用同步实现承担，没有同名独立类型 | `runtime/include/guest_sync.hpp`：`RtlCriticalSection64`、`SrwLock64` 及 `hle_enter/leave_critical_section`、`hle_acquire/release_srw_lock_*`；实现在 `guest_thread.cpp` | **概念对应/新侧 WOW 语义扩展**。旧宏和 New Runtime 命名不同是合理的；不要用旧 kernel32 的简化临界区替代新 futex/SRW 实现。 |
@@ -55,7 +56,15 @@
 | Direct3D/GPU API 翻译 | `runtime/d3d9.h`、`runtime/d3d9*.cpp`、`runtime/d3d9_fx*`、`runtime/d3d9_sh*`、`runtime/d3d9_ui*`：`d3d::Obj`、`d3d::makeSurface` 等 RA3 D3D9 对象层 | `runtime/include/d3d11_dxvk_proxy.hpp`、`runtime/src/gfx/d3d11_dxvk_proxy.cpp`、`runtime/include/wgl_angle_proxy.hpp`、`runtime/src/gfx/wgl_angle_proxy.cpp` | **按角色部分对应，非移植关系**。旧侧重 RA3 的 D3D9/D3DX9；新侧分别是 D3D11/DXGI→DXVK/Vulkan 与 WGL→ANGLE/GLES 代理，服务 SAI2 的可选 GPU 路径。不可把 `d3d9.h` 的 `d3d::` 符号搬成新代理名称。 |
 | 文件/对话框/SAF | 旧侧主要 `kernel32.cpp` 的文件枚举/读写与宿主自身存储；无 SAF 租约模型 | `runtime/src/dialog/com_file_dialog.cpp`、`runtime/src/dialog/saf_lease_table.cpp`、`runtime/include/saf_lease_table.hpp`，以及 `ntdll_kernel_hle.cpp` 的 GuestHandleTable/文件映射 | **职责部分重叠、整体扩展**。文件句柄的基础角色类似；SAF/COM 文件对话框是新 Android 宿主专有概念。 |
 
-### 2.4 第三方依赖边界
+### 2.4 SAI2 应用层与 runtime 边界
+
+| 概念 | RA3-Native 旧 runtime | SAI2 x64 runtime | 对应关系与边界 |
+|---|---|---|---|
+| 应用适配与平台服务边界 | 旧侧没有独立应用层；RA3 特化逻辑直接混在旧 runtime 中 | `runtime/include/application_runtime.hpp` 定义通用契约；`apps/sai2/application_runtime.cpp` 实现 Win32 HLE 注册/遥测、profile/LPK 设置与输入策略 | **新侧独有**。通用调用方只依赖契约，SAI2 私有路径不得回到 `runtime/`。 |
+| SAI2 专用 HLE、窗口策略与 PE profile | 旧侧无对应的 SAI2/SFL 层 | `apps/sai2/sai2_win32_iat_hle.{cpp,hpp}`、`sai2_owned_window_policy.hpp`、`overrides.cpp`、`application_runtime.cpp`、`profiles/*.json` | **目标应用层**。Win32 IAT 注册与 SAI2/SFL 窗口策略随 app 保存；JSON 布局按 PE 指纹加载并校验。 |
+| 公共 Win32 HRESULT 词汇 | 旧侧各模块直接写 `0x8007xxxx` 字面量或文件局部常量 | `runtime/include/win32_status.hpp`：signed `recomp::win32::HRESULT`、`E_*`/`S_*` 常量、`hresult_from_win32()`、`hresult_to_guest_rax()` | **共享 runtime 词汇**。活动 HLE 使用统一类型；D3D/DSound 专属设施码、位标志与 LastError 小整数保持独立。 |
+
+### 2.5 第三方依赖边界
 
 | 依赖位置 | 旧 runtime 对应 | 新 runtime 对应 | 结论 |
 |---|---|---|---|
@@ -75,7 +84,9 @@
 | `runtime/include/user32_queue.hpp`、`src/gui/user32_wm.cpp` | `runtime/misc.cpp`/`input.cpp` 的窗口消息模拟片段 | 旧侧无完整等价；新侧是真正的窗口/队列/AWM HLE。 |
 | `runtime/include/gdi_cpu.hpp`、`src/gui/gdi_skia.cpp`、`font_registry.hpp`、`font_harfbuzz.cpp` | 旧侧无独立 GDI/字体 HLE；只能参考 `runtime/gfx*` 的呈现角色 | 新侧独有，不造旧符号别名。 |
 | `runtime/include/ntdll_kernel_hle.hpp`、`src/os/ntdll_kernel_hle.cpp` | `runtime/kernel32.cpp`、`runtime/misc.cpp`、`ws2.cpp` 等 OS 垫片 | 新侧重构成通用 Win32/ntdll 内核对象与 HLE 层。 |
-| `runtime/src/os/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` 的绑定/分派思想；具体目标 API 无 RA3 对应 | SAI2 专用，命名 `k32_*`/`u32_*` 是有意的分层。 |
+| `apps/sai2/sai2_win32_iat_hle.cpp` | `runtime/imports.cpp` 的绑定/分派思想；具体目标 API 无 RA3 对应 | SAI2 专用，命名 `k32_*`/`u32_*` 是有意的分层。 |
+| `runtime/include/application_runtime.hpp`、`apps/sai2/application_runtime.cpp`、`apps/sai2/overrides.cpp`、`apps/sai2/profiles/*.json` | 旧侧无独立应用层或 PE 指纹 profile | SAI2 专用 HLE、窗口策略、profile/LPK 与输入策略通过通用边界注入；通用 runtime 不 include SAI2 应用头。 |
+| `runtime/include/win32_status.hpp` | 旧侧各模块的局部常量或直接字面量 | 统一 signed HRESULT；Win32 facility 状态由 `hresult_from_win32` 生成，guest RAX 用零扩展 helper。 |
 | `runtime/src/os/guest_thread.cpp`、`include/guest_sync.hpp`、`guest_fls.hpp` | `runtime/kernel32.cpp` 的线程/LS/同步片段、`imports.cpp` 的 `thread_local current` | 新侧显式化 + Win64 扩展；旧侧没有逐函数等价的同名 API。 |
 | `runtime/src/os/guest_seh.cpp`、`include/guest_unwind.hpp`、`crash_reporter.cpp` | `runtime/cpu.h` 的 `GuestLongjmp`（仅局部参照） | 新侧 Win64 EH/SEH 与诊断，新侧独有。 |
 | `runtime/src/input/agdk_stylus_bridge.cpp`、`pointer_hle.hpp`、`wintab_hle.hpp`、`guest_pointer_dispatch.cpp`、`ime_bridge.cpp`、`canvas_gesture.hpp` | `runtime/input.h/.cpp` 的 Android→输入桥接角色 | 输入空间、设备和手势模型已拆分；旧 `onTouch` 不是新 API。 |
