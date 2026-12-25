@@ -101,6 +101,9 @@ struct GdiObject {
     bool guest_dirty = false;
     bool compositor_dirty = false;
     bool has_pixels = false;
+    bool has_client_pixels = false;
+    bool has_nc_pixels = false;
+    bool client_paint_completed = false;
     bool has_full_paint = false;
     int32_t client_left = 0;
     int32_t client_top = 0;
@@ -160,6 +163,8 @@ struct GdiDc {
     // True for GetWindowDC when the window has a non-empty client area:
     // WM_NCPAINT draws frames/scrollbars without publishing an unpainted client.
     bool nonclient_only_dc = false;
+    // Tracks whether a drawing primitive wrote pixels through this DC.
+    bool drew_pixels = false;
 };
 
 // Rectilinear region helpers (normalized, disjoint rectangle lists).

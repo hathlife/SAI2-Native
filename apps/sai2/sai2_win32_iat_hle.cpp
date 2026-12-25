@@ -2493,7 +2493,7 @@ void u32_EnumChildWindows(CPUContext* c) {
     const uint64_t cb = a2(c);
     const uint64_t lp = a3(c);
     if (cb) {
-        const auto kids = recomp::gui::WindowManager::instance().get_child_windows(a1(c));
+        const auto kids = recomp::gui::WindowManager::instance().get_descendant_windows(a1(c));
         for (uint64_t ch : kids) {
             if (call_guest_from_host(cb, ch, lp, 0, 0) == 0) break;
         }

@@ -2506,6 +2506,460 @@ bool test_fullscreen_windowposchanging_and_framechanged() {
     return ok;
 }
 
+bool test_nested_enum_child_swp_noredraw_and_rdw_frame() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& gdi = GdiManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+
+    static std::unordered_map<uint64_t, int> g_nccalc_counts;
+    static std::unordered_map<uint64_t, int> g_ncpaint_counts;
+    static std::unordered_map<uint64_t, int> g_paint_counts;
+    static bool g_draw_in_ncpaint = false;
+    static uint64_t g_hide_on_show_hwnd = 0;
+    g_nccalc_counts.clear();
+    g_ncpaint_counts.clear();
+    g_paint_counts.clear();
+    g_draw_in_ncpaint = false;
+    g_hide_on_show_hwnd = 0;
+
+    const uint64_t proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmShowWindow && wp != 0 && g_hide_on_show_hwnd != 0) {
+                const uint64_t target = g_hide_on_show_hwnd;
+                g_hide_on_show_hwnd = 0;
+                WindowManager::instance().show_window(target, kSwHide);
+                return 0;
+            }
+            if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                ++g_nccalc_counts[hwnd];
+                auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+                params->rgrc[0].left += 2;
+                params->rgrc[0].top += 2;
+                params->rgrc[0].right -= 2;
+                params->rgrc[0].bottom -= 2;
+                return 0;
+            }
+            if (msg == kWmNcPaint) {
+                ++g_ncpaint_counts[hwnd];
+                if (g_draw_in_ncpaint) {
+                    auto& g = GdiManager::instance();
+                    const uint64_t hdc = g.get_window_dc(hwnd);
+                    const uint64_t br = g.create_solid_brush(0x00445566u);
+                    WinRect r{0, 0, 2, 20};
+                    g.fill_rect(hdc, r, br);
+                    g.delete_object(br);
+                    g.release_dc(hwnd, hdc);
+                }
+                return 0;
+            }
+            if (msg == kWmPaint) {
+                ++g_paint_counts[hwnd];
+                WindowManager::instance().validate_rect(hwnd, nullptr);
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"NestedNcSim", proc);
+
+    // 4-level hierarchy simulating main_hwnd -> scroll -> host -> panel -> brush_view
+    // plus a hidden sibling panel with a visible child to verify visibility & ancestor filtering.
+    const uint64_t main_hwnd = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"Main", recomp::win32::kWsOverlappedWindow,
+        0, 0, 800, 600, 0);
+    const uint64_t scroll = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"Scroll", recomp::win32::kWsChild | recomp::win32::kWsVisible,
+        0, 0, 760, 560, main_hwnd);
+    const uint64_t host = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"Host", recomp::win32::kWsChild | recomp::win32::kWsVisible,
+        0, 0, 300, 540, scroll);
+    const uint64_t panel = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"Panel", recomp::win32::kWsChild | recomp::win32::kWsVisible,
+        0, 0, 280, 500, host);
+    const uint64_t brush_view = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"BrushView", recomp::win32::kWsChild | recomp::win32::kWsVisible,
+        0, 0, 260, 480, panel);
+    const uint64_t hidden_panel = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"HiddenPanel", recomp::win32::kWsChild,
+        0, 0, 280, 100, host);
+    const uint64_t hidden_leaf = wm.create_window_ex_w(
+        0, u"NestedNcSim", u"HiddenLeaf", recomp::win32::kWsChild | recomp::win32::kWsVisible,
+        0, 0, 240, 80, hidden_panel);
+
+    bool ok = (main_hwnd != 0 && scroll != 0 && host != 0 &&
+               panel != 0 && brush_view != 0 && hidden_panel != 0 && hidden_leaf != 0);
+    uint32_t sub_fail = 0;
+    auto check_step = [&](int bit, bool cond) {
+        if (!cond) {
+            sub_fail |= (1u << bit);
+            ok = false;
+        }
+    };
+
+    // 1. Direct children vs recursive pre-order descendants (EnumChildWindows semantics),
+    //    including parent == 0 top-level enumeration.
+    const auto direct = wm.get_child_windows(main_hwnd);
+    check_step(0, direct.size() == 1 && direct[0] == scroll);
+
+    const auto descendants = wm.get_descendant_windows(main_hwnd);
+    const std::vector<uint64_t> expected_desc{scroll, host, panel, brush_view, hidden_panel, hidden_leaf};
+    check_step(1, descendants == expected_desc);
+
+    const auto top_levels = wm.get_descendant_windows(0);
+    check_step(2, top_levels.size() == 1 && top_levels[0] == main_hwnd);
+
+    // Snapshot safety: mutating children during iteration must not corrupt the returned list.
+    size_t visited = 0;
+    uint64_t temp_child = 0;
+    for (uint64_t ch : wm.get_descendant_windows(main_hwnd)) {
+        ++visited;
+        if (ch == host) {
+            temp_child = wm.create_window_ex_w(
+                0, u"NestedNcSim", u"Temp", recomp::win32::kWsChild,
+                0, 0, 40, 40, host);
+        }
+    }
+    check_step(3, visited == expected_desc.size() && temp_child != 0);
+    wm.destroy_window(temp_child);
+
+    // 2. ShowWindow hidden -> visible recursively syncs needs_paint & WM_NCPAINT to visible descendants,
+    //    re-snapshots after WM_SHOWWINDOW, and guards hidden ancestors / SWP_SHOWWINDOW parity.
+    g_ncpaint_counts.clear();
+    int wakeup_count = 0;
+    wm.set_present_wakeup_callback([&]() { ++wakeup_count; });
+    wm.show_window(main_hwnd, kSwShow);
+    check_step(4, g_ncpaint_counts[main_hwnd] == 1 &&
+           g_ncpaint_counts[scroll] == 1 &&
+           g_ncpaint_counts[host] == 1 &&
+           g_ncpaint_counts[panel] == 1 &&
+           g_ncpaint_counts[brush_view] == 1 &&
+           g_ncpaint_counts[hidden_panel] == 0 &&
+           g_ncpaint_counts[hidden_leaf] == 0 &&
+           wakeup_count == 1);
+
+    // Hidden ancestor guard: showing hidden_leaf or calling RedrawWindow(RDW_FRAME) on hidden_panel
+    // while hidden_panel is hidden must not emit WM_NCPAINT or wake the compositor.
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    wm.show_window(hidden_leaf, kSwShow);
+    wm.redraw_window(hidden_panel, nullptr, 0x481u);
+    check_step(5, g_ncpaint_counts[hidden_panel] == 0 && g_ncpaint_counts[hidden_leaf] == 0 && wakeup_count == 0);
+
+    // Re-showing a panel hidden during a theme switch (via ShowWindow and via SWP_SHOWWINDOW)
+    // must recursively repaint its visible descendants in one coalesced wakeup.
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    wm.show_window(hidden_panel, kSwShow);
+    check_step(6, g_ncpaint_counts[hidden_panel] == 1 && g_ncpaint_counts[hidden_leaf] == 1 && wakeup_count == 1);
+
+    // If WM_SHOWWINDOW hides a child mid-transition, the re-snapshot must skip that child.
+    wm.show_window(hidden_panel, kSwHide);
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    g_hide_on_show_hwnd = hidden_leaf;
+    wm.show_window(hidden_panel, kSwShow);
+    check_step(7, g_ncpaint_counts[hidden_panel] == 1 && g_ncpaint_counts[hidden_leaf] == 0 && wakeup_count == 1);
+    wm.show_window(hidden_leaf, kSwShow);
+
+    // SWP_SHOWWINDOW hidden -> visible parity with ShowWindow for descendants.
+    wm.show_window(hidden_panel, kSwHide);
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    check_step(8, wm.set_window_pos(hidden_panel, 0, 0, 0, 0, 0x0043u /*SWP_SHOWWINDOW|SWP_NOSIZE|SWP_NOMOVE*/) &&
+           g_ncpaint_counts[hidden_panel] == 1 && g_ncpaint_counts[hidden_leaf] == 1 && wakeup_count == 1);
+    wm.show_window(hidden_panel, kSwHide);
+
+    // Commit client surfaces on panel (container) and brush_view (leaf).
+    for (uint64_t target : {panel, brush_view}) {
+        PaintStruct64 ps{};
+        const uint64_t hdc = gdi.begin_paint(target, &ps);
+        const uint64_t br = gdi.create_solid_brush(0x00112233u);
+        WinRect cr{0, 0, 256, 476};
+        gdi.fill_rect(hdc, cr, br);
+        gdi.delete_object(br);
+        gdi.end_paint(target, &ps);
+    }
+
+    // 3. Standalone WM_NCPAINT via GetWindowDC + draw + ReleaseDC wakes compositor once,
+    //    whereas releasing an untouched or fully-clipped nonclient_only_dc (Rectangle/LineTo) does not wake.
+    wakeup_count = 0;
+    {
+        const uint64_t empty_nc_dc = gdi.get_window_dc(brush_view);
+        gdi.release_dc(brush_view, empty_nc_dc);
+    }
+    check_step(9, wakeup_count == 0);
+    {
+        const uint64_t clipped_nc_dc = gdi.get_window_dc(brush_view);
+        gdi.rectangle(clipped_nc_dc, -40, -40, -10, -10);
+        gdi.move_to_ex(clipped_nc_dc, -30, -30);
+        gdi.line_to(clipped_nc_dc, -5, -5);
+        gdi.release_dc(brush_view, clipped_nc_dc);
+    }
+    check_step(10, wakeup_count == 0);
+    {
+        const uint64_t drawn_nc_dc = gdi.get_window_dc(brush_view);
+        const uint64_t br = gdi.create_solid_brush(0x00778899u);
+        WinRect nr{0, 0, 2, 40};
+        gdi.fill_rect(drawn_nc_dc, nr, br);
+        gdi.delete_object(br);
+        gdi.release_dc(brush_view, drawn_nc_dc);
+    }
+    check_step(11, wakeup_count == 1);
+    {
+        const uint64_t line_nc_dc = gdi.get_window_dc(brush_view);
+        gdi.move_to_ex(line_nc_dc, 0, 0);
+        gdi.line_to(line_nc_dc, 10, 0);
+        gdi.release_dc(brush_view, line_nc_dc);
+    }
+    check_step(12, wakeup_count == 2);
+
+    // 4. EnumChildWindows + SetWindowPos(0x3f = NOSIZE|NOMOVE|NOZORDER|NOREDRAW|NOACTIVATE|FRAMECHANGED):
+    //    WM_NCCALCSIZE reaches Depth 1..4, while SWP_NOREDRAW suppresses premature WM_NCPAINT,
+    //    client needs_paint invalidation, and compositor wakeups.
+    for (uint64_t h : {main_hwnd, scroll, host, panel, brush_view}) {
+        wm.validate_rect(h, nullptr);
+    }
+    g_nccalc_counts.clear();
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    for (uint64_t ch : wm.get_descendant_windows(main_hwnd)) {
+        check_step(13, wm.set_window_pos(ch, 0, 0, 0, 0, 0x3fu));
+    }
+    check_step(13, g_nccalc_counts[scroll] == 1 &&
+           g_nccalc_counts[host] == 1 &&
+           g_nccalc_counts[panel] == 1 &&
+           g_nccalc_counts[brush_view] == 1 &&
+           g_ncpaint_counts[scroll] == 0 &&
+           g_ncpaint_counts[host] == 0 &&
+           g_ncpaint_counts[panel] == 0 &&
+           g_ncpaint_counts[brush_view] == 0 &&
+           wakeup_count == 0);
+    for (uint64_t h : {scroll, host, panel, brush_view}) {
+        WinMsg64 probe{};
+        check_step(14, !wm.fetch_message(&probe, h, kWmPaint, kWmPaint, false, false));
+    }
+
+    // apply_deferred_window_pos also honors SWP_NOREDRAW (0x3f) including client needs_paint.
+    g_nccalc_counts.clear();
+    g_ncpaint_counts.clear();
+    wakeup_count = 0;
+    std::vector<WindowManager::DeferredWindowPosItem> dwp_batch;
+    for (uint64_t ch : {scroll, host, panel, brush_view}) {
+        dwp_batch.push_back(WindowManager::DeferredWindowPosItem{ch, 0, 0, 0, 0, 0x3fu});
+    }
+    check_step(15, wm.apply_deferred_window_pos(dwp_batch) &&
+           g_nccalc_counts[scroll] == 1 &&
+           g_nccalc_counts[host] == 1 &&
+           g_nccalc_counts[panel] == 1 &&
+           g_nccalc_counts[brush_view] == 1 &&
+           g_ncpaint_counts[scroll] == 0 &&
+           g_ncpaint_counts[host] == 0 &&
+           g_ncpaint_counts[panel] == 0 &&
+           g_ncpaint_counts[brush_view] == 0 &&
+           wakeup_count == 0);
+    for (uint64_t h : {scroll, host, panel, brush_view}) {
+        WinMsg64 probe{};
+        check_step(16, !wm.fetch_message(&probe, h, kWmPaint, kWmPaint, false, false));
+    }
+
+    // 5. RedrawWindow(0x481 = RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME):
+    //    WM_NCPAINT reaches main_hwnd and Depth 1..4 visible descendants, skips hidden_panel/hidden_leaf,
+    //    and coalesces into a single compositor wakeup at batch end.
+    g_ncpaint_counts.clear();
+    g_draw_in_ncpaint = true;
+    wakeup_count = 0;
+    check_step(17, wm.redraw_window(main_hwnd, nullptr, 0x481u) &&
+           g_ncpaint_counts[main_hwnd] == 1 &&
+           g_ncpaint_counts[scroll] == 1 &&
+           g_ncpaint_counts[host] == 1 &&
+           g_ncpaint_counts[panel] == 1 &&
+           g_ncpaint_counts[brush_view] == 1 &&
+           g_ncpaint_counts[hidden_panel] == 0 &&
+           g_ncpaint_counts[hidden_leaf] == 0 &&
+           wakeup_count == 1);
+
+    // Combined RDW_FRAME | RDW_UPDATENOW | RDW_INVALIDATE | RDW_ALLCHILDREN (0x581):
+    // runs both NC and client WM_PAINT inside one unified present batch (1 wakeup).
+    g_ncpaint_counts.clear();
+    g_paint_counts.clear();
+    wakeup_count = 0;
+    check_step(18, wm.redraw_window(main_hwnd, nullptr, 0x581u) &&
+           g_ncpaint_counts[brush_view] == 1 && g_paint_counts[brush_view] == 1 &&
+           g_paint_counts[hidden_panel] == 0 && g_paint_counts[hidden_leaf] == 0 &&
+           wakeup_count == 1);
+
+    // 6. Container-window vs leaf-window NC-only commit after resize:
+    //    6a. Container (panel, has child brush_view) forward order: WM_NCPAINT -> 0-draw EndPaint
+    //        commits the surface while keeping has_full_paint == false (even across repeated 0-draw EndPaint).
+    g_draw_in_ncpaint = false;
+    {
+        auto surf_before = gdi.find_committed_window_surface(panel);
+        check_step(19, surf_before != nullptr && wm.move_window(panel, 0, 0, 284, 504, true));
+        const uint64_t nc_dc = gdi.get_window_dc(panel);
+        auto surf_resized = gdi.find_window_surface(panel);
+        check_step(19, surf_resized != nullptr && surf_resized != surf_before);
+        const uint64_t br = gdi.create_solid_brush(0x00223344u);
+        gdi.fill_rect(nc_dc, WinRect{0, 0, 284, 2}, br);
+        gdi.delete_object(br);
+        gdi.release_dc(panel, nc_dc);
+        // Must NOT commit before EndPaint (preserves no-flash invariant).
+        check_step(20, gdi.find_committed_window_surface(panel) == surf_before);
+        // Container WM_PAINT: BeginPaint + EndPaint with 0 client draws.
+        PaintStruct64 ps{};
+        gdi.begin_paint(panel, &ps);
+        gdi.end_paint(panel, &ps);
+        check_step(21, gdi.find_committed_window_surface(panel) == surf_resized &&
+               !surf_resized->has_full_paint && !surf_resized->has_client_pixels);
+        // A second 0-draw EndPaint must still not falsely mark has_full_paint.
+        gdi.begin_paint(panel, &ps);
+        gdi.end_paint(panel, &ps);
+        check_step(22, !surf_resized->has_full_paint);
+        // Subsequent standalone WM_NCPAINT (e.g. 2nd theme change) wakes compositor.
+        wakeup_count = 0;
+        const uint64_t nc_dc2 = gdi.get_window_dc(panel);
+        const uint64_t br2 = gdi.create_solid_brush(0x00556677u);
+        gdi.fill_rect(nc_dc2, WinRect{0, 0, 284, 2}, br2);
+        gdi.delete_object(br2);
+        gdi.release_dc(panel, nc_dc2);
+        check_step(23, wakeup_count == 1);
+
+        // 6b. Container reverse order: 0-draw BeginPaint/EndPaint BEFORE WM_NCPAINT
+        //     must defer promotion until release_dc() sees drawn NC pixels.
+        check_step(24, wm.move_window(panel, 0, 0, 286, 506, true));
+        PaintStruct64 ps_rev{};
+        gdi.begin_paint(panel, &ps_rev);
+        auto surf_rev = gdi.find_window_surface(panel);
+        check_step(24, surf_rev != nullptr && surf_rev != surf_resized);
+        gdi.end_paint(panel, &ps_rev);
+        check_step(24, gdi.find_committed_window_surface(panel) == surf_resized);
+        wakeup_count = 0;
+        const uint64_t nc_dc_rev = gdi.get_window_dc(panel);
+        const uint64_t br_rev = gdi.create_solid_brush(0x00667788u);
+        gdi.fill_rect(nc_dc_rev, WinRect{0, 0, 286, 2}, br_rev);
+        gdi.delete_object(br_rev);
+        gdi.release_dc(panel, nc_dc_rev);
+        check_step(25, gdi.find_committed_window_surface(panel) == surf_rev &&
+               !surf_rev->has_full_paint && wakeup_count == 1);
+
+        // 6c. Leaf window (brush_view, 0 children, non-empty client): 0-draw EndPaint must NOT
+        //     publish an unpainted #F0F0F0 client interior; only real client draws commit it.
+        auto leaf_before = gdi.find_committed_window_surface(brush_view);
+        check_step(26, leaf_before != nullptr && wm.move_window(brush_view, 0, 0, 264, 484, true));
+        const uint64_t leaf_nc = gdi.get_window_dc(brush_view);
+        auto leaf_resized = gdi.find_window_surface(brush_view);
+        check_step(26, leaf_resized != nullptr && leaf_resized != leaf_before);
+        const uint64_t lbr = gdi.create_solid_brush(0x00223344u);
+        gdi.fill_rect(leaf_nc, WinRect{0, 0, 264, 2}, lbr);
+        gdi.release_dc(brush_view, leaf_nc);
+        PaintStruct64 leaf_ps{};
+        gdi.begin_paint(brush_view, &leaf_ps);
+        gdi.end_paint(brush_view, &leaf_ps);
+        check_step(27, gdi.find_committed_window_surface(brush_view) == leaf_before && !leaf_resized->has_pixels);
+        const uint64_t leaf_dc = gdi.begin_paint(brush_view, &leaf_ps);
+        gdi.fill_rect(leaf_dc, WinRect{0, 0, 260, 480}, lbr);
+        gdi.delete_object(lbr);
+        gdi.end_paint(brush_view, &leaf_ps);
+        check_step(28, gdi.find_committed_window_surface(brush_view) == leaf_resized &&
+               leaf_resized->has_client_pixels && leaf_resized->has_full_paint);
+    }
+
+    // 7. Maximized top-level WM_WINDOWPOSCHANGING negative vertical overhang guard
+    //    across 100%, 300%, and 400% high-DPI scales (plus genuine off-screen move preservation).
+    {
+        struct TestWindowPos64 {
+            uint64_t hwnd;
+            uint64_t hwnd_insert_after;
+            int32_t x, y, cx, cy;
+            uint32_t flags;
+            uint32_t reserved;
+        };
+        static int32_t g_test_frame_px = 6;
+        static int32_t g_test_desk_w = 1280;
+        static int32_t g_test_desk_h = 720;
+        static int32_t g_test_propose_y = -6;
+        const uint64_t max_proc = wm.register_native_wndproc(
+            [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+                if (msg == kWmWindowPosChanging && lp != 0) {
+                    auto* pos = reinterpret_cast<TestWindowPos64*>(static_cast<uintptr_t>(lp));
+                    pos->flags &= ~0x0003u;
+                    pos->x = -g_test_frame_px;
+                    pos->y = g_test_propose_y;
+                    pos->cx = g_test_desk_w + g_test_frame_px * 2;
+                    pos->cy = g_test_desk_h + (g_test_propose_y < 0 ? (-g_test_propose_y - 1) : 0);
+                    return 0;
+                }
+                if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                    auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+                    params->rgrc[0].left += g_test_frame_px;
+                    params->rgrc[0].top += g_test_frame_px * 10;
+                    params->rgrc[0].right -= g_test_frame_px;
+                    return 0;
+                }
+                return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+            });
+        wm.register_class_w(u"MaxOverhangSim", max_proc);
+
+        struct DpiCase {
+            uint32_t host_dpi;
+            int32_t desk_w;
+            int32_t desk_h;
+            int32_t frame_px;
+        };
+        const DpiCase cases[] = {
+            {96u, 1280, 720, 6},    // 100% DPI
+            {288u, 2560, 1600, 18}, // 300% DPI (exceeds old 16px cap)
+            {384u, 3840, 2160, 24}, // 400% DPI
+        };
+        for (const auto& dc : cases) {
+            wm.set_desktop_metrics(dc.desk_w, dc.desk_h, 1.0f);
+            set_host_dpi(dc.host_dpi);
+            g_test_frame_px = dc.frame_px;
+            g_test_desk_w = dc.desk_w;
+            g_test_desk_h = dc.desk_h;
+            g_test_propose_y = -dc.frame_px;
+            const uint64_t max_hwnd = wm.create_window_ex_w(
+                0, u"MaxOverhangSim", u"Max",
+                recomp::win32::kWsOverlappedWindow | recomp::win32::kWsVisible,
+                40, 40, 800, 600, 0);
+            wm.show_window(max_hwnd, kSwShowMaximized);
+            WinRect wr{};
+            check_step(29, wm.get_window_rect(max_hwnd, &wr) &&
+                  wr.left == -dc.frame_px && wr.top == 0 &&
+                  wr.right == dc.desk_w + dc.frame_px && wr.bottom == dc.desk_h);
+            check_step(30, wm.set_window_pos(max_hwnd, 0, 0, 0, 0, 0x3fu) &&
+                  wm.get_window_rect(max_hwnd, &wr) &&
+                  wr.left == -dc.frame_px && wr.top == 0 &&
+                  wr.right == dc.desk_w + dc.frame_px && wr.bottom == dc.desk_h);
+            wm.destroy_window(max_hwnd);
+        }
+
+        // Genuine large off-screen negative Y (-200 at 96 DPI) must NOT be misclassified as frame overhang.
+        wm.set_desktop_metrics(1280, 720, 1.0f);
+        set_host_dpi(96u);
+        g_test_frame_px = 6;
+        g_test_desk_w = 1280;
+        g_test_desk_h = 720;
+        g_test_propose_y = -200;
+        const uint64_t offscreen_hwnd = wm.create_window_ex_w(
+            0, u"MaxOverhangSim", u"Offscreen",
+            recomp::win32::kWsOverlappedWindow | recomp::win32::kWsVisible,
+            40, 40, 800, 600, 0);
+        wm.show_window(offscreen_hwnd, kSwShowMaximized);
+        check_step(31, wm.set_window_pos(offscreen_hwnd, 0, 0, 0, 0, 0x3fu));
+        WinRect owr{};
+        check_step(31, wm.get_window_rect(offscreen_hwnd, &owr) && owr.top == -200);
+        wm.destroy_window(offscreen_hwnd);
+    }
+
+    wm.set_present_wakeup_callback(nullptr);
+    wm.destroy_window(main_hwnd);
+    wm.reset_for_tests();
+    std::printf("[NESTED-NC-REDRAW] enum_descendants_swp_noredraw_rdw_frame_show_sync=%s sub_fail=0x%x\n",
+                ok ? "true" : "false", sub_fail);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2527,6 +2981,7 @@ int main() {
     if (!test_queue_coalescing_and_nc_hit_cache()) fail_mask |= (1u << 14);
     if (!test_sfl_host_menu_injection_and_desktop_resize()) fail_mask |= (1u << 15);
     if (!test_fullscreen_windowposchanging_and_framechanged()) fail_mask |= (1u << 16);
+    if (!test_nested_enum_child_swp_noredraw_and_rdw_frame()) fail_mask |= (1u << 17);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

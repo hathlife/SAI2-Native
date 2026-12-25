@@ -8,6 +8,7 @@
 #include "win32_window_styles.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace recomp::gui {
@@ -237,7 +238,7 @@ uint64_t WindowManager::create_window_ex_w(uint32_t ex_style, const char16_t* cl
                                static_cast<int64_t>(hwnd));
         }
     }
-    if ((style & recomp::win32::kWsVisible) != 0 && actual_w > 0 && actual_h > 0) {
+    if (is_window_visible(hwnd) && actual_w > 0 && actual_h > 0) {
         request_nonclient_paint(hwnd, true);
         notify_compositor_unlocked();
     }
@@ -393,7 +394,8 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
                 // edge-to-edge. SFL paints its frame inside GetWindowRect, so
                 // place that saved horizontal inset outside the screen. Child
                 // documents keep filling exactly their parent's client area.
-                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                const int32_t max_frame_px = maximized_frame_overhang_limit_locked(target_w, target_h);
+                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, max_frame_px);
                 if (frame_x > 0) {
                     target_x = -frame_x;
                     target_w += frame_x * 2;
@@ -444,13 +446,8 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
                 z_order_.erase(std::remove(z_order_.begin(), z_order_.end(), hwnd), z_order_.end());
                 z_order_.push_back(hwnd);
             }
-            for (uint64_t ch : it->second->children) {
-                auto cit = windows_.find(ch);
-                if (cit != windows_.end() && cit->second && cit->second->visible) {
-                    cit->second->needs_paint = cit->second->w > 0 && cit->second->h > 0;
-                    cit->second->dirty_rect = WinRect{0, 0, cit->second->w, cit->second->h};
-                }
-            }
+            std::vector<uint64_t> dirty_descendants;
+            collect_visible_descendants_locked(hwnd, /*mark_dirty=*/true, dirty_descendants);
         }
     }
     if (was_visible != now_visible) {
@@ -459,11 +456,21 @@ bool WindowManager::show_window(uint64_t hwnd, int32_t cmd_show) {
     if (relocate) {
         move_window(hwnd, target_x, target_y, target_w, target_h, true);
     }
-    if (now_visible) {
+    if (now_visible && is_window_visible(hwnd)) {
         WinRect outer{};
         if (get_window_rect_local(hwnd, &outer) && outer.right > outer.left && outer.bottom > outer.top) {
+            std::vector<uint64_t> visible_descendants;
+            if (!was_visible) {
+                std::lock_guard<std::mutex> lk(mu_);
+                collect_visible_descendants_locked(hwnd, /*mark_dirty=*/true, visible_descendants);
+            }
+            begin_present_batch();
             request_nonclient_paint(hwnd, true);
+            for (uint64_t ch : visible_descendants) {
+                request_nonclient_paint(ch, false);
+            }
             notify_compositor_unlocked();
+            end_present_batch();
         }
     }
     return was_visible;
@@ -528,10 +535,11 @@ bool WindowManager::is_window_enabled(uint64_t hwnd) const {
 
 bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
     uint32_t owner_tid = 0;
+    bool visible = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
-        if (it == windows_.end() || !it->second) return false;
+        if (it == windows_.end() || !it->second || it->second->destroyed) return false;
         auto& w = *it->second;
         if (w.w <= 0 || w.h <= 0) return true;
         const WinRect add = rect ? *rect : WinRect{0, 0, w.w, w.h};
@@ -560,12 +568,15 @@ bool WindowManager::invalidate_rect(uint64_t hwnd, const WinRect* rect) {
                 add.right > w.client_rect.right || add.bottom > w.client_rect.bottom;
             if (touches_nc_margin) w.nc_hit_dirty = true;
         }
+        visible = is_window_visible_locked(hwnd);
         owner_tid = w.owner_tid;
     }
-    if (owner_tid != 0) {
-        get_or_create_queue(owner_tid)->wake();
+    if (visible) {
+        if (owner_tid != 0) {
+            get_or_create_queue(owner_tid)->wake();
+        }
+        notify_compositor_unlocked();
     }
-    notify_compositor_unlocked();
     return true;
 }
 
@@ -700,7 +711,7 @@ bool WindowManager::get_window_placement(uint64_t hwnd, uint32_t* show_cmd, WinR
     return true;
 }
 
-void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
+void WindowManager::refresh_nonclient_metrics(uint64_t hwnd, bool mark_dirty) {
     WinRect outer{};
     WinRect old_client{};
     if (!get_window_rect(hwnd, &outer) || !get_client_bounds(hwnd, &old_client)) return;
@@ -758,7 +769,7 @@ void WindowManager::refresh_nonclient_metrics(uint64_t hwnd) {
         auto& win = *it->second;
         win.client_rect = client;
         win.nc_hit_dirty = true;
-        if (win.visible && win.w > 0 && win.h > 0) {
+        if (mark_dirty && win.visible && win.w > 0 && win.h > 0) {
             win.needs_paint = true;
             win.dirty_rect = WinRect{0, 0, win.w, win.h};
         }
@@ -997,7 +1008,7 @@ void WindowManager::request_nonclient_paint(uint64_t hwnd, bool activate) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
-        if (it == windows_.end() || !it->second) return;
+        if (it == windows_.end() || !it->second || it->second->destroyed) return;
         if (it->second->w <= 0 || it->second->h <= 0) {
             it->second->nc_hit_map.clear();
             it->second->nc_cols = 0;
@@ -1005,6 +1016,7 @@ void WindowManager::request_nonclient_paint(uint64_t hwnd, bool activate) {
             it->second->nc_hit_dirty = false;
             return;
         }
+        if (!is_window_visible_locked(hwnd)) return;
         dirty = !nc_hit_cache_ready_locked(*it->second);
     }
     if (dirty) rebuild_nonclient_hit_cache(hwnd);
@@ -1031,7 +1043,8 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
             const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
             const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
             if (desk_w > 0 && desk_h > 0) {
-                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                const int32_t max_frame_px = maximized_frame_overhang_limit_locked(desk_w, desk_h);
+                const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, max_frame_px);
                 cl_w = desk_w + frame_x * 2;
                 cl_h = desk_h;
                 x = -frame_x;
@@ -1062,7 +1075,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
         }
     }
     if (size_changed) {
-        refresh_nonclient_metrics(hwnd);
+        refresh_nonclient_metrics(hwnd, repaint);
         bool snap_fullscreen_origin = false;
         int32_t snap_w = 0;
         int32_t snap_h = 0;
@@ -1091,7 +1104,7 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
             }
         }
         if (snap_fullscreen_origin && snap_w > 0 && snap_h > 0) {
-            refresh_nonclient_metrics(hwnd);
+            refresh_nonclient_metrics(hwnd, repaint);
         }
     }
     if (pos_changed && proc != 0) {
@@ -1138,6 +1151,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     constexpr uint32_t kSwpNoSize = 0x0001u;
     constexpr uint32_t kSwpNoMove = 0x0002u;
     constexpr uint32_t kSwpNoZOrder = 0x0004u;
+    constexpr uint32_t kSwpNoRedraw = 0x0008u;
     constexpr uint32_t kSwpFrameChanged = 0x0020u;
     constexpr uint32_t kSwpShowWindow = 0x0040u;
     constexpr uint32_t kSwpHideWindow = 0x0080u;
@@ -1180,7 +1194,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     bool size_changed = false;
     bool pos_changed = false;
     bool vis_changed = false;
-    bool now_vis = false;
+    bool became_vis = false;
     int32_t nx = 0, ny = 0;
     WinRect old_client{};
     {
@@ -1190,6 +1204,24 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         auto& win = *it->second;
         old_client = win.client_rect;
         const bool was_vis = win.visible;
+        const bool is_max_toplevel = win.maximized &&
+            (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0;
+        if (changing_modified && is_max_toplevel) {
+            // Keep maximized top-level vertical bounds aligned with show_window/move_window
+            // (y = 0, h = desk_h). SFL's WM_WINDOWPOSCHANGING on mode 0 proposes a negative
+            // top frame overhang (y = -frame_y, cy = desk_h + frame_y - 1) which shifts the
+            // titlebar text and close button into the top viewport edge.
+            const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
+            const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
+            const int32_t max_overhang = maximized_frame_overhang_limit_locked(
+                desk_w, desk_h, win.client_rect.left);
+            if (desk_h > 0 && (flags & kSwpNoMove) == 0 && y < 0 && y >= -max_overhang) {
+                y = 0;
+                if ((flags & kSwpNoSize) == 0 && cy > desk_h) {
+                    cy = desk_h;
+                }
+            }
+        }
         if ((flags & kSwpNoMove) == 0) {
             pos_changed = (win.x != x || win.y != y);
             win.x = x;
@@ -1198,12 +1230,12 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         if ((flags & kSwpNoSize) == 0) {
             int32_t cl_w = std::max<int32_t>(0, cx);
             int32_t cl_h = std::max<int32_t>(0, cy);
-            if (!changing_modified && win.maximized &&
-                (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
+            if (!changing_modified && is_max_toplevel) {
                 const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
                 const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
                 if (desk_w > 0 && desk_h > 0) {
-                    const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                    const int32_t max_frame_px = maximized_frame_overhang_limit_locked(desk_w, desk_h);
+                    const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, max_frame_px);
                     cl_w = desk_w + frame_x * 2;
                     cl_h = desk_h;
                     if ((flags & kSwpNoMove) == 0) {
@@ -1229,6 +1261,7 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             win.style &= ~recomp::win32::kWsVisible;
         }
         vis_changed = (win.visible != was_vis);
+        became_vis = (!was_vis && win.visible);
         if (!win.maximized && !win.minimized) {
             win.restore_x = win.x;
             win.restore_y = win.y;
@@ -1237,18 +1270,23 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         }
         nx = win.x;
         ny = win.y;
-        now_vis = win.visible;
         proc = win.wndproc_rip;
-        if (win.visible && win.w > 0 && win.h > 0 && (size_changed || (flags & kSwpShowWindow))) {
+        if ((flags & kSwpNoRedraw) == 0 && win.visible && win.w > 0 && win.h > 0 &&
+            (size_changed || (flags & kSwpShowWindow))) {
             win.needs_paint = true;
             win.dirty_rect = WinRect{0, 0, win.w, win.h};
         }
+        if ((flags & kSwpNoRedraw) == 0 && became_vis) {
+            std::vector<uint64_t> dirty_descendants;
+            collect_visible_descendants_locked(hwnd, /*mark_dirty=*/true, dirty_descendants);
+        }
     }
+    const bool suppress_redraw = (flags & kSwpNoRedraw) != 0;
     const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
     bool client_size_changed = false;
     bool client_pos_changed = false;
     if (refresh_frame) {
-        refresh_nonclient_metrics(hwnd);
+        refresh_nonclient_metrics(hwnd, !suppress_redraw);
         WinRect new_client{};
         if (get_client_bounds(hwnd, &new_client)) {
             const int32_t old_cw = std::max<int32_t>(0, old_client.right - old_client.left);
@@ -1293,10 +1331,29 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
             recomp::mem::hle_free(pos);
         }
     }
-    if (now_vis && (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0)) {
-        request_nonclient_paint(hwnd, false);
+    const bool effective_vis = is_window_visible(hwnd);
+    const bool do_nc = !suppress_redraw && effective_vis &&
+                       (refresh_frame || pos_changed || (flags & kSwpShowWindow) != 0);
+    const bool do_notify = !suppress_redraw && notify_compositor && !size_changed &&
+                           (effective_vis || vis_changed);
+    if (do_nc || do_notify) {
+        std::vector<uint64_t> visible_descendants;
+        if (do_nc && became_vis) {
+            std::lock_guard<std::mutex> lk(mu_);
+            collect_visible_descendants_locked(hwnd, /*mark_dirty=*/true, visible_descendants);
+        }
+        begin_present_batch();
+        if (do_nc) {
+            request_nonclient_paint(hwnd, false);
+            for (uint64_t ch : visible_descendants) {
+                request_nonclient_paint(ch, false);
+            }
+        }
+        if (do_notify) {
+            notify_compositor_unlocked();
+        }
+        end_present_batch();
     }
-    if (notify_compositor && !size_changed && (now_vis || vis_changed)) notify_compositor_unlocked();
     return true;
 }
 
@@ -1305,6 +1362,7 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
     constexpr uint32_t kSwpNoSize = 0x0001u;
     constexpr uint32_t kSwpNoMove = 0x0002u;
     constexpr uint32_t kSwpNoZOrder = 0x0004u;
+    constexpr uint32_t kSwpNoRedraw = 0x0008u;
     constexpr uint32_t kSwpFrameChanged = 0x0020u;
     constexpr uint32_t kSwpShowWindow = 0x0040u;
     constexpr uint32_t kSwpHideWindow = 0x0080u;
@@ -1317,7 +1375,9 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
         bool pos_changed = false;
         bool size_changed = false;
         bool vis_changed = false;
+        bool became_vis = false;
         bool now_vis = false;
+        bool suppress_redraw = false;
         bool refresh_frame = false;
         bool send_pos_changed = false;
     };
@@ -1348,7 +1408,8 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
                 int32_t cl_h = std::max<int32_t>(0, item.cy);
                 if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
                     if (desk_w > 0 && desk_h > 0) {
-                        const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, 16);
+                        const int32_t max_frame_px = maximized_frame_overhang_limit_locked(desk_w, desk_h);
+                        const int32_t frame_x = std::clamp<int32_t>(win.client_rect.left, 0, max_frame_px);
                         cl_w = desk_w + frame_x * 2;
                         cl_h = desk_h;
                         if ((item.flags & kSwpNoMove) == 0) {
@@ -1374,6 +1435,7 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
                 win.style &= ~recomp::win32::kWsVisible;
             }
             ae.vis_changed = (win.visible != was_vis);
+            ae.became_vis = (!was_vis && win.visible);
             if (!win.maximized && !win.minimized) {
                 win.restore_x = win.x;
                 win.restore_y = win.y;
@@ -1385,10 +1447,16 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
             ae.cx = win.w;
             ae.cy = win.h;
             ae.now_vis = win.visible;
+            ae.suppress_redraw = (item.flags & kSwpNoRedraw) != 0;
             ae.proc = win.wndproc_rip;
-            if (win.visible && win.w > 0 && win.h > 0 && (ae.size_changed || (item.flags & kSwpShowWindow))) {
+            if (!ae.suppress_redraw && win.visible && win.w > 0 && win.h > 0 &&
+                (ae.size_changed || (item.flags & kSwpShowWindow))) {
                 win.needs_paint = true;
                 win.dirty_rect = WinRect{0, 0, win.w, win.h};
+            }
+            if (!ae.suppress_redraw && ae.became_vis) {
+                std::vector<uint64_t> dirty_descendants;
+                collect_visible_descendants_locked(ae.hwnd, /*mark_dirty=*/true, dirty_descendants);
             }
             ae.refresh_frame = ae.size_changed || ((item.flags & kSwpFrameChanged) != 0);
             ae.send_pos_changed = ae.pos_changed || ae.size_changed || ae.vis_changed ||
@@ -1397,14 +1465,15 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
             ae.out_flags = item.flags;
             if (!ae.pos_changed) ae.out_flags |= kSwpNoMove;
             if (!ae.size_changed) ae.out_flags |= kSwpNoSize;
-            if (!ae.size_changed && (ae.pos_changed || ae.vis_changed) && (ae.now_vis || ae.vis_changed)) {
+            if (!ae.suppress_redraw && !ae.size_changed && (ae.pos_changed || ae.vis_changed) &&
+                (ae.now_vis || ae.vis_changed)) {
                 should_notify = true;
             }
             applied.push_back(ae);
         }
     }
     for (const auto& ae : applied) {
-        if (ae.refresh_frame) refresh_nonclient_metrics(ae.hwnd);
+        if (ae.refresh_frame) refresh_nonclient_metrics(ae.hwnd, !ae.suppress_redraw);
     }
     for (const auto& ae : applied) {
         if (ae.proc != 0 && ae.send_pos_changed) {
@@ -1422,12 +1491,23 @@ bool WindowManager::apply_deferred_window_pos(const std::vector<DeferredWindowPo
             }
         }
     }
+    begin_present_batch();
     for (const auto& ae : applied) {
-        if (ae.now_vis && (ae.refresh_frame || ae.pos_changed || (ae.orig_flags & kSwpShowWindow) != 0)) {
+        if (!ae.suppress_redraw && is_window_visible(ae.hwnd) &&
+            (ae.refresh_frame || ae.pos_changed || (ae.orig_flags & kSwpShowWindow) != 0)) {
+            std::vector<uint64_t> visible_descendants;
+            if (ae.became_vis) {
+                std::lock_guard<std::mutex> lk(mu_);
+                collect_visible_descendants_locked(ae.hwnd, /*mark_dirty=*/true, visible_descendants);
+            }
             request_nonclient_paint(ae.hwnd, false);
+            for (uint64_t ch : visible_descendants) {
+                request_nonclient_paint(ch, false);
+            }
         }
     }
     if (should_notify) notify_compositor_unlocked();
+    end_present_batch();
     return true;
 }
 
@@ -1443,54 +1523,52 @@ bool WindowManager::redraw_window(uint64_t hwnd, const WinRect* rect, uint32_t f
     const bool include_children = (flags & kRdwAllChildren) != 0 && (flags & kRdwNoChildren) == 0;
     const bool do_invalidate = (flags & kRdwInvalidate) != 0 ||
         (flags & (kRdwValidate | kRdwUpdateNow | kRdwEraseNow | kRdwFrame)) == 0;
+    const bool do_frame = (flags & kRdwFrame) != 0;
+    const bool do_update_now = (flags & kRdwUpdateNow) != 0;
+    const bool root_visible = is_window_visible(hwnd);
+    std::vector<uint64_t> visible_descendants;
+    if (root_visible && include_children && (do_invalidate || do_frame)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        collect_visible_descendants_locked(hwnd, /*mark_dirty=*/false, visible_descendants);
+    }
+    begin_present_batch();
     if (do_invalidate) {
         invalidate_rect(hwnd, rect);
-        if (include_children) {
-            std::vector<uint64_t> descendants;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                std::function<void(uint64_t, int)> collect = [&](uint64_t h, int depth) {
-                    if (depth > 32) return;
-                    auto it = windows_.find(h);
-                    if (it == windows_.end() || !it->second || !it->second->visible) return;
-                    for (uint64_t ch : it->second->children) {
-                        descendants.push_back(ch);
-                        collect(ch, depth + 1);
-                    }
-                };
-                collect(hwnd, 0);
-            }
-            for (uint64_t ch : descendants) invalidate_rect(ch, nullptr);
-        }
+        for (uint64_t ch : visible_descendants) invalidate_rect(ch, nullptr);
     } else if ((flags & kRdwValidate) != 0) {
         validate_rect(hwnd, rect);
     }
-    if ((flags & kRdwFrame) != 0) {
-        request_nonclient_paint(hwnd, false);
-    }
-    if ((flags & kRdwUpdateNow) != 0) {
-        std::vector<uint64_t> to_paint;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            std::function<void(uint64_t, int)> collect_dirty = [&](uint64_t h, int depth) {
-                if (depth > 32) return;
-                auto it = windows_.find(h);
-                if (it == windows_.end() || !it->second || !it->second->visible) return;
-                const auto& w = *it->second;
-                if (w.needs_paint && w.w > 0 && w.h > 0) to_paint.push_back(h);
-                if (include_children) {
-                    for (uint64_t ch : w.children) collect_dirty(ch, depth + 1);
-                }
-            };
-            collect_dirty(hwnd, 0);
+    if (root_visible && (do_frame || do_update_now)) {
+        bool painted_any = false;
+        if (do_frame) {
+            request_nonclient_paint(hwnd, false);
+            for (uint64_t ch : visible_descendants) request_nonclient_paint(ch, false);
+            painted_any = true;
         }
-        begin_present_batch();
-        for (uint64_t h : to_paint) {
-            send_message(h, kWmPaint, 0ULL, 0LL);
+        if (do_update_now) {
+            std::vector<uint64_t> to_paint;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                std::function<void(uint64_t, int)> collect_dirty = [&](uint64_t h, int depth) {
+                    if (depth > 64) return;
+                    auto it = windows_.find(h);
+                    if (it == windows_.end() || !it->second || it->second->destroyed || !it->second->visible) return;
+                    const auto& w = *it->second;
+                    if (w.needs_paint && w.w > 0 && w.h > 0) to_paint.push_back(h);
+                    if (include_children) {
+                        for (uint64_t ch : w.children) collect_dirty(ch, depth + 1);
+                    }
+                };
+                collect_dirty(hwnd, 0);
+            }
+            for (uint64_t h : to_paint) {
+                send_message(h, kWmPaint, 0ULL, 0LL);
+            }
+            if (!to_paint.empty()) painted_any = true;
         }
-        if (!to_paint.empty()) notify_compositor_unlocked();
-        end_present_batch();
+        if (painted_any) notify_compositor_unlocked();
     }
+    end_present_batch();
     return true;
 }
 
@@ -1602,12 +1680,11 @@ bool WindowManager::is_child(uint64_t parent, uint64_t child) const {
     return false;
 }
 
-bool WindowManager::is_window_visible(uint64_t hwnd) const {
-    std::lock_guard<std::mutex> lk(mu_);
+bool WindowManager::is_window_visible_locked(uint64_t hwnd) const {
     uint64_t cur = hwnd;
     for (int depth = 0; depth < 64; ++depth) {
         auto it = windows_.find(cur);
-        if (it == windows_.end() || !it->second) return false;
+        if (it == windows_.end() || !it->second || it->second->destroyed) return false;
         if (!it->second->visible) return false;
         if ((it->second->style & recomp::win32::kWsChild) == 0 || it->second->parent_hwnd == 0) {
             return true;
@@ -1615,6 +1692,51 @@ bool WindowManager::is_window_visible(uint64_t hwnd) const {
         cur = it->second->parent_hwnd;
     }
     return true;
+}
+
+void WindowManager::collect_visible_descendants_locked(uint64_t root, bool mark_dirty,
+                                                       std::vector<uint64_t>& out) {
+    std::function<void(uint64_t, int)> walk = [&](uint64_t h, int depth) {
+        if (depth > 64) return;
+        auto wit = windows_.find(h);
+        if (wit == windows_.end() || !wit->second || wit->second->destroyed || !wit->second->visible) return;
+        for (uint64_t ch : wit->second->children) {
+            auto cit = windows_.find(ch);
+            if (cit == windows_.end() || !cit->second || cit->second->destroyed || !cit->second->visible) {
+                continue;
+            }
+            if (cit->second->w > 0 && cit->second->h > 0) {
+                if (mark_dirty) {
+                    cit->second->needs_paint = true;
+                    cit->second->dirty_rect = WinRect{0, 0, cit->second->w, cit->second->h};
+                }
+                out.push_back(ch);
+            }
+            walk(ch, depth + 1);
+        }
+    };
+    walk(root, 0);
+}
+
+int32_t WindowManager::maximized_frame_overhang_limit_locked(int32_t desk_w, int32_t desk_h,
+                                                             int32_t observed_frame_x) const noexcept {
+    // At 96 DPI (100% scale), 16px gives comfortable headroom over Win32/SFL's
+    // 6-8px resize border. Scale linearly with the active DPI/scale factor and
+    // also honor larger observed horizontal frame insets (e.g. manual SAI2 UI
+    // scaling up to 400-500% on high-DPI tablets), capped safely to a small
+    // fraction of desktop dimensions so genuine off-screen moves stay intact.
+    const float host_scale = static_cast<float>(get_host_dpi()) / 96.0f;
+    const float scale = std::max<float>({1.0f, dpi_scale_.load(std::memory_order_relaxed), host_scale});
+    const int32_t dpi_limit = static_cast<int32_t>(std::ceil(16.0f * scale));
+    const int32_t min_dim = (desk_w > 0 && desk_h > 0) ? std::min(desk_w, desk_h) : std::max(desk_w, desk_h);
+    const int32_t geom_cap = (min_dim > 0) ? std::clamp<int32_t>(min_dim / 8, 16, 128) : 128;
+    const int32_t effective = std::max<int32_t>(dpi_limit, std::max<int32_t>(0, observed_frame_x));
+    return std::clamp<int32_t>(effective, 16, geom_cap);
+}
+
+bool WindowManager::is_window_visible(uint64_t hwnd) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_window_visible_locked(hwnd);
 }
 
 void WindowManager::set_host_primary_window(uint64_t hwnd) {
@@ -1666,6 +1788,45 @@ std::vector<uint64_t> WindowManager::get_child_windows(uint64_t parent) const {
     auto it = windows_.find(parent);
     if (it == windows_.end() || !it->second) return {};
     return it->second->children;
+}
+
+bool WindowManager::has_child_windows(uint64_t parent) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = windows_.find(parent);
+    if (it == windows_.end() || !it->second || it->second->destroyed) return false;
+    for (uint64_t ch : it->second->children) {
+        auto cit = windows_.find(ch);
+        if (cit != windows_.end() && cit->second && !cit->second->destroyed) return true;
+    }
+    return false;
+}
+
+std::vector<uint64_t> WindowManager::get_descendant_windows(uint64_t parent) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<uint64_t> out;
+    if (parent == 0) {
+        for (uint64_t h : z_order_) {
+            auto it = windows_.find(h);
+            if (it != windows_.end() && it->second && !it->second->destroyed &&
+                (it->second->style & recomp::win32::kWsChild) == 0) {
+                out.push_back(h);
+            }
+        }
+        return out;
+    }
+    std::function<void(uint64_t, int)> walk = [&](uint64_t h, int depth) {
+        if (depth > 64) return;
+        auto it = windows_.find(h);
+        if (it == windows_.end() || !it->second || it->second->destroyed) return;
+        for (uint64_t ch : it->second->children) {
+            auto cit = windows_.find(ch);
+            if (cit == windows_.end() || !cit->second || cit->second->destroyed) continue;
+            out.push_back(ch);
+            walk(ch, depth + 1);
+        }
+    };
+    walk(parent, 0);
+    return out;
 }
 
 std::vector<uint64_t> WindowManager::get_thread_windows(uint32_t tid) const {
@@ -2370,6 +2531,8 @@ void WindowManager::reset_for_tests() {
     queues_.clear();
     focus_hwnd_.store(0ULL, std::memory_order_release);
     capture_hwnd_.store(0ULL, std::memory_order_release);
+    dpi_scale_.store(1.0f, std::memory_order_relaxed);
+    set_host_dpi(96u);
     present_wakeup_cb_ = nullptr;
     t_present_batch_depth = 0;
     t_paint_batch_active = false;

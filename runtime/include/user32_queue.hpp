@@ -347,7 +347,7 @@ public:
     // SetWindowPos: screen coordinates for top-level windows, parent-client
     // coordinates for WS_CHILD windows.
     bool get_window_rect_local(uint64_t hwnd, WinRect* out_rect) const;
-    void refresh_nonclient_metrics(uint64_t hwnd);
+    void refresh_nonclient_metrics(uint64_t hwnd, bool mark_dirty = true);
     void rebuild_nonclient_hit_cache(uint64_t hwnd);
     // True only when the cached map belongs to the current window/state.
     // A dirty or incomplete cache must not be used to classify touch input.
@@ -391,7 +391,12 @@ public:
     bool set_window_text_w(uint64_t hwnd, const char16_t* text);
     std::u16string get_window_text_w(uint64_t hwnd) const;
     uint64_t get_menu_handle(uint64_t hwnd) const;
+    // Direct children only (order of creation).
     std::vector<uint64_t> get_child_windows(uint64_t parent) const;
+    bool has_child_windows(uint64_t parent) const;
+    // Recursive pre-order descendants (Win32 EnumChildWindows semantics).
+    // When parent == 0, enumerates top-level non-destroyed windows.
+    std::vector<uint64_t> get_descendant_windows(uint64_t parent) const;
     std::vector<uint64_t> get_thread_windows(uint32_t tid) const;
 
     struct VisibleWindowSnap {
@@ -818,6 +823,10 @@ private:
 
     bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi,
                                        bool remove_msg, WinMsg64* out);
+    bool is_window_visible_locked(uint64_t hwnd) const;
+    void collect_visible_descendants_locked(uint64_t root, bool mark_dirty, std::vector<uint64_t>& out);
+    int32_t maximized_frame_overhang_limit_locked(int32_t desk_w, int32_t desk_h,
+                                                  int32_t observed_frame_x = 0) const noexcept;
     void notify_compositor_unlocked();
 
     mutable std::mutex mu_;

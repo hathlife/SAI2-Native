@@ -96,13 +96,14 @@ inline bool contains_pixel(const ClipBox& clip, int32_t x, int32_t y) noexcept {
     return false;
 }
 
-inline void put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2,
+inline bool put_pixel_topdown(GdiObject& bmp, int32_t x, int32_t y, uint32_t bgra, int32_t rop2,
                               const ClipBox& clip) noexcept {
-    if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height || !contains_pixel(clip, x, y)) return;
+    if (x < 0 || y < 0 || x >= bmp.width || y >= bmp.height || !contains_pixel(clip, x, y)) return false;
     uint8_t* base = bmp.topdown_pixels();
-    if (!base) return;
+    if (!base) return false;
     auto* px = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp.stride_bytes)) + x;
     *px = apply_rop2(*px, bgra, rop2);
+    return true;
 }
 
 } // namespace
@@ -346,6 +347,9 @@ std::shared_ptr<GdiObject> GdiManager::get_window_surface(uint64_t hwnd) {
             // back into the mutable Guest DIB creates recursive ghost trails
             // across incremental repaints during live splitter drags.
             fresh->has_pixels = false;
+            fresh->has_client_pixels = false;
+            fresh->has_nc_pixels = false;
+            fresh->client_paint_completed = false;
             fresh->has_full_paint = false;
         }
         // A second allocator may have installed a correctly sized surface
@@ -495,23 +499,67 @@ void GdiManager::reclaim_retired_surfaces_locked() {
 }
 
 bool GdiManager::release_dc(uint64_t hwnd, uint64_t hdc) {
+    bool notify_nc_present = false;
+    uint64_t promote_hwnd = 0;
+    std::shared_ptr<GdiObject> promote_surf;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto dit = dcs_.find(hdc);
-        if (dit != dcs_.end() && dit->second && !dit->second->nonclient_only_dc) {
+        if (dit != dcs_.end() && dit->second) {
             const uint64_t target_hwnd = hwnd != 0 ? hwnd : dit->second->hwnd;
             if (target_hwnd != 0) {
                 auto sit = hwnd_surfaces_.find(target_hwnd);
                 if (sit != hwnd_surfaces_.end()) {
                     auto oit = objs_.find(sit->second);
-                    if (oit != objs_.end() && oit->second && oit->second->has_pixels) {
-                        hwnd_committed_surfaces_[target_hwnd] = oit->second;
+                    if (oit != objs_.end() && oit->second) {
+                        if (!dit->second->nonclient_only_dc) {
+                            if (oit->second->has_pixels) {
+                                hwnd_committed_surfaces_[target_hwnd] = oit->second;
+                            }
+                        } else if (dit->second->drew_pixels) {
+                            // Standalone WM_NCPAINT (focus/activation/RDW_FRAME
+                            // without BeginPaint/EndPaint) updates the already
+                            // committed window surface in place; if EndPaint
+                            // already completed on a container or zero-client
+                            // window, defer promotion check outside mu_.
+                            auto cit = hwnd_committed_surfaces_.find(target_hwnd);
+                            if (oit->second->has_pixels && cit != hwnd_committed_surfaces_.end() && cit->second == oit->second) {
+                                notify_nc_present = true;
+                            } else if (oit->second->has_nc_pixels && oit->second->client_paint_completed) {
+                                promote_hwnd = target_hwnd;
+                                promote_surf = oit->second;
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    return delete_dc(hdc);
+    if (promote_hwnd != 0 && promote_surf) {
+        WinRect client{};
+        const bool has_client = WindowManager::instance().get_client_rect(promote_hwnd, &client);
+        const bool allow_nc_only_commit =
+            WindowManager::instance().has_child_windows(promote_hwnd) || !has_client ||
+            client.right <= client.left || client.bottom <= client.top;
+        if (allow_nc_only_commit) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto sit = hwnd_surfaces_.find(promote_hwnd);
+            if (sit != hwnd_surfaces_.end()) {
+                auto oit = objs_.find(sit->second);
+                if (oit != objs_.end() && oit->second == promote_surf &&
+                    promote_surf->has_nc_pixels && promote_surf->client_paint_completed) {
+                    promote_surf->has_pixels = true;
+                    hwnd_committed_surfaces_[promote_hwnd] = promote_surf;
+                    notify_nc_present = true;
+                }
+            }
+        }
+    }
+    const bool ok = delete_dc(hdc);
+    if (notify_nc_present) {
+        WindowManager::instance().notify_compositor();
+    }
+    return ok;
 }
 
 bool GdiManager::delete_dc(uint64_t hdc) {
@@ -570,16 +618,31 @@ bool GdiManager::end_paint(uint64_t hwnd, const PaintStruct64* ps) {
     const bool covered_full_client = !ps || !has_client ||
         (ps->rcPaint.left <= 0 && ps->rcPaint.top <= 0 &&
          ps->rcPaint.right >= client.right && ps->rcPaint.bottom >= client.bottom);
+    const bool allow_nc_only_commit =
+        WindowManager::instance().has_child_windows(hwnd) || !has_client ||
+        client.right <= client.left || client.bottom <= client.top;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto sit = hwnd_surfaces_.find(hwnd);
         if (sit != hwnd_surfaces_.end()) {
             auto oit = objs_.find(sit->second);
-            if (oit != objs_.end() && oit->second && oit->second->has_pixels) {
-                if (covered_full_client) {
-                    oit->second->has_full_paint = true;
+            if (oit != objs_.end() && oit->second) {
+                oit->second->client_paint_completed = true;
+                if (oit->second->has_client_pixels) {
+                    oit->second->has_pixels = true;
+                    if (covered_full_client) {
+                        oit->second->has_full_paint = true;
+                    }
+                    hwnd_committed_surfaces_[hwnd] = oit->second;
+                } else if (oit->second->has_nc_pixels && allow_nc_only_commit) {
+                    // Container or empty-client windows whose children cover the
+                    // client area commit their NC frame without falsely marking
+                    // has_full_paint, so any later client paint still gets a full
+                    // rcPaint. Leaf windows with unpainted client areas keep the
+                    // prior committed surface until client pixels are written.
+                    oit->second->has_pixels = true;
+                    hwnd_committed_surfaces_[hwnd] = oit->second;
                 }
-                hwnd_committed_surfaces_[hwnd] = oit->second;
             }
         }
     }
@@ -829,8 +892,10 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
     const int32_t x1 = std::min<int32_t>({bmp->width, clip.right, rect.right + ox});
     const int32_t y1 = std::min<int32_t>({bmp->height, clip.bottom, rect.bottom + oy});
     uint8_t* base = bmp->topdown_pixels();
+    bool wrote_any = false;
     if (base && x0 < x1 && y0 < y1) {
         if (!clip.has_region) {
+            wrote_any = true;
             const size_t count = static_cast<size_t>(x1 - x0);
             for (int32_t y = y0; y < y1; ++y) {
                 auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp->stride_bytes));
@@ -843,6 +908,7 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
                 const int32_t rx1 = std::min(x1, r.right);
                 const int32_t ry1 = std::min(y1, r.bottom);
                 if (rx0 >= rx1 || ry0 >= ry1) continue;
+                wrote_any = true;
                 const size_t count = static_cast<size_t>(rx1 - rx0);
                 for (int32_t y = ry0; y < ry1; ++y) {
                     auto* row = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(y) * static_cast<size_t>(bmp->stride_bytes));
@@ -851,7 +917,13 @@ bool GdiManager::fill_rect(uint64_t hdc, const WinRect& rect, uint64_t hbrush) {
             }
         }
     }
-    if (!dit->second->nonclient_only_dc) bmp->has_pixels = true;
+    if (wrote_any) dit->second->drew_pixels = true;
+    if (!dit->second->nonclient_only_dc) {
+        bmp->has_pixels = true;
+        bmp->has_client_pixels = true;
+    } else if (wrote_any) {
+        bmp->has_nc_pixels = true;
+    }
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -872,12 +944,13 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
     const int32_t r = right + st.viewport_org_x;   // Exclusive right edge (B.2.3)
     const int32_t b = bottom + st.viewport_org_y;  // Exclusive bottom edge (B.2.3)
 
+    bool wrote_any = false;
     // Fill interior [l+1, r-1) x [t+1, b-1) if a solid brush is selected
     if (auto bit = objs_.find(st.selected_brush); bit != objs_.end() && bit->second) {
         const uint32_t fill_bgra = colorref_to_bgra(bit->second->colorref);
         for (int32_t y = t + 1; y < b - 1; ++y) {
             for (int32_t x = l + 1; x < r - 1; ++x) {
-                put_pixel_topdown(*bmp, x, y, fill_bgra, st.rop2, clip);
+                wrote_any |= put_pixel_topdown(*bmp, x, y, fill_bgra, st.rop2, clip);
             }
         }
     }
@@ -888,14 +961,22 @@ bool GdiManager::rectangle(uint64_t hdc, int32_t left, int32_t top, int32_t righ
     }
     const uint32_t pen_bgra = colorref_to_bgra(pen_color);
     for (int32_t x = l; x < r; ++x) {
-        put_pixel_topdown(*bmp, x, t, pen_bgra, st.rop2, clip);
-        if (b - 1 > t) put_pixel_topdown(*bmp, x, b - 1, pen_bgra, st.rop2, clip);
+        wrote_any |= put_pixel_topdown(*bmp, x, t, pen_bgra, st.rop2, clip);
+        if (b - 1 > t) wrote_any |= put_pixel_topdown(*bmp, x, b - 1, pen_bgra, st.rop2, clip);
     }
     for (int32_t y = t + 1; y < b - 1; ++y) {
-        put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2, clip);
-        if (r - 1 > l) put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2, clip);
+        wrote_any |= put_pixel_topdown(*bmp, l, y, pen_bgra, st.rop2, clip);
+        if (r - 1 > l) wrote_any |= put_pixel_topdown(*bmp, r - 1, y, pen_bgra, st.rop2, clip);
     }
-    if (!dit->second->nonclient_only_dc) bmp->has_pixels = true;
+    if (wrote_any) {
+        dit->second->drew_pixels = true;
+        if (!dit->second->nonclient_only_dc) {
+            bmp->has_pixels = true;
+            bmp->has_client_pixels = true;
+        } else {
+            bmp->has_nc_pixels = true;
+        }
+    }
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -931,15 +1012,24 @@ bool GdiManager::line_to(uint64_t hdc, int32_t x1, int32_t y1) {
     const int32_t dx = std::abs(ex - x0), sx = (x0 < ex) ? 1 : -1;
     const int32_t dy = -std::abs(ey - y0), sy = (y0 < ey) ? 1 : -1;
     int32_t err = dx + dy;
+    bool wrote_any = false;
     while (x0 != ex || y0 != ey) {
-        put_pixel_topdown(*bmp, x0, y0, bgra, st.rop2, clip);
+        wrote_any |= put_pixel_topdown(*bmp, x0, y0, bgra, st.rop2, clip);
         const int32_t e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
         if (e2 <= dx) { err += dx; y0 += sy; }
     }
     st.cursor_x = x1;
     st.cursor_y = y1;
-    if (!it->second->nonclient_only_dc) bmp->has_pixels = true;
+    if (wrote_any) {
+        it->second->drew_pixels = true;
+        if (!it->second->nonclient_only_dc) {
+            bmp->has_pixels = true;
+            bmp->has_client_pixels = true;
+        } else {
+            bmp->has_nc_pixels = true;
+        }
+    }
     if (!bmp->top_down) bmp->sync_compositor_to_guest();
     return true;
 }
@@ -986,6 +1076,7 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
     const int32_t col1 = std::min<int32_t>(w, max_x - dst_ox);
 
     if (row0 < row1 && col0 < col1) {
+        d_it->second->drew_pixels = true;
         const bool is_fill_rop = (rop == kRopPatCopy || rop == kRopBlackness || rop == kRopWhiteness);
         if (!clip.has_region && is_fill_rop) {
             const uint32_t fill_val = (rop == kRopPatCopy) ? pat_bgra
@@ -1063,7 +1154,12 @@ bool GdiManager::bit_blt(uint64_t dst_hdc, int32_t dx, int32_t dy, int32_t w, in
             }
         }
     }
-    if (!d_it->second->nonclient_only_dc) dst_bmp->has_pixels = true;
+    if (!d_it->second->nonclient_only_dc) {
+        dst_bmp->has_pixels = true;
+        dst_bmp->has_client_pixels = true;
+    } else if (d_it->second->drew_pixels) {
+        dst_bmp->has_nc_pixels = true;
+    }
     if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
     return true;
 }
@@ -1149,7 +1245,13 @@ int32_t GdiManager::set_dibits_to_device(uint64_t dst_hdc, int32_t x_dst, int32_
         }
         ++copied;
     }
-    if (!d_it->second->nonclient_only_dc) dst_bmp->has_pixels = true;
+    if (copied > 0) d_it->second->drew_pixels = true;
+    if (!d_it->second->nonclient_only_dc) {
+        dst_bmp->has_pixels = true;
+        dst_bmp->has_client_pixels = true;
+    } else if (copied > 0) {
+        dst_bmp->has_nc_pixels = true;
+    }
     if (!dst_bmp->top_down) dst_bmp->sync_compositor_to_guest();
     return copied > 0 ? copied : static_cast<int32_t>(scan_lines);
 }
@@ -1456,7 +1558,14 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
                 text_unit += glyph.utf16_units;
             }
         }
-        if (!nonclient_only_dc) bmp->has_pixels = true;
+        if (!nonclient_only_dc) {
+            bmp->has_pixels = true;
+            bmp->has_client_pixels = true;
+        } else {
+            std::lock_guard<std::mutex> lk(mu_);
+            bmp->has_nc_pixels = true;
+            if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) dit->second->drew_pixels = true;
+        }
         if (!bmp->top_down) bmp->sync_compositor_to_guest();
     } else if (bmp && !advances.empty()) {
         if (!bmp->top_down && bmp->guest_dirty) bmp->sync_guest_to_compositor();
@@ -1504,7 +1613,14 @@ bool GdiManager::ext_text_out_w(uint64_t hdc, int32_t x, int32_t y, const char16
             pen_x += ga.advance_px;
             text_unit += ga.codepoint > 0xFFFFu ? 2 : 1;
         }
-        if (!nonclient_only_dc) bmp->has_pixels = true;
+        if (!nonclient_only_dc) {
+            bmp->has_pixels = true;
+            bmp->has_client_pixels = true;
+        } else {
+            std::lock_guard<std::mutex> lk(mu_);
+            bmp->has_nc_pixels = true;
+            if (auto dit = dcs_.find(hdc); dit != dcs_.end() && dit->second) dit->second->drew_pixels = true;
+        }
         if (!bmp->top_down) bmp->sync_compositor_to_guest();
     }
     return true;
