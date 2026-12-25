@@ -542,17 +542,50 @@ struct MenuItemState {
     uint64_t hbmpUnchecked = 0;
     uint64_t dwItemData = 0;
     uint64_t hbmpItem = 0;
+    bool host_injected = false;
 };
 
 struct MenuState {
     bool popup = false;
+    bool host_owned = false;
     uint32_t style = 0;
     uint32_t cyMax = 0;
     uint64_t hbrBack = 0;
     uint32_t context_help_id = 0;
     uint64_t menu_data = 0;
+    uint64_t host_menu_synced_generation = 0;
     std::vector<MenuItemState> items;
 };
+
+struct HostMenuConfigState {
+    std::mutex mu;
+    bool enabled = false;
+    std::vector<recomp::host::HostMenuEntry> entries;
+    std::atomic<uint64_t> generation{1};
+    std::atomic<recomp::host::HostMenuActionCallback> callback{nullptr};
+};
+
+HostMenuConfigState& host_menu_state() {
+    static HostMenuConfigState s;
+    return s;
+}
+
+std::atomic<bool> g_desktop_metrics_resize_pending{false};
+
+std::u16string sanitize_host_menu_label(const std::string& utf8) {
+    const std::u16string raw = recomp::io::utf8_to_utf16(utf8);
+    std::u16string out;
+    out.reserve(raw.size() + 4u);
+    for (char16_t ch : raw) {
+        if (ch == u'&') out.push_back(u'&');
+        out.push_back(ch);
+    }
+    return out;
+}
+
+void sync_sai2_other_host_menu(uint64_t hmenu, bool force_resync);
+bool try_dispatch_host_menu_command(uint32_t msg, uint64_t wparam, int64_t lparam);
+void apply_pending_primary_desktop_resize();
 
 struct User32AuxState {
     std::mutex mu;
@@ -2006,6 +2039,7 @@ static void sfl_sync_primary_caption_controls() {
     const bool restricted =
         !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
     const auto sfl_layout = recomp::apps::get_sai2_sfl_window_info_layout();
+    (void)sfl_layout;
     uint32_t before_os = static_cast<uint32_t>(wm.get_window_long_ptr_w(primary, -16));
     uint32_t virtual_policy = before_os;
     if (restricted) {
@@ -2013,16 +2047,17 @@ static void sfl_sync_primary_caption_controls() {
         // native GWL_STYLE rather than the virtual SFL caption bits. Removing
         // the two action-box style bits here keeps the fullscreen HUD's
         // close-only titlebar invariant even during disabled-state redraws.
+        // Keep WS_MAXIMIZE intact in WININFO+0xc0: SFL's WM_NCCALCSIZE/WM_NCPAINT
+        // gates min/max buttons solely on WS_MINIMIZEBOX|WS_MAXIMIZEBOX, while
+        // SflSetFullScreenMode checks WS_MAXIMIZE in WININFO+0xc0 to decide
+        // whether to reframe via SetWindowPos(0x3f) vs no-op ShowWindow.
         const uint32_t close_only =
             before_os & ~(recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox);
         if (close_only != before_os) {
             wm.set_window_long_ptr_w(primary, -16, static_cast<int64_t>(close_only));
             before_os = close_only;
+            virtual_policy = close_only;
         }
-        // SAI's inactive/disabled titlebar renderer derives the two action
-        // boxes from the placement state even when the caption style bits are
-        // gone. Suppress both for the HUD's modal-disabled owner frame.
-        virtual_policy &= ~sfl_layout.placement_mask;
     }
     // SAI's modal-operation refresh rewrites the owner's virtual frame style.
     // Reinstate the shell policy (the fullscreen HUD exposes only Close) after
@@ -2595,6 +2630,7 @@ void u32_GetMessageW(CPUContext* c) {
     if (!msg) { c->gpr[0] = static_cast<uint64_t>(-1LL); return; }
     recomp::gui::WindowManager::instance().fetch_message(
         msg, a2(c), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)), true, true);
+    apply_pending_primary_desktop_resize();
     if (recomp::wintab::StylusSlotOverride::instance().apply_if_needed()) {
         const auto state = recomp::wintab::StylusSlotOverride::instance().snapshot();
         SAI2_LOGI("StylusSlotOverride supported=%d enabled=%d applied=%d backup=%d bid=%u ref=0x%x slots=[%u/%u,%u/%u,%u/%u]",
@@ -2612,6 +2648,7 @@ void u32_PeekMessageW(CPUContext* c) {
     const bool remove_m = (a5(c) & 1u /*PM_REMOVE*/) != 0;
     const bool got = recomp::gui::WindowManager::instance().fetch_message(
         msg, a2(c), static_cast<uint32_t>(a3(c)), static_cast<uint32_t>(a4(c)), false, remove_m);
+    apply_pending_primary_desktop_resize();
     c->gpr[0] = got ? 1ULL : 0ULL;
     if (got && recomp::wintab::StylusSlotOverride::instance().apply_if_needed()) {
         const auto state = recomp::wintab::StylusSlotOverride::instance().snapshot();
@@ -2637,13 +2674,31 @@ void u32_DispatchMessageW(CPUContext* c) {
 }
 void u32_SendMessageW(CPUContext* c) {
     note_api(1, "user32!SendMessageW");
-    c->gpr[0] = static_cast<uint64_t>(recomp::gui::WindowManager::instance().send_message(
-        a1(c), static_cast<uint32_t>(a2(c)), a3(c), static_cast<int64_t>(a4(c))));
+    const uint64_t hwnd = a1(c);
+    const uint32_t msg = static_cast<uint32_t>(a2(c));
+    const uint64_t wp = a3(c);
+    const int64_t lp = static_cast<int64_t>(a4(c));
+    if (try_dispatch_host_menu_command(msg, wp, lp)) {
+        c->gpr[0] = 0ULL;
+        return;
+    }
+    const int64_t res = recomp::gui::WindowManager::instance().send_message(hwnd, msg, wp, lp);
+    // call_guest_from_host shares t_current_ctx and may clobber volatile R8/R9
+    // during Guest WndProc execution, so use the captured wp rather than a3(c).
+    if (msg == recomp::gui::kWmInitMenuPopup && wp != 0) {
+        sync_sai2_other_host_menu(wp, /*force_resync=*/true);
+    }
+    c->gpr[0] = static_cast<uint64_t>(res);
 }
 void u32_PostMessageW(CPUContext* c) {
     note_api(1, "user32!PostMessageW");
+    const uint32_t msg = static_cast<uint32_t>(a2(c));
+    if (try_dispatch_host_menu_command(msg, a3(c), static_cast<int64_t>(a4(c)))) {
+        c->gpr[0] = 1ULL;
+        return;
+    }
     c->gpr[0] = recomp::gui::WindowManager::instance().post_message_hwnd(
-        a1(c), static_cast<uint32_t>(a2(c)), a3(c), static_cast<int64_t>(a4(c))) ? 1ULL : 0ULL;
+        a1(c), msg, a3(c), static_cast<int64_t>(a4(c))) ? 1ULL : 0ULL;
 }
 void u32_PostThreadMessageW(CPUContext* c) {
     note_api(1, "user32!PostThreadMessageW");
@@ -3226,17 +3281,227 @@ void u32_CreatePopupMenu(CPUContext* c) {
     u32_aux().menus[h] = std::move(menu);
     c->gpr[0] = h;
 }
+// Magic MENUITEMINFOW.hbmpItem sentinel used by SFL's sflMenuWindow to paint
+// its native dark-theme [✓] checkbox column on checkable items.
+constexpr uint64_t kSflMenuCheckboxBitmap = 3ULL;
+
+void prune_host_menu_items_locked(MenuState& menu) {
+    std::vector<uint64_t> stale_submenus;
+    menu.items.erase(
+        std::remove_if(menu.items.begin(), menu.items.end(),
+                       [&](const MenuItemState& item) {
+                           if (!item.host_injected) return false;
+                           if (item.hSubMenu != 0) stale_submenus.push_back(item.hSubMenu);
+                           return true;
+                       }),
+        menu.items.end());
+    for (uint64_t sub : stale_submenus) {
+        auto sit = u32_aux().menus.find(sub);
+        if (sit != u32_aux().menus.end() && sit->second.host_owned) {
+            u32_aux().menus.erase(sit);
+        }
+    }
+}
+
+void sync_sai2_other_host_menu(uint64_t hmenu, bool force_resync) {
+    if (hmenu == 0) return;
+    const auto layout = recomp::apps::get_sai2_sfl_menu_layout();
+    bool enabled = false;
+    std::vector<recomp::host::HostMenuEntry> entries;
+    uint64_t gen = 0;
+    {
+        auto& hs = host_menu_state();
+        std::lock_guard<std::mutex> lk(hs.mu);
+        enabled = hs.enabled;
+        entries = hs.entries;
+        gen = hs.generation.load(std::memory_order_acquire);
+    }
+
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto it = u32_aux().menus.find(hmenu);
+    if (it == u32_aux().menus.end() || it->second.host_owned) return;
+
+    const bool is_other_menu =
+        layout.supported && layout.other_menu_id != 0 &&
+        it->second.menu_data == static_cast<uint64_t>(layout.other_menu_id);
+    if (!is_other_menu) {
+        if (it->second.host_menu_synced_generation != 0) {
+            prune_host_menu_items_locked(it->second);
+            it->second.host_menu_synced_generation = 0;
+        }
+        return;
+    }
+
+    if (!force_resync &&
+        (it->second.host_menu_synced_generation == 0 ||
+         it->second.host_menu_synced_generation == gen)) {
+        return;
+    }
+
+    prune_host_menu_items_locked(it->second);
+    it->second.host_menu_synced_generation = gen;
+    if (!enabled || entries.empty()) return;
+
+    const bool has_native_items = !it->second.items.empty();
+    const bool native_ends_with_sep =
+        has_native_items && ((it->second.items.back().fType & kMftSeparator) != 0);
+
+    // Build appended items and any depth-2 host submenus before appending to
+    // u32_aux().menus.at(hmenu) so unordered_map rehashing on submenu emplace
+    // can never invalidate a MenuState reference.
+    std::vector<MenuItemState> appended;
+    appended.reserve(entries.size() + 3u);
+    auto append_sep_if_needed = [](std::vector<MenuItemState>& list) {
+        if (list.empty()) return;
+        if ((list.back().fType & kMftSeparator) != 0) return;
+        MenuItemState sep{};
+        sep.fType = kMftSeparator;
+        sep.wID = recomp::apps::kSai2HostMenuSeparatorId;
+        sep.host_injected = true;
+        list.push_back(std::move(sep));
+    };
+
+    bool added_any = false;
+    auto ensure_leading_sep = [&]() {
+        if (!added_any && has_native_items && !native_ends_with_sep) {
+            MenuItemState sep{};
+            sep.fType = kMftSeparator;
+            sep.wID = recomp::apps::kSai2HostMenuSeparatorId;
+            sep.host_injected = true;
+            appended.push_back(std::move(sep));
+        }
+        added_any = true;
+    };
+
+    std::unordered_map<std::string, uint64_t> submenu_handles;
+    uint32_t next_submenu_wid = recomp::apps::kSai2HostMenuSubmenuBase;
+
+    for (const auto& entry : entries) {
+        const uint32_t cmd_id = recomp::apps::sai2_host_menu_command_for_action(entry.action_id);
+        if (cmd_id == 0 || entry.label.empty()) continue;
+
+        MenuItemState leaf{};
+        leaf.fType = 0;
+        leaf.fState = (entry.enabled ? 0u : kMfsDisabled) | (entry.checked ? kMfsChecked : 0u);
+        leaf.wID = cmd_id;
+        leaf.text = sanitize_host_menu_label(entry.label);
+        leaf.hbmpItem = entry.checkable ? kSflMenuCheckboxBitmap : 0ULL;
+        leaf.host_injected = true;
+
+        if (entry.submenu_label.empty()) {
+            ensure_leading_sep();
+            if (entry.separator_before) append_sep_if_needed(appended);
+            appended.push_back(std::move(leaf));
+        } else {
+            auto sm_it = submenu_handles.find(entry.submenu_label);
+            uint64_t sub_h = 0;
+            if (sm_it == submenu_handles.end()) {
+                if (next_submenu_wid > recomp::apps::kSai2HostMenuSubmenuMax) continue;
+                ensure_leading_sep();
+                if (entry.separator_before) append_sep_if_needed(appended);
+                sub_h = u32_aux().next_menu;
+                u32_aux().next_menu += 4ULL;
+                MenuState sub{};
+                sub.popup = true;
+                sub.host_owned = true;
+                u32_aux().menus[sub_h] = std::move(sub);
+                submenu_handles[entry.submenu_label] = sub_h;
+
+                MenuItemState parent_item{};
+                parent_item.fType = 0;
+                parent_item.fState = 0;
+                parent_item.wID = next_submenu_wid++;
+                parent_item.hSubMenu = sub_h;
+                parent_item.text = sanitize_host_menu_label(entry.submenu_label);
+                parent_item.host_injected = true;
+                appended.push_back(std::move(parent_item));
+            } else {
+                sub_h = sm_it->second;
+                if (entry.separator_before) {
+                    append_sep_if_needed(u32_aux().menus.at(sub_h).items);
+                }
+            }
+            u32_aux().menus.at(sub_h).items.push_back(std::move(leaf));
+        }
+    }
+
+    auto target_it = u32_aux().menus.find(hmenu);
+    if (target_it != u32_aux().menus.end() && !appended.empty()) {
+        auto& dst = target_it->second.items;
+        dst.insert(dst.end(), std::make_move_iterator(appended.begin()),
+                   std::make_move_iterator(appended.end()));
+    }
+}
+
+bool try_dispatch_host_menu_command(uint32_t msg, uint64_t wparam, int64_t lparam) {
+    if (msg != recomp::gui::kWmCommand || lparam != 0) return false;
+    if ((wparam >> 32) != 0) return false;
+    uint32_t action_id = 0;
+    if (!recomp::apps::sai2_host_menu_action_from_command(
+            static_cast<uint32_t>(wparam), &action_id)) {
+        return false;
+    }
+    const auto cb = host_menu_state().callback.load(std::memory_order_acquire);
+    SAI2_LOGI("HostMenuCommand: wid=0x%x action=%u cb=%d\n",
+              static_cast<uint32_t>(wparam), action_id, cb ? 1 : 0);
+    if (cb) cb(action_id);
+    return true;
+}
+
+void apply_pending_primary_desktop_resize() {
+    if (!g_desktop_metrics_resize_pending.load(std::memory_order_acquire)) return;
+    thread_local bool in_resize = false;
+    if (in_resize) return;
+    const uint64_t primary = tel().primary_hwnd.load(std::memory_order_acquire);
+    if (primary == 0) return;
+    auto& wm = recomp::gui::WindowManager::instance();
+    if (wm.get_window_owner_tid(primary) != current_guest_tid()) return;
+    if (!wm.is_window_visible(primary) ||
+        tel().primary_startup_maximize_pending.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!g_desktop_metrics_resize_pending.exchange(false, std::memory_order_acq_rel)) return;
+
+    const uint32_t style = static_cast<uint32_t>(
+        wm.get_window_long_ptr_w(primary, recomp::gui::kGwlStyle));
+    if ((style & recomp::win32::kWsMinimize) != 0) return;
+    const bool fullscreen_hud =
+        !recomp::host::allows_primary_caption_actions(recomp::host::host_presentation_mode());
+    if ((style & recomp::win32::kWsMaximize) == 0 && !fullscreen_hud) return;
+
+    const int32_t desk_w = wm.get_system_metrics(recomp::gui::kSmCxScreen);
+    const int32_t desk_h = wm.get_system_metrics(recomp::gui::kSmCyScreen);
+    if (desk_w <= 0 || desk_h <= 0) return;
+
+    in_resize = true;
+    SAI2_LOGI("PrimaryDesktopResize: hwnd=0x%llx desktop=%dx%d\n",
+              static_cast<unsigned long long>(primary), desk_w, desk_h);
+    wm.move_window(primary, 0, 0, desk_w, desk_h, /*repaint=*/true);
+    sfl_sync_primary_caption_controls();
+    for (const auto& vis : wm.get_visible_windows_in_z_order()) {
+        wm.invalidate_rect(vis.hwnd, nullptr);
+    }
+    wm.notify_compositor();
+    in_resize = false;
+}
+
 void u32_DestroyMenu(CPUContext* c) {
     note_api(1, "user32!DestroyMenu");
     std::lock_guard<std::mutex> lk(u32_aux().mu);
     const uint64_t h = a1(c);
-    u32_aux().menus.erase(h);
+    auto it = u32_aux().menus.find(h);
+    if (it != u32_aux().menus.end()) {
+        prune_host_menu_items_locked(it->second);
+        u32_aux().menus.erase(it);
+    }
     c->gpr[0] = 1ULL;
 }
 void u32_GetMenuItemCount(CPUContext* c) {
     note_api(1, "user32!GetMenuItemCount");
+    const uint64_t hmenu = a1(c);
+    sync_sai2_other_host_menu(hmenu, /*force_resync=*/false);
     std::lock_guard<std::mutex> lk(u32_aux().mu);
-    auto it = u32_aux().menus.find(a1(c));
+    auto it = u32_aux().menus.find(hmenu);
     c->gpr[0] = (it != u32_aux().menus.end()) ? static_cast<int32_t>(it->second.items.size()) : -1LL;
 }
 
@@ -5435,6 +5700,7 @@ void reset_sai2_win32_telemetry() {
     t.threads_spawned.store(0);
     t.primary_hwnd.store(0);
     t.primary_startup_maximize_pending.store(false);
+    g_desktop_metrics_resize_pending.store(false, std::memory_order_release);
     t.file_browser_hwnd.store(0);
     t.file_browser_default_rect_applied.store(false);
     std::lock_guard<std::mutex> lk(t.mu);
@@ -5446,6 +5712,33 @@ void reset_sai2_win32_telemetry() {
 
 void set_sai2_win32_trace_logging(bool enabled) noexcept {
     tel().trace_log.store(enabled, std::memory_order_relaxed);
+}
+
+bool is_sai2_host_menu_supported() noexcept {
+    const auto layout = recomp::apps::get_sai2_sfl_menu_layout();
+    return layout.supported && layout.other_menu_id != 0;
+}
+
+void configure_sai2_host_menu(bool enabled,
+                              const std::vector<recomp::host::HostMenuEntry>& entries) {
+    auto& hs = host_menu_state();
+    std::lock_guard<std::mutex> lk(hs.mu);
+    hs.enabled = enabled;
+    hs.entries = entries;
+    hs.generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void set_sai2_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept {
+    host_menu_state().callback.store(cb, std::memory_order_release);
+}
+
+void notify_sai2_desktop_metrics_changed() noexcept {
+    g_desktop_metrics_resize_pending.store(true, std::memory_order_release);
+    const uint64_t primary = tel().primary_hwnd.load(std::memory_order_acquire);
+    if (primary != 0) {
+        recomp::gui::WindowManager::instance().post_message_hwnd(
+            primary, recomp::gui::kWmNull, 0ULL, 0LL);
+    }
 }
 
 void set_sai2_boot_trace_file(const std::string& path) {

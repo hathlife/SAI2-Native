@@ -13,16 +13,20 @@
 //            (excluding NUL), DefWindowProcW GCS_RESULTSTR -> WM_CHAR loop, SetCaretPos DPI
 //            scaling, 256B keyboard state, mouse wheel/dblclick, and dual-mode touch routing.
 
+#include "application_runtime.hpp"
 #include "font_registry.hpp"
 #include "draw_text_prefix.hpp"
 #include "gdi_cpu.hpp"
 #include "guest_pointer_dispatch.hpp"
 #include "guest_heap.hpp"
+#include "guest_vma.hpp"
 #include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
+#include "module_manager.hpp"
 #include "sai2_owned_window_policy.hpp"
 #include "sai2_sfl_layout.hpp"
 #include "user32_queue.hpp"
+#include "wintab_hle.hpp"
 #include "win32_input_constants.hpp"
 #include "win32_window_commands.hpp"
 #include "win32_window_styles.hpp"
@@ -35,6 +39,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+extern thread_local recomp::CPUContext* t_current_ctx;
 
 namespace {
 
@@ -2118,6 +2124,388 @@ bool test_queue_coalescing_and_nc_hit_cache() {
     return ok;
 }
 
+bool test_sfl_host_menu_injection_and_desktop_resize() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto& vma = recomp::mem::GuestVmaManager::instance();
+    wm.reset_for_tests();
+    recomp::os::register_application_hle();
+    recomp::os::reset_win32_hle_telemetry();
+    recomp::apps::set_sai2_sfl_menu_layout_for_tests({});
+    recomp::apps::configure_application_host_menu(false, {});
+
+    const uint64_t scratch_va = vma.virtual_alloc(
+        0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+    if (!scratch_va) return false;
+    const uint64_t stack_va = scratch_va + 0x4000ULL;
+    const uint64_t data_va = scratch_va + 0x6000ULL;
+
+    auto call_u32 = [&](const char* sym, uint64_t p1 = 0, uint64_t p2 = 0, uint64_t p3 = 0,
+                        uint64_t p4 = 0, uint64_t p5 = 0, uint64_t p6 = 0, uint64_t p7 = 0,
+                        uint64_t p8 = 0, uint64_t p9 = 0, uint64_t p10 = 0, uint64_t p11 = 0,
+                        uint64_t p12 = 0) -> uint64_t {
+        const uint64_t stub = mm.lookup_hle_stub_va("user32.dll", sym);
+        if (!stub) return 0;
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_va;
+        recomp::mem_w<uint64_t>(stack_va, 0x000000007F00BEE8ULL);
+        ctx.gpr[1] = p1;
+        ctx.gpr[2] = p2;
+        ctx.gpr[8] = p3;
+        ctx.gpr[9] = p4;
+        recomp::mem_w<uint64_t>(stack_va + 0x28ULL, p5);
+        recomp::mem_w<uint64_t>(stack_va + 0x30ULL, p6);
+        recomp::mem_w<uint64_t>(stack_va + 0x38ULL, p7);
+        recomp::mem_w<uint64_t>(stack_va + 0x40ULL, p8);
+        recomp::mem_w<uint64_t>(stack_va + 0x48ULL, p9);
+        recomp::mem_w<uint64_t>(stack_va + 0x50ULL, p10);
+        recomp::mem_w<uint64_t>(stack_va + 0x58ULL, p11);
+        recomp::mem_w<uint64_t>(stack_va + 0x60ULL, p12);
+        mm.try_dispatch_hle(&ctx, stub);
+        return ctx.gpr[0];
+    };
+
+    auto call_u32_with_ctx = [&](const char* sym, uint64_t p1 = 0, uint64_t p2 = 0, uint64_t p3 = 0,
+                                 uint64_t p4 = 0) -> uint64_t {
+        const uint64_t stub = mm.lookup_hle_stub_va("user32.dll", sym);
+        if (!stub) return 0;
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_va;
+        recomp::mem_w<uint64_t>(stack_va, 0x000000007F00BEE8ULL);
+        ctx.gpr[1] = p1;
+        ctx.gpr[2] = p2;
+        ctx.gpr[8] = p3;
+        ctx.gpr[9] = p4;
+        recomp::CPUContext* prev_ctx = t_current_ctx;
+        t_current_ctx = &ctx;
+        mm.try_dispatch_hle(&ctx, stub);
+        t_current_ctx = prev_ctx;
+        return ctx.gpr[0];
+    };
+
+    struct TestMenuInfoW64 {
+        uint32_t cbSize;
+        uint32_t fMask;
+        uint32_t dwStyle;
+        uint32_t cyMax;
+        uint64_t hbrBack;
+        uint32_t dwContextHelpID;
+        uint64_t dwMenuData;
+    };
+    struct TestMenuItemInfoW64 {
+        uint32_t cbSize;
+        uint32_t fMask;
+        uint32_t fType;
+        uint32_t fState;
+        uint32_t wID;
+        uint64_t hSubMenu;
+        uint64_t hbmpChecked;
+        uint64_t hbmpUnchecked;
+        uint64_t dwItemData;
+        uint64_t dwTypeData;
+        uint32_t cch;
+        uint64_t hbmpItem;
+    };
+
+    bool ok = !recomp::apps::is_application_host_menu_supported();
+    recomp::apps::set_sai2_sfl_menu_layout_for_tests(recomp::apps::SflMenuLayout{true, 0x200AAu});
+    ok &= recomp::apps::is_application_host_menu_supported();
+
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+    // Simulate a real Guest WndProc that clobbers volatile Win64 R8/R9 inside
+    // WM_INITMENUPOPUP; u32_SendMessageW must preserve the original wParam HMENU.
+    const uint64_t clobber_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmInitMenuPopup && t_current_ctx) {
+                t_current_ctx->gpr[8] = 0xDEADBEEFCAFEBABEULL;
+                t_current_ctx->gpr[9] = 0x1122334455667788ULL;
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"HostMenuMain", clobber_proc);
+    const uint64_t cls_va = data_va;
+    const uint64_t title_va = data_va + 0x100ULL;
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(cls_va)), u"HostMenuMain", 13 * sizeof(char16_t));
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(title_va)), u"SAI2", 5 * sizeof(char16_t));
+    const uint64_t primary = call_u32(
+        "CreateWindowExW", 0, cls_va, title_va,
+        recomp::win32::kWsOverlappedWindow | recomp::win32::kWsVisible,
+        0, 0, 800, 600, 0, 0, 0, 0);
+    ok &= (primary != 0);
+    call_u32("ShowWindow", primary, recomp::win32::kSwShowMaximized);
+
+    const uint64_t h_other = call_u32("CreatePopupMenu");
+    const uint64_t h_window = call_u32("CreatePopupMenu");
+    ok &= (h_other != 0 && h_window != 0);
+
+    auto set_menu_data = [&](uint64_t hmenu, uint32_t id) {
+        TestMenuInfoW64 mi{};
+        mi.cbSize = sizeof(mi);
+        mi.fMask = 0x00000008u; // MIM_MENUDATA
+        mi.dwMenuData = id;
+        const uint64_t mi_va = data_va + 0x200ULL;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(mi_va)), &mi, sizeof(mi));
+        return call_u32("SetMenuInfo", hmenu, mi_va) != 0;
+    };
+    auto insert_native_item = [&](uint64_t hmenu, uint32_t pos, uint32_t wid, const char16_t* text) {
+        const uint64_t str_va = data_va + 0x300ULL;
+        const size_t len = std::char_traits<char16_t>::length(text);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(str_va)), text, (len + 1u) * sizeof(char16_t));
+        TestMenuItemInfoW64 mii{};
+        mii.cbSize = sizeof(mii);
+        mii.fMask = 0x00000042u | 0x00000100u; // MIIM_STRING | MIIM_ID | MIIM_FTYPE
+        mii.fType = 0;
+        mii.wID = wid;
+        mii.dwTypeData = str_va;
+        const uint64_t mii_va = data_va + 0x400ULL;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(mii_va)), &mii, sizeof(mii));
+        return call_u32("InsertMenuItemW", hmenu, pos, 1, mii_va) != 0;
+    };
+    auto query_item = [&](uint64_t hmenu, uint32_t pos, TestMenuItemInfoW64& out, std::u16string& out_text) {
+        const uint64_t mii_va = data_va + 0x500ULL;
+        const uint64_t txt_va = data_va + 0x600ULL;
+        std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(txt_va)), 0, 256);
+        TestMenuItemInfoW64 mii{};
+        mii.cbSize = sizeof(mii);
+        mii.fMask = 0x000001FFu; // all fields
+        mii.dwTypeData = txt_va;
+        mii.cch = 120;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(mii_va)), &mii, sizeof(mii));
+        if (call_u32("GetMenuItemInfoW", hmenu, pos, 1, mii_va) == 0) return false;
+        std::memcpy(&out, reinterpret_cast<const void*>(static_cast<uintptr_t>(mii_va)), sizeof(out));
+        out_text = reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(txt_va));
+        return true;
+    };
+
+    ok &= set_menu_data(h_other, 0x200AAu);
+    ok &= set_menu_data(h_window, 0x200A9u);
+    ok &= insert_native_item(h_other, 0, 0x201E6u, u"Options...");
+    ok &= insert_native_item(h_other, 1, 0x201E7u, u"System ID...");
+    ok &= insert_native_item(h_window, 0, 0x201AAu, u"FullScreen");
+
+    std::vector<recomp::host::HostMenuEntry> entries;
+    entries.push_back(recomp::host::HostMenuEntry{1u, "Toggle &IME", "", false, false, true, false});
+    entries.push_back(recomp::host::HostMenuEntry{3u, "English", "Language", true, false, true, false});
+    entries.push_back(recomp::host::HostMenuEntry{4u, "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "Language", true, true, true, false});
+    entries.push_back(recomp::host::HostMenuEntry{10u, "Show Top Toolbar", "", true, false, true, true});
+    recomp::apps::configure_application_host_menu(true, entries);
+
+    // Startup menu construction before WM_INITMENUPOPUP stays strictly native.
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_other)) == 2);
+
+    // WM_INITMENUPOPUP injects the host section cleanly into Other, not Window,
+    // even when Guest WndProc clobbers volatile R8/R9 on t_current_ctx.
+    call_u32_with_ctx("SendMessageW", primary, kWmInitMenuPopup, h_other, 0);
+    call_u32_with_ctx("SendMessageW", primary, kWmInitMenuPopup, h_window, 0);
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_window)) == 1);
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_other)) == 7);
+
+    TestMenuItemInfoW64 item{};
+    std::u16string text;
+    ok &= query_item(h_other, 2, item, text) && item.fType == 0x800u &&
+          item.wID == recomp::apps::kSai2HostMenuSeparatorId;
+    ok &= query_item(h_other, 3, item, text) && item.wID == 0x28101u &&
+          text == u"Toggle &&IME" && item.hbmpItem == 0ULL;
+    ok &= query_item(h_other, 4, item, text) && item.hSubMenu != 0 &&
+          text == u"Language" && item.wID == recomp::apps::kSai2HostMenuSubmenuBase;
+    const uint64_t lang_sub = item.hSubMenu;
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", lang_sub)) == 2);
+    ok &= query_item(lang_sub, 0, item, text) && item.wID == 0x28103u &&
+          text == u"English" && item.hbmpItem == 3ULL && (item.fState & 0x8u) == 0u;
+    ok &= query_item(lang_sub, 1, item, text) && item.wID == 0x28104u &&
+          item.hbmpItem == 3ULL && (item.fState & 0x8u) == 0x8u;
+    ok &= query_item(h_other, 5, item, text) && item.fType == 0x800u;
+    ok &= query_item(h_other, 6, item, text) && item.wID == 0x2810Au &&
+          text == u"Show Top Toolbar" && item.hbmpItem == 3ULL && (item.fState & 0x8u) == 0u;
+
+    // Repeated GetMenuItemCount on open menu preserves submenu handle stability.
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_other)) == 7);
+    ok &= query_item(h_other, 4, item, text) && item.hSubMenu == lang_sub;
+
+    // Re-opening via WM_INITMENUPOPUP is idempotent (no duplicate items).
+    call_u32("SendMessageW", primary, kWmInitMenuPopup, h_other, 0);
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_other)) == 7);
+
+    // WM_COMMAND interception: host range invokes callback and is not queued;
+    // native SAI2 command IDs still pass through untouched.
+    static std::vector<uint32_t> g_menu_actions;
+    g_menu_actions.clear();
+    recomp::apps::set_application_host_menu_action_callback(
+        [](uint32_t action_id) { g_menu_actions.push_back(action_id); });
+    ok &= (call_u32("PostMessageW", primary, kWmCommand, 0x28104u, 0) == 1ULL);
+    ok &= (call_u32("SendMessageW", primary, kWmCommand, 0x2810Au, 0) == 0ULL);
+    ok &= (g_menu_actions.size() == 2u && g_menu_actions[0] == 4u && g_menu_actions[1] == 10u);
+
+    WinMsg64 qmsg{};
+    ok &= !wm.fetch_message(&qmsg, primary, kWmCommand, kWmCommand, false, true);
+    ok &= (call_u32("PostMessageW", primary, kWmCommand, 0x201E6u, 0) == 1ULL);
+    ok &= (g_menu_actions.size() == 2u);
+    ok &= wm.fetch_message(&qmsg, primary, kWmCommand, kWmCommand, false, true) &&
+          qmsg.wParam == 0x201E6u;
+
+    // Disabling injection cleanly restores native-only Other menu.
+    recomp::apps::configure_application_host_menu(false, {});
+    call_u32("SendMessageW", primary, kWmInitMenuPopup, h_other, 0);
+    ok &= (static_cast<int32_t>(call_u32("GetMenuItemCount", h_other)) == 2);
+
+    // Live desktop resize: toggling Kotlin chrome updates desktop metrics,
+    // open WinTab contexts, and the maximized primary HWND on the Guest safe point.
+    auto& wt = recomp::wintab::WinTabManager::instance();
+    wt.set_logical_desktop(1280, 720);
+    auto wt_lc = wt.make_default_context(true);
+    const uint64_t hctx = wt.wt_open_w(primary, wm.get_window_owner_tid(primary), &wt_lc, true);
+    ok &= (hctx != 0);
+    wm.set_desktop_metrics(1280, 800, 1.0f);
+    wt.set_logical_desktop(1280, 800);
+    const auto active_wt = wt.active_context();
+    ok &= (active_wt && active_wt->lc.lcOutExtY == -(800 * recomp::wintab::kSubpixelScale) &&
+           active_wt->lc.lcSysExtY == 800);
+    wt.wt_close(hctx);
+    recomp::apps::notify_application_desktop_metrics_changed();
+    const uint64_t msg_va = data_va + 0x900ULL;
+    ok &= (call_u32("GetMessageW", msg_va, 0, 0, 0) == 1ULL);
+    WinRect resized_rect{};
+    ok &= wm.get_window_rect(primary, &resized_rect) &&
+          (resized_rect.bottom - resized_rect.top) == 800;
+
+    call_u32("DestroyMenu", h_other);
+    call_u32("DestroyMenu", h_window);
+    call_u32("DestroyWindow", primary);
+    recomp::apps::set_application_host_menu_action_callback(nullptr);
+    recomp::apps::configure_application_host_menu(false, {});
+    recomp::apps::set_sai2_sfl_menu_layout_for_tests({});
+    recomp::os::reset_win32_hle_telemetry();
+    wm.reset_for_tests();
+    vma.virtual_free(scratch_va, 0, recomp::mem::kMemRelease);
+    std::printf("[SFL-HOST-MENU-RESIZE] injected_submenu_cmd_intercept_live_resize=%s\n",
+                ok ? "true" : "false");
+    return ok;
+}
+
+bool test_fullscreen_windowposchanging_and_framechanged() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    wm.reset_for_tests();
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+
+    static int32_t g_fs_mode = 0; // 0 = normal (frame_x=6, top=80), 1 = no title (0, 44), 2 = pure (0, 0)
+    static int32_t g_fs_size_w = 0;
+    static int32_t g_fs_size_h = 0;
+    static int32_t g_fs_size_calls = 0;
+    static int32_t g_fs_changing_calls = 0;
+    g_fs_mode = 0;
+    g_fs_size_w = 0;
+    g_fs_size_h = 0;
+    g_fs_size_calls = 0;
+    g_fs_changing_calls = 0;
+
+    struct TestWindowPos64 {
+        uint64_t hwnd;
+        uint64_t hwnd_insert_after;
+        int32_t x, y, cx, cy;
+        uint32_t flags;
+        uint32_t reserved;
+    };
+    const uint64_t proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmWindowPosChanging && lp != 0) {
+                ++g_fs_changing_calls;
+                auto* pos = reinterpret_cast<TestWindowPos64*>(static_cast<uintptr_t>(lp));
+                pos->flags &= ~0x0003u; // clear SWP_NOSIZE | SWP_NOMOVE like SFL 0x140243b10
+                if (g_fs_mode != 0) {
+                    pos->x = 0;
+                    pos->y = 0;
+                    pos->cx = 1280;
+                    pos->cy = 720;
+                } else {
+                    pos->x = -6;
+                    pos->y = 0;
+                    pos->cx = 1292;
+                    pos->cy = 720;
+                }
+                return 0;
+            }
+            if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+                if (g_fs_mode == 0) {
+                    params->rgrc[0].left += 6;
+                    params->rgrc[0].top += 80;
+                    params->rgrc[0].right -= 6;
+                } else if (g_fs_mode == 1) {
+                    params->rgrc[0].top += 44;
+                }
+                return 0;
+            }
+            if (msg == kWmSize) {
+                ++g_fs_size_calls;
+                g_fs_size_w = static_cast<int32_t>(static_cast<uint16_t>(lp & 0xFFFF));
+                g_fs_size_h = static_cast<int32_t>(static_cast<uint16_t>((lp >> 16) & 0xFFFF));
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"SflFullscreenSim", proc);
+    const uint64_t hwnd = wm.create_window_ex_w(
+        0, u"SflFullscreenSim", u"Main",
+        recomp::win32::kWsOverlappedWindow | recomp::win32::kWsVisible,
+        40, 40, 800, 600, 0);
+    bool ok = (hwnd != 0);
+    wm.show_window(hwnd, kSwShowMaximized);
+    WinRect wr{};
+    WinRect cb{};
+    ok &= wm.get_window_rect(hwnd, &wr) && wr.left == -6 && wr.right == 1286 && wr.bottom == 720;
+    ok &= wm.get_client_bounds(hwnd, &cb) && cb.left == 6 && cb.top == 80;
+
+    // Mode 0 -> Mode 1 via SetWindowPos(..., 0x3f): WM_WINDOWPOSCHANGING must
+    // snap outer rect to exact monitor (0, 0, 1280, 720), drop titlebar inset,
+    // and deliver WM_SIZE with the larger client height (720 - 44 = 676).
+    g_fs_mode = 1;
+    g_fs_size_calls = 0;
+    ok &= wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x3fu);
+    ok &= (g_fs_changing_calls >= 1);
+    ok &= wm.get_window_rect(hwnd, &wr) && wr.left == 0 && wr.top == 0 &&
+          wr.right == 1280 && wr.bottom == 720;
+    ok &= wm.get_client_bounds(hwnd, &cb) && cb.left == 0 && cb.top == 44;
+    ok &= (g_fs_size_calls >= 1 && g_fs_size_w == 1280 && g_fs_size_h == 676);
+
+    // Mode 1 -> Mode 2 via SetWindowPos(..., 0x3f): outer rect is unchanged
+    // (0, 0, 1280, 720), only client top inset changes 44 -> 0. SWP_FRAMECHANGED
+    // must still trigger WM_SIZE with (1280, 720).
+    g_fs_mode = 2;
+    g_fs_size_calls = 0;
+    ok &= wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x3fu);
+    ok &= wm.get_window_rect(hwnd, &wr) && wr.left == 0 && wr.top == 0 &&
+          wr.right == 1280 && wr.bottom == 720;
+    ok &= wm.get_client_bounds(hwnd, &cb) && cb.left == 0 && cb.top == 0;
+    ok &= (g_fs_size_calls >= 1 && g_fs_size_w == 1280 && g_fs_size_h == 720);
+
+    // Mode 2 -> Mode 0 via SetWindowPos(..., 0x3f): restores border overhang and
+    // titlebar + menubar insets with updated WM_SIZE.
+    g_fs_mode = 0;
+    g_fs_size_calls = 0;
+    ok &= wm.set_window_pos(hwnd, 0, 0, 0, 0, 0x3fu);
+    ok &= wm.get_window_rect(hwnd, &wr) && wr.left == -6 && wr.top == 0 &&
+          wr.right == 1286 && wr.bottom == 720;
+    ok &= wm.get_client_bounds(hwnd, &cb) && cb.left == 6 && cb.top == 80;
+    ok &= (g_fs_size_calls >= 1 && g_fs_size_w == 1280 && g_fs_size_h == 640);
+
+    // SFL virtual style policy preserves WS_MAXIMIZE while stripping min/max
+    // caption boxes for AndroidFullscreenHud.
+    const recomp::apps::SflWindowInfoLayout layout{true, 0xc0u, 0x00030000u, 0x21000000u};
+    const uint32_t next_style = recomp::apps::apply_sai2_sfl_virtual_style_policy(
+        0x14CF0000u, 0x15CF0000u, /*primary=*/true, /*restrict_caption_actions=*/true, layout);
+    ok &= ((next_style & recomp::win32::kWsMaximize) != 0);
+    ok &= ((next_style & (recomp::win32::kWsMinimizeBox | recomp::win32::kWsMaximizeBox)) == 0);
+
+    wm.destroy_window(hwnd);
+    wm.reset_for_tests();
+    std::printf("[FULLSCREEN-POSCHANGING] mode_0_1_2_0_wm_size_and_ws_maximize=%s\n",
+                ok ? "true" : "false");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2137,6 +2525,8 @@ int main() {
     if (!test_gdi_dc_clip_all_primitives()) fail_mask |= (1u << 9);
     if (!wp24::run()) fail_mask |= (1u << 3);
     if (!test_queue_coalescing_and_nc_hit_cache()) fail_mask |= (1u << 14);
+    if (!test_sfl_host_menu_injection_and_desktop_resize()) fail_mask |= (1u << 15);
+    if (!test_fullscreen_windowposchanging_and_framechanged()) fail_mask |= (1u << 16);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

@@ -12,6 +12,16 @@
     <string name="recomp_hud_restart_sai2">SAI2再起動</string>
     <string name="recomp_hud_add_cert">証明書を追加</string>
     <string name="recomp_hud_replace_cert">証明書を変更</string>
+    <string name="recomp_hud_hide_bar">バーを隠す</string>
+    <string name="recomp_menu_ime">ソフトキーボード切替</string>
+    <string name="recomp_menu_language">言語</string>
+    <string name="recomp_menu_diag">ランタイム診断</string>
+    <string name="recomp_menu_show_top_toolbar">トップバーを表示</string>
+    <string name="recomp_restore_toolbar_title">トップバーは非表示です</string>
+    <string name="recomp_restore_toolbar_message">IME、ペン、言語、診断、証明書へアクセスするためトップバーを表示しますか？</string>
+    <string name="recomp_fullscreen_escape_title">全画面モード中</string>
+    <string name="recomp_fullscreen_escape_message">SAI2 のメニューバーが全画面モードで非表示になっています。全画面モードを終了しますか？</string>
+    <string name="recomp_exit_fullscreen_button">全画面モードを終了</string>
     <string name="recomp_diag_title">SAI2-Native ランタイム診断</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_toast_opened">開きました: %1$s</string>

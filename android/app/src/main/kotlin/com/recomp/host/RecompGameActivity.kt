@@ -26,6 +26,7 @@ import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -33,6 +34,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.Spinner
@@ -71,9 +73,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         private set
 
     private var hostSurfaceView: SurfaceView? = null
+    private var topToolbarView: View? = null
+    private var hideBarBtn: Button? = null
+    private var surfaceContainer: FrameLayout? = null
     private var statusTextView: TextView? = null
     private var localeBtn: Button? = null
     private var activeInputConnection: Win32InputConnection? = null
+    private var hostMenuSupported: Boolean = false
+    private var useInjectedMenuMode: Boolean = false
+    private var startupPending: Boolean = false
+    private var cleanExitHandled: Boolean = false
+    private var exitProcessOnDestroy: Boolean = false
+    private var latestRawInsets = DisplaySafeAreaPolicy.RawDisplayInsets()
+    private var restoreToolbarDialog: AlertDialog? = null
+    private val mainUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val presentScheduled = AtomicBoolean(false)
     private val surfaceReady = AtomicBoolean(false)
     @Volatile
@@ -286,9 +299,28 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
                 WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Keep setDecorFitsSystemWindows(false) on API 30..36 when targetSdk < 35
+            // so edge-to-edge layout and rounded-corner / cutout WindowInsets flow consistently.
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        useInjectedMenuMode = HostChromeSettings.load(this).useInjectedMenuMode
         safDialogBridge = SafDialogBridge(this)
         RecompNativeBridge.safFlushHandler = { uri, bytes ->
             safDialogBridge.writeBytesToUri(uri, bytes)
+        }
+        RecompNativeBridge.hostMenuActionHandler = { actionId ->
+            runOnUiThread { handleHostMenuAction(actionId) }
         }
         RecompNativeBridge.hostDialogHandler = { requestId, isSave, defaultName, defaultExt ->
             if (!RecompNativeBridge.loaded) {
@@ -349,6 +381,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     // even when extractNativeLibs=false (default on AGP/API 29+).
                     sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, "librecomp_sai2.so")
                     Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
+                    hostMenuSupported = RecompNativeBridge.nativeIsHostMenuSupported()
+                    startupPending = sai2LoadedSummary.startsWith("sai2=LOADED") ||
+                        sai2LoadedSummary.startsWith("sai2=ALREADY_LOADED")
                     lastSoftKeyboardRequestGeneration =
                         RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
                 } else {
@@ -374,7 +409,13 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 if (RecompNativeBridge.loaded) {
                     RecompNativeBridge.nativeSetLocale(localeController.resolveEffectiveLocale(nextChoice).tag)
                 }
-                recreate()
+                if (sai2Booted) {
+                    relaunchSai2InFreshProcess(
+                        hudContext.getString(R.string.recomp_hud_restart_sai2),
+                    )
+                } else {
+                    recreate()
+                }
             }
         }
 
@@ -458,9 +499,22 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             applyEdgeGestureExclusion(v)
         }
         hostSurfaceView = sv
-        root.addView(buildTopToolbar())
+        val topBar = buildTopToolbar()
+        topToolbarView = topBar
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#FF1B1E24"))
+            addView(
+                sv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+        surfaceContainer = container
+        root.addView(topBar)
         root.addView(
-            sv,
+            container,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -469,6 +523,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         )
         root.addView(buildBottomStatusStrip())
         setContentView(root)
+        val activeDisplay = currentDisplay()
+        latestRawInsets = DisplaySafeAreaPolicy.extractFromWindowInsets(
+            window.decorView.rootWindowInsets,
+            activeDisplay,
+        )
+        window.decorView.setOnApplyWindowInsetsListener { v, insets ->
+            latestRawInsets = DisplaySafeAreaPolicy.extractFromWindowInsets(insets, currentDisplay())
+            applyChromeAndSafeAreaInsets()
+            v.onApplyWindowInsets(insets)
+        }
+        applyImmersiveSystemBars()
+        syncNativeHostMenu()
+        applyChromeAndSafeAreaInsets()
+        window.decorView.requestApplyInsets()
         sv.requestFocus()
         refreshStatusStrip()
 
@@ -479,6 +547,45 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         // it immediately after the presentation surface has been attached;
         // no intent extra is required to reach the real application.
         root.postDelayed({ triggerRealSai2Boot() }, 100L)
+    }
+
+    private fun currentDisplay(): android.view.Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            this.display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyImmersiveSystemBars()
+            latestRawInsets = DisplaySafeAreaPolicy.extractFromWindowInsets(
+                window.decorView.rootWindowInsets,
+                currentDisplay(),
+            )
+            applyChromeAndSafeAreaInsets()
+        }
+    }
+
+    private fun applyImmersiveSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        }
     }
 
     private fun ensureWindowsSandboxDirs(cRoot: File) {
@@ -614,10 +721,19 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun triggerRealSai2Boot() {
-        if (!RecompNativeBridge.loaded || !machineIdentityReady) return
+        if (!RecompNativeBridge.loaded || !machineIdentityReady) {
+            startupPending = false
+            applyChromeAndSafeAreaInsets()
+            return
+        }
         val crashLog = File(filesDir, "sai2_boot_crash.log").absolutePath
         val res = RecompNativeBridge.nativeLaunchRealSai2Entry(crashLog)
         Log.i(TAG, "Real SAI2 Boot: $res")
+        if (res == "sai2=NOT_LOADED") {
+            startupPending = false
+            applyChromeAndSafeAreaInsets()
+            return
+        }
         if (res.startsWith("sai2=EXITED") || res.startsWith("sai2=RETURNED") ||
             res.startsWith("sai2=UNCAUGHT") || res.startsWith("sai2=STD_EX") || res.startsWith("sai2=UNKNOWN")
         ) {
@@ -626,12 +742,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             return
         }
         sai2Booted = true
+        startupPending = false
         updateBootSai2Button()
-        Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
-        refreshStatusStrip()
+        syncNativeHostMenu()
+        applyChromeAndSafeAreaInsets()
+        if (topToolbarView?.visibility == View.VISIBLE) {
+            Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
+            refreshStatusStrip()
+        }
     }
 
     private fun relaunchSai2InFreshProcess(message: String) {
+        if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeFlushSafLeases()
+        }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
         // Compressed guest globals and the native SAI boot state are single-shot
         // per process. Start a fresh Activity before retiring this process so
@@ -677,16 +801,52 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val sv = hostSurfaceView ?: return
         sv.postDelayed({
             if (!isFinishing && !isDestroyed) {
+                var state = 0
                 if (RecompNativeBridge.loaded) {
-                    val state = RecompNativeBridge.nativeGetSai2LifecycleState()
+                    state = RecompNativeBridge.nativeGetSai2LifecycleState()
+                    if (state != 0) startupPending = false
                     sai2Booted = state == 1 || state == 3
                 }
+                if (HostChromeSettings.shouldExitToLauncherOnCleanExit(
+                        useInjectedMenuMode = useInjectedMenuMode,
+                        hostMenuSupported = hostMenuSupported,
+                        lifecycleState = state,
+                        localeSwitchInProgress =
+                            localeController.restartState != LocaleShellController.RestartState.IDLE,
+                        cleanExitHandled = cleanExitHandled,
+                    )
+                ) {
+                    handleInjectedModeCleanExit()
+                    return@postDelayed
+                }
+                applyChromeAndSafeAreaInsets()
                 updateBootSai2Button()
                 requestPresentFrame()
-                refreshStatusStrip()
+                if (statusTextView?.visibility == View.VISIBLE) {
+                    refreshStatusStrip()
+                }
                 scheduleBootTelemetryPoll()
             }
         }, 500L)
+    }
+
+    private fun handleInjectedModeCleanExit() {
+        cleanExitHandled = true
+        lifecycleStopping = true
+        Log.i(TAG, "CleanExitToLauncher: flushing SAF leases and closing (isTaskRoot=$isTaskRoot)")
+        if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeFlushSafLeases()
+        }
+        val rootTask = isTaskRoot
+        exitProcessOnDestroy = rootTask
+        if (rootTask) {
+            finishAndRemoveTask()
+            // Safety net in case Android defers onDestroy while backgrounded;
+            // ensures single-shot static PE globals never leak into next launch.
+            mainUiHandler.postDelayed({ Runtime.getRuntime().exit(0) }, 400L)
+        } else {
+            finish()
+        }
     }
 
     private fun hasExternalHardwareKeyboard(): Boolean {
@@ -896,37 +1056,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         row.addView(bootBtn)
 
         val certBtn = makeHudButton("", "#0E7490") {
-            // SAI scans <SAI install dir>\*.slc. This is the app's private
-            // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
-            // recompiled librecomp_sai2.so Guest image.
-            val replacing = hasInstalledCertificate()
-            safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
-                val message = if (certFile != null) {
-                    updateCertificateButtonLabel()
-                    hudContext.getString(
-                        if (replacing) R.string.recomp_toast_cert_replaced else R.string.recomp_toast_cert_added,
-                        certFile.name,
-                    )
-                } else {
-                    val reason = when (error) {
-                        SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
-                        SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
-                        SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
-                        SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
-                        SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
-                        else -> R.string.recomp_cert_err_storage
-                    }
-                    hudContext.getString(
-                        if (replacing) R.string.recomp_toast_cert_replace_failed else R.string.recomp_toast_cert_failed,
-                        hudContext.getString(reason),
-                    )
-                }
-                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            }
+            launchCertificateImport()
         }
         certificateButton = certBtn
         updateCertificateButtonLabel()
         row.addView(certBtn)
+
+        val hideBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_hide_bar), "#374151") {
+            setInjectedMenuMode(true)
+        }
+        hideBarBtn = hideBtn
+        row.addView(hideBtn)
 
         val scroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -939,6 +1079,294 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+    }
+
+    private fun launchCertificateImport() {
+        // SAI scans <SAI install dir>\*.slc. This is the app's private
+        // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
+        // recompiled librecomp_sai2.so Guest image.
+        val replacing = hasInstalledCertificate()
+        safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
+            val message = if (certFile != null) {
+                updateCertificateButtonLabel()
+                syncNativeHostMenu()
+                hudContext.getString(
+                    if (replacing) R.string.recomp_toast_cert_replaced else R.string.recomp_toast_cert_added,
+                    certFile.name,
+                )
+            } else {
+                val reason = when (error) {
+                    SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
+                    SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
+                    SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
+                    SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
+                    SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
+                    else -> R.string.recomp_cert_err_storage
+                }
+                hudContext.getString(
+                    if (replacing) R.string.recomp_toast_cert_replace_failed else R.string.recomp_toast_cert_failed,
+                    hudContext.getString(reason),
+                )
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun setInjectedMenuMode(enabled: Boolean) {
+        if (enabled && !hostMenuSupported) return
+        useInjectedMenuMode = enabled
+        HostChromeSettings.save(this, HostChromeSettings.Config(useInjectedMenuMode = enabled))
+        syncNativeHostMenu()
+        applyChromeAndSafeAreaInsets()
+        if (!enabled) {
+            refreshStatusStrip()
+        }
+    }
+
+    private fun localeActionIdFor(choice: LocaleShellController.LocaleChoice): Int = when (choice) {
+        LocaleShellController.LocaleChoice.EN -> HostChromeSettings.ACTION_LOCALE_EN
+        LocaleShellController.LocaleChoice.JA -> HostChromeSettings.ACTION_LOCALE_JA
+        LocaleShellController.LocaleChoice.ZH_CN -> HostChromeSettings.ACTION_LOCALE_ZH_CN
+        LocaleShellController.LocaleChoice.ZH_TW -> HostChromeSettings.ACTION_LOCALE_ZH_TW
+        LocaleShellController.LocaleChoice.SYSTEM -> HostChromeSettings.ACTION_LOCALE_EN
+    }
+
+    private fun syncNativeHostMenu() {
+        if (!RecompNativeBridge.loaded || !hostMenuSupported) return
+        if (!useInjectedMenuMode) {
+            RecompNativeBridge.nativeConfigureHostMenu(
+                false,
+                IntArray(0),
+                emptyArray(),
+                emptyArray(),
+                BooleanArray(0),
+                BooleanArray(0),
+                BooleanArray(0),
+                BooleanArray(0),
+            )
+            return
+        }
+
+        data class MenuSpec(
+            val actionId: Int,
+            val label: String,
+            val submenuLabel: String = "",
+            val checkable: Boolean = false,
+            val checked: Boolean = false,
+            val enabled: Boolean = true,
+            val separatorBefore: Boolean = false,
+        )
+
+        val entries = ArrayList<MenuSpec>()
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_TOGGLE_IME,
+                label = hudContext.getString(R.string.recomp_menu_ime),
+            ),
+        )
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_STYLUS_MAPPING,
+                label = hudContext.getString(R.string.recomp_stylus_title),
+            ),
+        )
+        val langSubmenu = hudContext.getString(R.string.recomp_menu_language)
+        val activeLocale = localeController.resolveEffectiveLocale()
+        for (choice in localeController.availableLocales()) {
+            entries.add(
+                MenuSpec(
+                    actionId = localeActionIdFor(choice),
+                    label = localeController.nativeDisplayName(choice),
+                    submenuLabel = langSubmenu,
+                    checkable = true,
+                    checked = (choice == activeLocale),
+                ),
+            )
+        }
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_DIAGNOSTICS,
+                label = hudContext.getString(R.string.recomp_menu_diag),
+            ),
+        )
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_CERTIFICATE,
+                label = hudContext.getString(
+                    if (hasInstalledCertificate()) {
+                        R.string.recomp_hud_replace_cert
+                    } else {
+                        R.string.recomp_hud_add_cert
+                    },
+                ),
+            ),
+        )
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_RESTART_SAI2,
+                label = hudContext.getString(R.string.recomp_hud_restart_sai2),
+            ),
+        )
+        entries.add(
+            MenuSpec(
+                actionId = HostChromeSettings.ACTION_TOGGLE_TOP_TOOLBAR,
+                label = hudContext.getString(R.string.recomp_menu_show_top_toolbar),
+                checkable = true,
+                checked = !useInjectedMenuMode,
+                separatorBefore = true,
+            ),
+        )
+
+        val n = entries.size
+        RecompNativeBridge.nativeConfigureHostMenu(
+            true,
+            IntArray(n) { entries[it].actionId },
+            Array(n) { entries[it].label },
+            Array(n) { entries[it].submenuLabel },
+            BooleanArray(n) { entries[it].checkable },
+            BooleanArray(n) { entries[it].checked },
+            BooleanArray(n) { entries[it].enabled },
+            BooleanArray(n) { entries[it].separatorBefore },
+        )
+    }
+
+    private fun applyChromeAndSafeAreaInsets() {
+        val lifecycle = if (RecompNativeBridge.loaded) {
+            RecompNativeBridge.nativeGetSai2LifecycleState()
+        } else {
+            0
+        }
+        val showChrome = HostChromeSettings.shouldShowChrome(
+            useInjectedMenuMode = useInjectedMenuMode,
+            hostMenuSupported = hostMenuSupported,
+            machineIdentityReady = machineIdentityReady,
+            lifecycleState = lifecycle,
+            startupPending = startupPending,
+        )
+        val targetVis = if (showChrome) View.VISIBLE else View.GONE
+        topToolbarView?.let { if (it.visibility != targetVis) it.visibility = targetVis }
+        statusTextView?.let { if (it.visibility != targetVis) it.visibility = targetVis }
+        hideBarBtn?.let { btn ->
+            val btnVis = if (hostMenuSupported) View.VISIBLE else View.GONE
+            if (btn.visibility != btnVis) btn.visibility = btnVis
+            btn.isEnabled = hostMenuSupported
+        }
+
+        val pad = DisplaySafeAreaPolicy.compute(
+            raw = latestRawInsets,
+            topBarVisible = showChrome,
+            bottomBarVisible = showChrome,
+        )
+        topToolbarView?.let { v ->
+            if (v.paddingLeft != pad.topBarLeft || v.paddingTop != pad.topBarTop ||
+                v.paddingRight != pad.topBarRight || v.paddingBottom != 0
+            ) {
+                v.setPadding(pad.topBarLeft, pad.topBarTop, pad.topBarRight, 0)
+            }
+        }
+        statusTextView?.let { v ->
+            val l = dp(12) + pad.bottomBarLeft
+            val t = dp(5)
+            val r = dp(12) + pad.bottomBarRight
+            val b = dp(5) + pad.bottomBarBottom
+            if (v.paddingLeft != l || v.paddingTop != t || v.paddingRight != r || v.paddingBottom != b) {
+                v.setPadding(l, t, r, b)
+            }
+        }
+        surfaceContainer?.let { v ->
+            if (v.paddingLeft != pad.surfaceLeft || v.paddingTop != pad.surfaceTop ||
+                v.paddingRight != pad.surfaceRight || v.paddingBottom != pad.surfaceBottom
+            ) {
+                Log.i(
+                    TAG,
+                    "SafeAreaInsets: showChrome=$showChrome raw=$latestRawInsets " +
+                        "surfacePad=(${pad.surfaceLeft},${pad.surfaceTop},${pad.surfaceRight},${pad.surfaceBottom})",
+                )
+                v.setPadding(pad.surfaceLeft, pad.surfaceTop, pad.surfaceRight, pad.surfaceBottom)
+            }
+        }
+    }
+
+    private fun handleHostMenuAction(actionId: Int) {
+        if (isFinishing || isDestroyed) return
+        when (actionId) {
+            HostChromeSettings.ACTION_TOGGLE_IME -> toggleSoftwareKeyboard()
+            HostChromeSettings.ACTION_STYLUS_MAPPING -> showStylusMappingDialog()
+            HostChromeSettings.ACTION_LOCALE_EN -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.EN)
+            HostChromeSettings.ACTION_LOCALE_JA -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.JA)
+            HostChromeSettings.ACTION_LOCALE_ZH_CN -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.ZH_CN)
+            HostChromeSettings.ACTION_LOCALE_ZH_TW -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.ZH_TW)
+            HostChromeSettings.ACTION_DIAGNOSTICS -> showLiveDiagnosticsDialog()
+            HostChromeSettings.ACTION_CERTIFICATE -> launchCertificateImport()
+            HostChromeSettings.ACTION_RESTART_SAI2 ->
+                relaunchSai2InFreshProcess(hudContext.getString(R.string.recomp_hud_restart_sai2))
+            HostChromeSettings.ACTION_TOGGLE_TOP_TOOLBAR -> setInjectedMenuMode(!useInjectedMenuMode)
+        }
+    }
+
+    private fun switchLocaleIfChanged(choice: LocaleShellController.LocaleChoice) {
+        if (choice == localeController.resolveEffectiveLocale()) return
+        localeController.requestLocaleSwitch(choice)
+    }
+
+    private fun isPrimaryMenuBarHidden(): Boolean {
+        return RecompNativeBridge.loaded && sai2Booted &&
+            RecompNativeBridge.nativeIsPrimaryMenuBarHidden()
+    }
+
+    private fun triggerExitFullscreenKey() {
+        if (!RecompNativeBridge.loaded || !sai2Booted) return
+        // VK_F11 toggles SAI2's native Window -> FullScreen mode (0 -> 1 -> 2 -> 0),
+        // letting touch-only tablets escape mode 2 where SFL's menu bar is hidden.
+        RecompNativeBridge.nativeOnKeyEvent(0x7A, true)
+        RecompNativeBridge.nativeOnKeyEvent(0x7A, false)
+        requestPresentFrame()
+    }
+
+    private fun showRestoreToolbarDialog() {
+        if (isFinishing || isDestroyed) return
+        if (restoreToolbarDialog?.isShowing == true) return
+        val toolbarHidden = topToolbarView?.visibility != View.VISIBLE
+        val menuBarHidden = isPrimaryMenuBarHidden()
+        if (!toolbarHidden && !menuBarHidden) return
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(
+                hudContext.getString(
+                    if (menuBarHidden && !toolbarHidden) {
+                        R.string.recomp_fullscreen_escape_title
+                    } else {
+                        R.string.recomp_restore_toolbar_title
+                    },
+                ),
+            )
+            .setMessage(
+                hudContext.getString(
+                    if (menuBarHidden && !toolbarHidden) {
+                        R.string.recomp_fullscreen_escape_message
+                    } else {
+                        R.string.recomp_restore_toolbar_message
+                    },
+                ),
+            )
+            .setNegativeButton(hudContext.getString(R.string.recomp_dialog_cancel), null)
+            .setOnDismissListener { restoreToolbarDialog = null }
+
+        if (toolbarHidden) {
+            builder.setPositiveButton(hudContext.getString(R.string.recomp_menu_show_top_toolbar)) { _, _ ->
+                setInjectedMenuMode(false)
+            }
+            if (menuBarHidden) {
+                builder.setNeutralButton(hudContext.getString(R.string.recomp_exit_fullscreen_button)) { _, _ ->
+                    triggerExitFullscreenKey()
+                }
+            }
+        } else if (menuBarHidden) {
+            builder.setPositiveButton(hudContext.getString(R.string.recomp_exit_fullscreen_button)) { _, _ ->
+                triggerExitFullscreenKey()
+            }
+        }
+        restoreToolbarDialog = builder.show()
     }
 
     private fun buildBottomStatusStrip(): View {
@@ -958,14 +1386,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun cycleNextLocale() {
-        val order = listOf(
-            LocaleShellController.LocaleChoice.EN,
-            LocaleShellController.LocaleChoice.JA,
-            LocaleShellController.LocaleChoice.ZH_CN,
-            LocaleShellController.LocaleChoice.ZH_TW,
-        )
+        val order = localeController.availableLocales()
+        if (order.size <= 1) return
         val cur = localeController.resolveEffectiveLocale()
-        val next = order[(order.indexOf(cur) + 1) % order.size]
+        val idx = order.indexOf(cur)
+        val next = order[(if (idx >= 0) idx + 1 else 0) % order.size]
         localeController.requestLocaleSwitch(next)
     }
 
@@ -1549,6 +1974,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         ) {
             return true
         }
+        // Escape hatch when the Kotlin top toolbar is hidden OR SAI2's native
+        // FullScreen stage 2 hid SFL's menu bar (touch-only tablets have no F11).
+        if (event.keyCode == KeyEvent.KEYCODE_BACK &&
+            (topToolbarView?.visibility != View.VISIBLE || isPrimaryMenuBarHidden()) &&
+            sai2Booted &&
+            !isFinishing
+        ) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                showRestoreToolbarDialog()
+            }
+            return true
+        }
         if (sai2Booted && RecompNativeBridge.loaded &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
@@ -1558,6 +1995,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 KeyEvent.KEYCODE_SPACE -> Win32VirtualKey.Space
                 KeyEvent.KEYCODE_DEL -> Win32VirtualKey.Back
                 KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
+                KeyEvent.KEYCODE_F11 -> 0x7A
                 else -> 0
             }
             if (vk != 0) {
@@ -1649,10 +2087,16 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         // was waiting on its picker, so the runtime never holds a dead Activity.
         RecompNativeBridge.hostDialogHandler = null
         RecompNativeBridge.safFlushHandler = null
+        RecompNativeBridge.hostMenuActionHandler = null
+        restoreToolbarDialog?.dismiss()
+        restoreToolbarDialog = null
         val pending = pendingHostDialogRequestId.getAndSet(0L)
         if (pending != 0L) {
             RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")
         }
         super.onDestroy()
+        if (exitProcessOnDestroy) {
+            Runtime.getRuntime().exit(0)
+        }
     }
 }

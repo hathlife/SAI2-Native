@@ -25,6 +25,21 @@ object RecompNativeBridge {
     @Volatile
     var safFlushHandler: ((String, ByteArray) -> Boolean)? = null
 
+    // Called from the Guest UI thread when an injected host menu item is clicked.
+    // Implementations must post UI work asynchronously and never block the Guest thread.
+    @Volatile
+    var hostMenuActionHandler: ((Int) -> Unit)? = null
+
+    @JvmStatic
+    fun onHostMenuAction(actionId: Int) {
+        val handler = hostMenuActionHandler ?: return
+        try {
+            handler(actionId)
+        } catch (_: Throwable) {
+            // Never propagate Kotlin exceptions back across JNI into Guest WndProc.
+        }
+    }
+
     @JvmStatic
     fun onHostDialogRequest(requestId: Long, isSave: Boolean, defaultName: String, defaultExt: String) {
         val handler = hostDialogHandler
@@ -131,6 +146,24 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeGetHostPresentationMode(): Int
+
+    @JvmStatic
+    external fun nativeIsHostMenuSupported(): Boolean
+
+    @JvmStatic
+    external fun nativeIsPrimaryMenuBarHidden(): Boolean
+
+    @JvmStatic
+    external fun nativeConfigureHostMenu(
+        enabled: Boolean,
+        actionIds: IntArray,
+        labels: Array<String>,
+        submenuLabels: Array<String>,
+        checkables: BooleanArray,
+        checkeds: BooleanArray,
+        enableds: BooleanArray,
+        separatorBefores: BooleanArray,
+    )
 
     @JvmStatic
     external fun nativeFlushSafLeases(): Boolean

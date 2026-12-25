@@ -171,6 +171,7 @@ JavaVM* g_host_java_vm = nullptr;
 jclass g_bridge_class_global = nullptr;
 jmethodID g_host_dialog_request_mid = nullptr;
 jmethodID g_saf_flush_request_mid = nullptr;
+jmethodID g_host_menu_action_mid = nullptr;
 
 std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     if (!js) return {};
@@ -179,6 +180,34 @@ std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     std::string out(p);
     env->ReleaseStringUTFChars(js, p);
     return out;
+}
+
+void android_host_menu_action(uint32_t action_id) {
+    if (!g_host_java_vm || !g_bridge_class_global || !g_host_menu_action_mid) {
+        LOGW("Host menu action %u dropped: Kotlin callback is not registered", action_id);
+        return;
+    }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>("SAI2-HostMenuAction");
+        args.group = nullptr;
+        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            LOGW("Host menu action %u: AttachCurrentThread failed", action_id);
+            return;
+        }
+        attached_here = true;
+    }
+    env->CallStaticVoidMethod(g_bridge_class_global, g_host_menu_action_mid,
+                              static_cast<jint>(action_id));
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        LOGW("Host menu action %u: Kotlin handler threw an exception", action_id);
+    }
+    if (attached_here) g_host_java_vm->DetachCurrentThread();
 }
 
 bool android_saf_flush(const recomp::dialog::SafLeaseEntry& entry, const std::vector<uint8_t>& bytes) {
@@ -550,6 +579,9 @@ inline void xor_caret_rect(uint8_t* dst, size_t dst_stride, const PresentRect& r
 std::mutex g_present_surface_state_mu;
 ANativeWindow* g_last_dataspace_win = nullptr;
 int32_t g_last_applied_dataspace = -1;
+ANativeWindow* g_last_geometry_win = nullptr;
+int32_t g_last_geometry_w = 0;
+int32_t g_last_geometry_h = 0;
 
 } // namespace
 
@@ -592,6 +624,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
                 bridge_cls, "onHostDialogRequest", "(JZLjava/lang/String;Ljava/lang/String;)V");
             jmethodID flush_mid = env->GetStaticMethodID(
                 bridge_cls, "onSafFlushRequest", "(Ljava/lang/String;[B)Z");
+            jmethodID menu_mid = env->GetStaticMethodID(
+                bridge_cls, "onHostMenuAction", "(I)V");
             if (global_cls && mid) {
                 g_host_java_vm = vm;
                 g_bridge_class_global = global_cls;
@@ -609,6 +643,14 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             } else {
                 env->ExceptionClear();
                 LOGW("SAF flush: Kotlin onSafFlushRequest method is missing");
+            }
+            if (global_cls && menu_mid) {
+                g_host_menu_action_mid = menu_mid;
+                recomp::apps::set_application_host_menu_action_callback(&android_host_menu_action);
+                LOGI("Host menu: registered Kotlin onHostMenuAction callback");
+            } else {
+                env->ExceptionClear();
+                LOGW("Host menu: Kotlin onHostMenuAction method is missing");
             }
         }
     }
@@ -704,10 +746,14 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
         static_cast<float>(height),
         static_cast<float>(s.guest_scale));
     recomp::input::GuestPointerDispatcher::instance().set_guest_scale(s.guest_scale);
+    const bool notify_resize = s.sai2_boot_started;
     LOGI("nativeResizeCanvas: %dx%d logical=%dx%d guest_scale=%d dib_va=0x%llx (low39=%d)",
          width, height, logical_w, logical_h, s.guest_scale,
          static_cast<unsigned long long>(s.dib_va),
          ((s.dib_va >> recomp::kGuestVaBits) == 0) ? 1 : 0);
+    if (notify_resize) {
+        recomp::apps::notify_application_desktop_metrics_changed();
+    }
     return JNI_TRUE;
 }
 
@@ -734,15 +780,28 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     ANativeWindow* win = ANativeWindow_fromSurface(env, j_surface);
     if (!win) return JNI_FALSE;
 
-    const bool geometry_changed =
+    bool geometry_changed =
         (ANativeWindow_getWidth(win) != snapshot_width) ||
         (ANativeWindow_getHeight(win) != snapshot_height) ||
         (ANativeWindow_getFormat(win) != WINDOW_FORMAT_RGBA_8888);
+    {
+        std::lock_guard<std::mutex> lk(g_present_surface_state_mu);
+        if (g_last_geometry_win != win ||
+            g_last_geometry_w != snapshot_width ||
+            g_last_geometry_h != snapshot_height) {
+            geometry_changed = true;
+        }
+    }
     if (geometry_changed) {
         if (ANativeWindow_setBuffersGeometry(win, snapshot_width, snapshot_height, WINDOW_FORMAT_RGBA_8888) != 0) {
             ANativeWindow_release(win);
             return JNI_FALSE;
         }
+        std::lock_guard<std::mutex> lk(g_present_surface_state_mu);
+        g_last_geometry_win = win;
+        g_last_geometry_w = snapshot_width;
+        g_last_geometry_h = snapshot_height;
+        LOGI("nativePresentToSurface: setBuffersGeometry %dx%d", snapshot_width, snapshot_height);
     }
     const int32_t requested_data_space = g_present_data_space.load(std::memory_order_relaxed);
     bool need_set_dataspace = geometry_changed;
@@ -777,6 +836,11 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativePresent
     if (ANativeWindow_lock(win, &out_buf, nullptr) != 0 || !out_buf.bits) {
         ANativeWindow_release(win);
         return JNI_FALSE;
+    }
+    if (out_buf.width != snapshot_width || out_buf.height != snapshot_height) {
+        std::lock_guard<std::mutex> lk(g_present_surface_state_mu);
+        g_last_geometry_w = 0;
+        g_last_geometry_h = 0;
     }
 
     auto* dst = static_cast<uint8_t*>(out_buf.bits);
@@ -1684,6 +1748,80 @@ JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetHostPres
 JNIEXPORT jint JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetHostPresentationMode(
     JNIEnv*, jclass) {
     return static_cast<jint>(recomp::host::host_presentation_mode());
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsHostMenuSupported(
+    JNIEnv*, jclass) {
+    return recomp::apps::is_application_host_menu_supported() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsPrimaryMenuBarHidden(
+    JNIEnv*, jclass) {
+    const uint64_t primary = recomp::os::get_win32_hle_telemetry().primary_hwnd;
+    if (primary == 0) return JNI_FALSE;
+    auto& wm = recomp::gui::WindowManager::instance();
+    recomp::gui::WinRect outer{};
+    recomp::gui::WinRect client{};
+    if (!wm.get_window_rect(primary, &outer) || !wm.get_client_bounds(primary, &client)) {
+        return JNI_FALSE;
+    }
+    const bool has_area = (outer.right - outer.left) > 0 && (outer.bottom - outer.top) > 0;
+    return (has_area && client.left == 0 && client.top == 0) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeConfigureHostMenu(
+    JNIEnv* env, jclass, jboolean j_enabled, jintArray j_action_ids, jobjectArray j_labels,
+    jobjectArray j_submenu_labels, jbooleanArray j_checkables, jbooleanArray j_checkeds,
+    jbooleanArray j_enableds, jbooleanArray j_seps) {
+    std::vector<recomp::host::HostMenuEntry> entries;
+    if (j_enabled == JNI_TRUE && j_action_ids && j_labels && j_submenu_labels &&
+        j_checkables && j_checkeds && j_enableds && j_seps) {
+        const jsize n = std::min({
+            env->GetArrayLength(j_action_ids),
+            env->GetArrayLength(j_labels),
+            env->GetArrayLength(j_submenu_labels),
+            env->GetArrayLength(j_checkables),
+            env->GetArrayLength(j_checkeds),
+            env->GetArrayLength(j_enableds),
+            env->GetArrayLength(j_seps),
+        });
+        if (n > 0) {
+            std::vector<jint> action_ids(static_cast<size_t>(n));
+            std::vector<jboolean> checkables(static_cast<size_t>(n));
+            std::vector<jboolean> checkeds(static_cast<size_t>(n));
+            std::vector<jboolean> enableds(static_cast<size_t>(n));
+            std::vector<jboolean> seps(static_cast<size_t>(n));
+            env->GetIntArrayRegion(j_action_ids, 0, n, action_ids.data());
+            env->GetBooleanArrayRegion(j_checkables, 0, n, checkables.data());
+            env->GetBooleanArrayRegion(j_checkeds, 0, n, checkeds.data());
+            env->GetBooleanArrayRegion(j_enableds, 0, n, enableds.data());
+            env->GetBooleanArrayRegion(j_seps, 0, n, seps.data());
+            entries.reserve(static_cast<size_t>(n));
+            for (jsize i = 0; i < n; ++i) {
+                auto* j_label = static_cast<jstring>(env->GetObjectArrayElement(j_labels, i));
+                auto* j_sub = static_cast<jstring>(env->GetObjectArrayElement(j_submenu_labels, i));
+                recomp::host::HostMenuEntry e{};
+                e.action_id = static_cast<uint32_t>(action_ids[static_cast<size_t>(i)]);
+                e.label = jstr_to_utf8(env, j_label);
+                e.submenu_label = jstr_to_utf8(env, j_sub);
+                e.checkable = checkables[static_cast<size_t>(i)] == JNI_TRUE;
+                e.checked = checkeds[static_cast<size_t>(i)] == JNI_TRUE;
+                e.enabled = enableds[static_cast<size_t>(i)] == JNI_TRUE;
+                e.separator_before = seps[static_cast<size_t>(i)] == JNI_TRUE;
+                if (j_label) env->DeleteLocalRef(j_label);
+                if (j_sub) env->DeleteLocalRef(j_sub);
+                entries.push_back(std::move(e));
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionDescribe();
+                env->ExceptionClear();
+                entries.clear();
+            }
+        }
+    }
+    recomp::apps::configure_application_host_menu(j_enabled == JNI_TRUE, entries);
+    LOGI("nativeConfigureHostMenu: enabled=%d entries=%zu",
+         j_enabled == JNI_TRUE ? 1 : 0, entries.size());
 }
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetLocale(

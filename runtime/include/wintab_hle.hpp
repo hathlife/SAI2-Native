@@ -329,8 +329,24 @@ public:
     }
 
     void set_logical_desktop(int32_t w, int32_t h) noexcept {
-        desktop_w_.store(w > 0 ? w : 1920, std::memory_order_relaxed);
-        desktop_h_.store(h > 0 ? h : 1080, std::memory_order_relaxed);
+        const int32_t nw = w > 0 ? w : 1920;
+        const int32_t nh = h > 0 ? h : 1080;
+        desktop_w_.store(nw, std::memory_order_relaxed);
+        desktop_h_.store(nh, std::memory_order_relaxed);
+        // Keep already-open WinTab contexts synchronized when the Android
+        // SurfaceView resizes (e.g., toggling the Kotlin top/bottom chrome).
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& kv : contexts_) {
+            if (!kv.second) continue;
+            auto& lc = kv.second->lc;
+            const bool neg_out_y = lc.lcOutExtY < 0;
+            lc.lcInExtX = nw * kSubpixelScale;
+            lc.lcInExtY = nh * kSubpixelScale;
+            lc.lcOutExtX = nw * kSubpixelScale;
+            lc.lcOutExtY = neg_out_y ? -(nh * kSubpixelScale) : (nh * kSubpixelScale);
+            lc.lcSysExtX = nw;
+            lc.lcSysExtY = nh;
+        }
     }
 
     LogContextW make_default_context(bool system_ctx) const noexcept {

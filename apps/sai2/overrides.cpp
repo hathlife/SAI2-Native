@@ -39,6 +39,7 @@ struct Sai2RuntimeProfile {
     uint64_t text_tool_vma = 0;
     std::string stylus_slot_status = "unavailable";
     std::string sfl_layout_status = "disabled";
+    std::string sfl_menu_status = "disabled";
     std::string profile_name;
     std::string status = "unloaded";
 };
@@ -50,6 +51,7 @@ static recomp::i18n::LpkApplyResult g_last_lpk_result{};
 static Sai2RuntimeProfile g_active_profile{};
 static StylusSlotLayout g_stylus_slot_profile{};
 static SflWindowInfoLayout g_sfl_window_info_layout{};
+static SflMenuLayout g_sfl_menu_layout{};
 
 namespace {
 
@@ -278,11 +280,26 @@ bool parse_sfl_window_info_layout(const std::string& json, SflWindowInfoLayout& 
     return true;
 }
 
+bool parse_sfl_menu_layout(const std::string& json, SflMenuLayout& out) {
+    out = SflMenuLayout{};
+    std::string text;
+    if (!extract_json_string(json, "sfl_other_menu_id", text)) return true;
+    uint64_t id = 0;
+    if (!parse_u64_field(text, id)) return false;
+    // SAI2's built-in FuncCat_* menu IDs live in 0x20000..0x27FFF and never
+    // overlap our injected 0x28100..0x281FE host command range.
+    if (id < 0x20000u || id > 0x27FFFu) return false;
+    out.supported = true;
+    out.other_menu_id = static_cast<uint32_t>(id);
+    return true;
+}
+
 void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
                               const std::vector<uint8_t>& raw_pe) {
     g_active_profile = Sai2RuntimeProfile{};
     g_stylus_slot_profile = StylusSlotLayout{};
     g_sfl_window_info_layout = SflWindowInfoLayout{};
+    g_sfl_menu_layout = SflMenuLayout{};
 
     uint32_t pe_ts = 0;
     uint32_t pe_soi = 0;
@@ -361,6 +378,15 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
             g_sfl_window_info_layout = sfl_layout;
             g_active_profile.sfl_layout_status = "matched";
         }
+        SflMenuLayout sfl_menu{};
+        if (!parse_sfl_menu_layout(content, sfl_menu)) {
+            g_active_profile.sfl_menu_status = "invalid";
+        } else if (sfl_menu.supported) {
+            g_sfl_menu_layout = sfl_menu;
+            char mbuf[32];
+            std::snprintf(mbuf, sizeof(mbuf), "matched(0x%x)", sfl_menu.other_menu_id);
+            g_active_profile.sfl_menu_status = mbuf;
+        }
 
         g_active_profile.enabled = true;
         g_active_profile.pe_timestamp = static_cast<uint32_t>(ts);
@@ -401,16 +427,17 @@ std::string get_last_sai2_profile_summary() {
     if (!g_active_profile.enabled) {
         return "disabled(" + g_active_profile.status + ")";
     }
-    char buf[320];
+    char buf[384];
     std::snprintf(buf, sizeof(buf),
-                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s sfl=%s)",
+                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s sfl=%s menu=%s)",
                   g_active_profile.profile_name.c_str(),
                   g_active_profile.pe_timestamp,
                   g_active_profile.size_of_image,
                   static_cast<unsigned long long>(g_active_profile.active_tool_ptr_rva),
                   static_cast<unsigned long long>(g_active_profile.text_tool_vma),
                   g_active_profile.stylus_slot_status.c_str(),
-                  g_active_profile.sfl_layout_status.c_str());
+                  g_active_profile.sfl_layout_status.c_str(),
+                  g_active_profile.sfl_menu_status.c_str());
     return buf;
 }
 
@@ -430,6 +457,14 @@ const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {
 
 SflWindowInfoLayout get_sai2_sfl_window_info_layout() noexcept {
     return g_sfl_window_info_layout;
+}
+
+SflMenuLayout get_sai2_sfl_menu_layout() noexcept {
+    return g_sfl_menu_layout;
+}
+
+void set_sai2_sfl_menu_layout_for_tests(const SflMenuLayout& layout) noexcept {
+    g_sfl_menu_layout = layout;
 }
 
 void register_app_overrides() noexcept {

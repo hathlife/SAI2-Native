@@ -12,6 +12,16 @@
     <string name="recomp_hud_restart_sai2">重启 SAI2</string>
     <string name="recomp_hud_add_cert">添加证书</string>
     <string name="recomp_hud_replace_cert">更换证书</string>
+    <string name="recomp_hud_hide_bar">隐藏顶栏</string>
+    <string name="recomp_menu_ime">切换软键盘</string>
+    <string name="recomp_menu_language">语言</string>
+    <string name="recomp_menu_diag">运行时诊断</string>
+    <string name="recomp_menu_show_top_toolbar">显示顶部工具栏</string>
+    <string name="recomp_restore_toolbar_title">顶部工具栏已隐藏</string>
+    <string name="recomp_restore_toolbar_message">是否恢复显示顶部工具栏，以访问输入法、手写笔、语言、诊断和证书控制？</string>
+    <string name="recomp_fullscreen_escape_title">全屏模式已开启</string>
+    <string name="recomp_fullscreen_escape_message">SAI2 菜单栏在二阶全屏下已隐藏，是否退出全屏模式？</string>
+    <string name="recomp_exit_fullscreen_button">退出全屏模式</string>
     <string name="recomp_diag_title">SAI2-Native 运行时诊断</string>
     <string name="recomp_dialog_ok">确定</string>
     <string name="recomp_toast_opened">已打开: %1$s</string>

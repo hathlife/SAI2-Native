@@ -1,8 +1,11 @@
 #pragma once
 
+#include "application_runtime.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace recomp::os {
 
@@ -45,5 +48,12 @@ void set_sai2_win32_trace_logging(bool enabled) noexcept;
 
 // Optional file path for full lossless SAI2Boot trace output (avoids Android logd throttling).
 void set_sai2_boot_trace_file(const std::string& path);
+
+// Host-shell menu injection into SAI2's SFL "Other" menu & async desktop resize wakeup.
+bool is_sai2_host_menu_supported() noexcept;
+void configure_sai2_host_menu(bool enabled,
+                              const std::vector<recomp::host::HostMenuEntry>& entries);
+void set_sai2_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept;
+void notify_sai2_desktop_metrics_changed() noexcept;
 
 } // namespace recomp::os

@@ -98,4 +98,21 @@ bool is_application_text_tool_active(uint64_t image_base) noexcept {
     return is_sai2_text_tool_active(image_base);
 }
 
+bool is_application_host_menu_supported() noexcept {
+    return recomp::os::is_sai2_host_menu_supported();
+}
+
+void configure_application_host_menu(bool enabled,
+                                     const std::vector<recomp::host::HostMenuEntry>& entries) {
+    recomp::os::configure_sai2_host_menu(enabled, entries);
+}
+
+void set_application_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept {
+    recomp::os::set_sai2_host_menu_action_callback(cb);
+}
+
+void notify_application_desktop_metrics_changed() noexcept {
+    recomp::os::notify_sai2_desktop_metrics_changed();
+}
+
 } // namespace recomp::apps

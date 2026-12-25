@@ -13,6 +13,16 @@
     <string name="recomp_hud_restart_sai2">Restart SAI2</string>
     <string name="recomp_hud_add_cert">Add Certificate</string>
     <string name="recomp_hud_replace_cert">Replace Certificate</string>
+    <string name="recomp_hud_hide_bar">Hide Bar</string>
+    <string name="recomp_menu_ime">Toggle Soft Keyboard</string>
+    <string name="recomp_menu_language">Language</string>
+    <string name="recomp_menu_diag">Runtime Diagnostics</string>
+    <string name="recomp_menu_show_top_toolbar">Show Top Toolbar</string>
+    <string name="recomp_restore_toolbar_title">Top Toolbar Hidden</string>
+    <string name="recomp_restore_toolbar_message">Show the top toolbar to access IME, Stylus, Language, Diagnostics, and Certificate controls?</string>
+    <string name="recomp_fullscreen_escape_title">Full Screen Mode Active</string>
+    <string name="recomp_fullscreen_escape_message">SAI2\'s menu bar is hidden in full screen stage 2. Exit full screen mode?</string>
+    <string name="recomp_exit_fullscreen_button">Exit Full Screen</string>
     <string name="recomp_diag_title">SAI2-Native Runtime Diagnostics</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_dialog_cancel">Cancel</string>

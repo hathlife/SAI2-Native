@@ -80,6 +80,22 @@ class LocaleShellController(private val activity: Activity) {
         locales
     }
 
+    /** Packaged locales exposed to UI selectors (toolbar cycler & injected menu). */
+    fun availableLocales(): List<LocaleChoice> = listOf(
+        LocaleChoice.EN,
+        LocaleChoice.JA,
+        LocaleChoice.ZH_CN,
+        LocaleChoice.ZH_TW,
+    ).filter { it in packagedTranslationLocales }
+
+    fun nativeDisplayName(choice: LocaleChoice): String = when (choice) {
+        LocaleChoice.EN -> "English"
+        LocaleChoice.JA -> "日本語"
+        LocaleChoice.ZH_CN -> "简体中文"
+        LocaleChoice.ZH_TW -> "繁體中文"
+        LocaleChoice.SYSTEM -> "System"
+    }
+
     fun resolveEffectiveLocale(choice: LocaleChoice = savedChoice): LocaleChoice {
         val requested = if (choice != LocaleChoice.SYSTEM) {
             choice
@@ -149,7 +165,7 @@ class LocaleShellController(private val activity: Activity) {
         activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LOCALE, next.tag)
-            .apply()
+            .commit()
         restartState = RestartState.RESTARTING
         lifecycleHook?.onRestartReady(next)
     }

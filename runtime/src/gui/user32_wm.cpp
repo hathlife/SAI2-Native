@@ -1061,7 +1061,39 @@ bool WindowManager::move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t w, 
             win.dirty_rect = WinRect{0, 0, win.w, win.h};
         }
     }
-    if (size_changed) refresh_nonclient_metrics(hwnd);
+    if (size_changed) {
+        refresh_nonclient_metrics(hwnd);
+        bool snap_fullscreen_origin = false;
+        int32_t snap_w = 0;
+        int32_t snap_h = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = windows_.find(hwnd);
+            if (it != windows_.end() && it->second) {
+                auto& win = *it->second;
+                if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0 &&
+                    win.client_rect.left == 0 && win.x < 0) {
+                    const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
+                    const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
+                    if (desk_w > 0 && desk_h > 0) {
+                        win.x = 0;
+                        win.y = 0;
+                        win.w = desk_w;
+                        win.h = desk_h;
+                        ++win.geometry_generation;
+                        nx = 0;
+                        ny = 0;
+                        snap_w = desk_w;
+                        snap_h = desk_h;
+                        snap_fullscreen_origin = true;
+                    }
+                }
+            }
+        }
+        if (snap_fullscreen_origin && snap_w > 0 && snap_h > 0) {
+            refresh_nonclient_metrics(hwnd);
+        }
+    }
     if (pos_changed && proc != 0) {
         // WM_MOVE carries the upper-left corner of the CLIENT area, not the
         // outer window frame. For child windows both values stay relative to
@@ -1106,20 +1138,57 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     constexpr uint32_t kSwpNoSize = 0x0001u;
     constexpr uint32_t kSwpNoMove = 0x0002u;
     constexpr uint32_t kSwpNoZOrder = 0x0004u;
+    constexpr uint32_t kSwpFrameChanged = 0x0020u;
     constexpr uint32_t kSwpShowWindow = 0x0040u;
     constexpr uint32_t kSwpHideWindow = 0x0080u;
-    constexpr uint32_t kSwpFrameChanged = 0x0020u;
+    constexpr uint32_t kSwpNoSendChanging = 0x0400u;
+    uint64_t pre_proc = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = windows_.find(hwnd);
+        if (it == windows_.end() || !it->second) return false;
+        pre_proc = it->second->wndproc_rip;
+    }
+    bool changing_modified = false;
+    if (pre_proc != 0 && (flags & kSwpNoSendChanging) == 0) {
+        // Real Win32 sends WM_WINDOWPOSCHANGING before applying SetWindowPos.
+        // SFL uses this hook on maximized top-level windows to switch between
+        // normal border-overhang bounds and exact monitor bounds in fullscreen.
+        auto* changing = static_cast<WindowPos64*>(recomp::mem::hle_calloc(1, sizeof(WindowPos64)));
+        if (changing) {
+            changing->hwnd = hwnd;
+            changing->x = x;
+            changing->y = y;
+            changing->cx = cx;
+            changing->cy = cy;
+            changing->flags = flags;
+            send_message(hwnd, kWmWindowPosChanging, 0ULL,
+                         static_cast<int64_t>(reinterpret_cast<uintptr_t>(changing)));
+            if (changing->x != x || changing->y != y || changing->cx != cx ||
+                changing->cy != cy || changing->flags != flags) {
+                changing_modified = true;
+            }
+            x = changing->x;
+            y = changing->y;
+            cx = changing->cx;
+            cy = changing->cy;
+            flags = changing->flags;
+            recomp::mem::hle_free(changing);
+        }
+    }
     uint64_t proc = 0;
     bool size_changed = false;
     bool pos_changed = false;
     bool vis_changed = false;
     bool now_vis = false;
     int32_t nx = 0, ny = 0;
+    WinRect old_client{};
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
         if (it == windows_.end() || !it->second) return false;
         auto& win = *it->second;
+        old_client = win.client_rect;
         const bool was_vis = win.visible;
         if ((flags & kSwpNoMove) == 0) {
             pos_changed = (win.x != x || win.y != y);
@@ -1129,7 +1198,8 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         if ((flags & kSwpNoSize) == 0) {
             int32_t cl_w = std::max<int32_t>(0, cx);
             int32_t cl_h = std::max<int32_t>(0, cy);
-            if (win.maximized && (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
+            if (!changing_modified && win.maximized &&
+                (win.style & recomp::win32::kWsChild) == 0 && win.parent_hwnd == 0) {
                 const int32_t desk_w = desktop_w_.load(std::memory_order_relaxed);
                 const int32_t desk_h = desktop_h_.load(std::memory_order_relaxed);
                 if (desk_w > 0 && desk_h > 0) {
@@ -1140,6 +1210,8 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
                         x = -frame_x;
                         y = 0;
                         pos_changed = (win.x != x || win.y != y);
+                        win.x = x;
+                        win.y = y;
                     }
                 }
             }
@@ -1173,13 +1245,30 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
         }
     }
     const bool refresh_frame = size_changed || ((flags & kSwpFrameChanged) != 0);
-    if (refresh_frame) refresh_nonclient_metrics(hwnd);
+    bool client_size_changed = false;
+    bool client_pos_changed = false;
+    if (refresh_frame) {
+        refresh_nonclient_metrics(hwnd);
+        WinRect new_client{};
+        if (get_client_bounds(hwnd, &new_client)) {
+            const int32_t old_cw = std::max<int32_t>(0, old_client.right - old_client.left);
+            const int32_t old_ch = std::max<int32_t>(0, old_client.bottom - old_client.top);
+            const int32_t new_cw = std::max<int32_t>(0, new_client.right - new_client.left);
+            const int32_t new_ch = std::max<int32_t>(0, new_client.bottom - new_client.top);
+            client_size_changed = (old_cw != new_cw || old_ch != new_ch);
+            client_pos_changed = (old_client.left != new_client.left || old_client.top != new_client.top);
+        }
+    }
     const bool send_pos_changed = pos_changed || size_changed || vis_changed ||
+                                  client_pos_changed || client_size_changed ||
                                   ((flags & kSwpFrameChanged) != 0) || ((flags & kSwpNoZOrder) == 0) ||
                                   ((flags & 0x17u) == 0x17u);
     if (proc != 0 && send_pos_changed) {
         // Win32 delivers WM_WINDOWPOSCHANGED; DefWindowProcW derives WM_MOVE
         // and WM_SIZE from WINDOWPOS.flags when the WndProc forwards it.
+        // Clearing SWP_NOSIZE/SWP_NOMOVE when WM_NCCALCSIZE changed the client
+        // rect ensures fullscreen toggles (e.g. hiding title/menu bar with an
+        // unchanged outer monitor rect) still notify the window via WM_SIZE.
         auto* pos = static_cast<WindowPos64*>(recomp::mem::hle_calloc(1, sizeof(WindowPos64)));
         if (pos) {
             pos->hwnd = hwnd;
@@ -1194,8 +1283,10 @@ bool WindowManager::set_window_pos(uint64_t hwnd, int32_t x, int32_t y, int32_t 
                 }
             }
             uint32_t out_flags = flags;
-            if (!pos_changed) out_flags |= kSwpNoMove;
-            if (!size_changed) out_flags |= kSwpNoSize;
+            if (pos_changed || client_pos_changed) out_flags &= ~kSwpNoMove;
+            else out_flags |= kSwpNoMove;
+            if (size_changed || client_size_changed) out_flags &= ~kSwpNoSize;
+            else out_flags |= kSwpNoSize;
             pos->flags = out_flags;
             send_message(hwnd, kWmWindowPosChanged, 0ULL,
                          static_cast<int64_t>(reinterpret_cast<uintptr_t>(pos)));

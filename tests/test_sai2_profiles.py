@@ -18,8 +18,13 @@ class SflProfileTests(unittest.TestCase):
         app_header = (REPO / "apps" / "sai2" / "sai2_sfl_layout.hpp").read_text(encoding="utf8")
         self.assertNotIn("SflWindowInfoLayout", runtime_boundary)
         self.assertNotIn("sfl_window_info_layout", runtime_boundary)
+        self.assertNotIn("SflMenuLayout", runtime_boundary)
+        self.assertNotIn("sfl_menu_layout", runtime_boundary)
+        self.assertNotIn("sfl_other_menu_id", runtime_boundary)
         self.assertIn("struct SflWindowInfoLayout", app_header)
         self.assertIn("get_sai2_sfl_window_info_layout", app_header)
+        self.assertIn("struct SflMenuLayout", app_header)
+        self.assertIn("get_sai2_sfl_menu_layout", app_header)
 
     def test_every_supported_profile_has_the_validated_sfl_layout(self) -> None:
         files = sorted(PROFILES.glob("sai2_*.json"))
@@ -32,17 +37,58 @@ class SflProfileTests(unittest.TestCase):
                 self.assertEqual(profile["sfl_wininfo_style_offset"], "0xc0")
                 self.assertEqual(profile["sfl_caption_box_mask"], "0x00030000")
                 self.assertEqual(profile["sfl_placement_mask"], "0x21000000")
+                other_id = int(profile["sfl_other_menu_id"], 0)
+                self.assertGreaterEqual(other_id, 0x20000)
+                self.assertLessEqual(other_id, 0x27FFF)
 
     def test_known_profile_fingerprints_are_distinct_and_named_by_timestamp(self) -> None:
         expected = {
-            "sai2_6b1540f5.json": ("0x6b1540f5", "0x00534000"),
-            "sai2_6b28887b.json": ("0x6b28887b", "0x00536000"),
+            "sai2_6b1540f5.json": ("0x6b1540f5", "0x00534000", "0x200a8"),
+            "sai2_6b28887b.json": ("0x6b28887b", "0x00536000", "0x200aa"),
         }
-        for filename, (timestamp, size_of_image) in expected.items():
+        for filename, (timestamp, size_of_image, other_menu_id) in expected.items():
             profile = json.loads((PROFILES / filename).read_text(encoding="utf8"))
             self.assertEqual(profile["pe_timestamp"], timestamp)
             self.assertEqual(profile["size_of_image"], size_of_image)
+            self.assertEqual(profile["sfl_other_menu_id"], other_menu_id)
             self.assertEqual(len(profile["sha256"]), 64)
+
+    def test_host_menu_strings_exist_in_all_four_locales(self) -> None:
+        required_keys = (
+            "recomp_hud_hide_bar",
+            "recomp_menu_ime",
+            "recomp_menu_language",
+            "recomp_menu_diag",
+            "recomp_menu_show_top_toolbar",
+            "recomp_restore_toolbar_title",
+            "recomp_restore_toolbar_message",
+        )
+        res_root = REPO / "android" / "app" / "src" / "main" / "res"
+        for values_dir in ("values", "values-ja", "values-zh-rCN", "values-zh-rTW"):
+            xml_text = (res_root / values_dir / "strings_recomp.xml").read_text(encoding="utf8")
+            for key in required_keys:
+                with self.subTest(locale=values_dir, key=key):
+                    self.assertIn(f'name="{key}"', xml_text)
+
+    def test_recomp_native_bridge_external_funs_have_jvmstatic(self) -> None:
+        bridge = (
+            REPO
+            / "android"
+            / "app"
+            / "src"
+            / "main"
+            / "kotlin"
+            / "com"
+            / "recomp"
+            / "host"
+            / "RecompNativeBridge.kt"
+        ).read_text(encoding="utf8")
+        lines = bridge.splitlines()
+        for idx, line in enumerate(lines):
+            if "external fun " in line:
+                prev = lines[idx - 1].strip() if idx > 0 else ""
+                with self.subTest(line=line.strip()):
+                    self.assertEqual(prev, "@JvmStatic")
 
 
 if __name__ == "__main__":

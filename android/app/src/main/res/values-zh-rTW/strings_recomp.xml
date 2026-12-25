@@ -12,6 +12,16 @@
     <string name="recomp_hud_restart_sai2">重新啟動 SAI2</string>
     <string name="recomp_hud_add_cert">新增憑證</string>
     <string name="recomp_hud_replace_cert">更換憑證</string>
+    <string name="recomp_hud_hide_bar">隱藏頂欄</string>
+    <string name="recomp_menu_ime">切換軟鍵盤</string>
+    <string name="recomp_menu_language">語言</string>
+    <string name="recomp_menu_diag">執行階段診斷</string>
+    <string name="recomp_menu_show_top_toolbar">顯示頂部工具列</string>
+    <string name="recomp_restore_toolbar_title">頂部工具列已隱藏</string>
+    <string name="recomp_restore_toolbar_message">是否恢復顯示頂部工具列，以存取輸入法、手寫筆、語言、診斷與憑證控制？</string>
+    <string name="recomp_fullscreen_escape_title">全螢幕模式已開啟</string>
+    <string name="recomp_fullscreen_escape_message">SAI2 選單列在二階全螢幕下已隱藏，是否結束全螢幕模式？</string>
+    <string name="recomp_exit_fullscreen_button">結束全螢幕模式</string>
     <string name="recomp_diag_title">SAI2-Native 執行階段診斷</string>
     <string name="recomp_dialog_ok">確定</string>
     <string name="recomp_toast_opened">已開啟: %1$s</string>

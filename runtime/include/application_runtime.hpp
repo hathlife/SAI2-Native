@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace recomp::i18n {
 struct LpkApplyResult;
@@ -47,6 +48,24 @@ bool init_application_guest_thread_tls(uint64_t exe_image_va, uint64_t teb_va,
 bool signal_application_completion_event(uint64_t event_handle);
 
 } // namespace recomp::os
+
+namespace recomp::host {
+
+// Generic host-shell menu item description injected by an application's menu
+// adapter when the active target supports host-shell menu integration.
+struct HostMenuEntry {
+    uint32_t action_id = 0;
+    std::string label;
+    std::string submenu_label;
+    bool checkable = false;
+    bool checked = false;
+    bool enabled = true;
+    bool separator_before = false;
+};
+
+using HostMenuActionCallback = void (*)(uint32_t action_id);
+
+} // namespace recomp::host
 
 namespace recomp::apps {
 
@@ -90,5 +109,12 @@ void set_application_profiles_directory(const std::string& dir);
 const recomp::i18n::LpkApplyResult& get_last_application_lpk_result() noexcept;
 std::string get_last_application_profile_summary();
 bool is_application_text_tool_active(uint64_t image_base) noexcept;
+
+// Optional host-shell menu integration and non-blocking desktop resize wakeup.
+bool is_application_host_menu_supported() noexcept;
+void configure_application_host_menu(bool enabled,
+                                     const std::vector<recomp::host::HostMenuEntry>& entries);
+void set_application_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept;
+void notify_application_desktop_metrics_changed() noexcept;
 
 } // namespace recomp::apps
