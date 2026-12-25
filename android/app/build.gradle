@@ -2,6 +2,7 @@ import groovy.json.JsonSlurper
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import org.ra3native.icons.GenerateSai2LauncherIcons
 
 plugins {
@@ -131,6 +132,44 @@ def deriveVersionCode = { String verName, int fallback ->
     return fallback
 }
 
+def normalizeShortCommit = { String raw ->
+    if (!raw) return null
+    String trimmed = raw.trim()
+    return (trimmed ==~ /[0-9a-fA-F]{7,40}/) ? trimmed.substring(0, 7).toLowerCase(Locale.ROOT) : null
+}
+
+def resolveGitShortCommit = { ->
+    for (String cand : [
+        providers.gradleProperty('gitCommit').orNull,
+        providers.gradleProperty('buildId').orNull,
+        providers.environmentVariable('GITHUB_SHA').orNull,
+    ]) {
+        String norm = normalizeShortCommit(cand)
+        if (norm) return norm
+    }
+    try {
+        def execResult = providers.exec {
+            workingDir = rootProject.file('..')
+            commandLine('git', '-c', 'core.fsmonitor=false', 'rev-parse', '--short=7', 'HEAD')
+            ignoreExitValue = true
+        }
+        if (execResult.result.get().exitValue == 0) {
+            return normalizeShortCommit(execResult.standardOutput.asText.orNull)
+        }
+    } catch (Exception ignored) {
+        // Non-git source archive or git unavailable: omit commit suffix gracefully.
+    }
+    return null
+}
+
+def appendCommitSuffix = { String baseVer, String shortSha ->
+    if (!baseVer || !shortSha) return baseVer
+    def appendFlag = providers.gradleProperty('appendCommitSuffix').orNull
+    if (appendFlag != null && appendFlag.equalsIgnoreCase('false')) return baseVer
+    if (baseVer ==~ /.*-[0-9a-fA-F]{7,40}$/) return baseVer
+    return "${baseVer}-${shortSha}"
+}
+
 // Declarative target app mode: -PtargetApp=sai2 reads apps/<targetApp>/manifest.json (Configuration Cache safe).
 def targetAppProp = providers.gradleProperty('targetApp').orNull
 def prebuiltJniLibsProp = providers.gradleProperty('prebuiltJniLibsDir').orNull
@@ -144,6 +183,8 @@ def targetLauncherIconName = null
 def generatedLauncherResDir = null
 def resolvedMinSdk = 29
 def resolvedTargetSdk = 34
+def resolvedCommitShort = resolveGitShortCommit()
+def resolvedBuildId = providers.gradleProperty('buildId').orNull ?: (resolvedCommitShort ?: 'local')
 def resolvedVersionName = providers.gradleProperty('versionName').orNull ?: 'dev'
 def resolvedVersionCode = (providers.gradleProperty('versionCode').orNull ?: '1') as Integer
 def targetAppResDir = null
@@ -206,6 +247,8 @@ if (targetAppProp) {
     }
 }
 
+resolvedVersionName = appendCommitSuffix(resolvedVersionName, resolvedCommitShort)
+
 android {
     // Fixed AGP namespace decouples Kotlin/JNI class & BuildConfig/R package from dynamic APK applicationId.
     namespace 'org.ra3native'
@@ -218,7 +261,7 @@ android {
         versionName resolvedVersionName
         ndk { abiFilters 'arm64-v8a' }
         manifestPlaceholders = [appLabel: resolvedAppLabel, appIcon: resolvedAppIcon]
-        buildConfigField "String", "BUILD_ID", "\"${project.findProperty('buildId') ?: 'local'}\""
+        buildConfigField "String", "BUILD_ID", "\"${resolvedBuildId}\""
         buildConfigField "String", "TARGET_APP", "\"${targetAppProp ?: 'ra3_legacy'}\""
         buildConfigField "boolean", "STEAM", "false"
         if (!prebuiltJniLibsProp) {

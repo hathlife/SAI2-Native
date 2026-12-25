@@ -229,7 +229,30 @@ def derive_version_code(version_name: str, fallback: int = 1) -> int:
     return max(1, int(fallback))
 
 
-def resolve_app_metadata(manifest_path: Optional[str], pe_path: Optional[str]) -> Dict[str, Any]:
+def normalize_short_commit(commit_sha: Optional[str]) -> str:
+    """Normalize a 7..40 hex git commit hash to its 7-char lowercase prefix."""
+    text = (commit_sha or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", text):
+        return text[:7].lower()
+    return ""
+
+
+def append_commit_suffix(version_name: str, commit_sha: Optional[str]) -> str:
+    """Append -<7-char commit hash> to versionName once (idempotent)."""
+    base = (version_name or "").strip()
+    short_sha = normalize_short_commit(commit_sha)
+    if not base or not short_sha:
+        return base
+    if re.search(r"-[0-9a-fA-F]{7,40}$", base):
+        return base
+    return f"{base}-{short_sha}"
+
+
+def resolve_app_metadata(
+    manifest_path: Optional[str],
+    pe_path: Optional[str],
+    commit_sha: Optional[str] = None,
+) -> Dict[str, Any]:
     manifest: Dict[str, Any] = {}
     if manifest_path:
         with open(manifest_path, "r", encoding="utf-8") as fp:
@@ -259,12 +282,17 @@ def resolve_app_metadata(manifest_path: Optional[str], pe_path: Optional[str]) -
             resolved_code = derive_version_code(cand, code_fallback)
             resolved_source = "pe_product_version"
 
+    short_sha = normalize_short_commit(commit_sha)
+    version_with_commit = append_commit_suffix(resolved_ver, short_sha)
+
     return {
         "appId": manifest.get("appId", ""),
         "targetType": manifest.get("targetType", ""),
         "applicationId": app_id,
         "appLabel": app_label,
-        "versionName": resolved_ver,
+        "versionName": version_with_commit,
+        "baseVersionName": resolved_ver,
+        "commitSha": short_sha,
         "versionCode": resolved_code,
         "versionSource": resolved_source,
         "peFile": os.path.basename(pe_path) if pe_path else "",
@@ -279,6 +307,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Extract PE RT_VERSION ProductVersion and resolve app manifest metadata")
     ap.add_argument("--pe", default="", help="Path to target PE32/PE32+ executable or DLL")
     ap.add_argument("--manifest", default="", help="Path to apps/<app>/manifest.json")
+    ap.add_argument("--commit-sha", default="", help="Optional git commit SHA (7..40 hex) appended as -<7hex> suffix")
     ap.add_argument(
         "--field",
         default="",
@@ -290,12 +319,15 @@ def main() -> int:
         ap.error("Specify at least one of --pe or --manifest")
 
     if args.manifest:
-        out = resolve_app_metadata(args.manifest, args.pe or None)
+        out = resolve_app_metadata(args.manifest, args.pe or None, args.commit_sha or None)
     else:
         pe_info = extract_pe_version_info(args.pe)
         ver = pe_info.get("product_version") or pe_info.get("file_version") or "dev"
+        short_sha = normalize_short_commit(args.commit_sha or None)
         out = {
-            "versionName": ver,
+            "versionName": append_commit_suffix(ver, short_sha),
+            "baseVersionName": ver,
+            "commitSha": short_sha,
             "versionCode": derive_version_code(ver, 1),
             "versionSource": "pe_product_version" if pe_info.get("product_version") else "pe_fallback",
             "peVersionInfo": pe_info,

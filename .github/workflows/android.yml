@@ -329,6 +329,10 @@ jobs:
             -PprebuiltAssetsDir="$GITHUB_WORKSPACE/build/ci-assets"
           APK="$GITHUB_WORKSPACE/android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
+          SHORT_SHA="$(echo "$GITHUB_SHA" | cut -c1-7 | tr '[:upper:]' '[:lower:]')"
+          BADGING="$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | head -n 1)"
+          echo "$BADGING"
+          echo "$BADGING" | grep -Eq "versionName='[^']+-${SHORT_SHA}'"
           sha256sum "$APK" | tee build/ci-apk-arm64/app-debug.apk.sha256
 
       - name: Upload debug APK

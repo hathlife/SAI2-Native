@@ -69,6 +69,9 @@ function Resolve-TargetAppMeta {
     if (-not [string]::IsNullOrWhiteSpace($resolvedPe)) {
         $pyArgs += @('--pe', $resolvedPe)
     }
+    if (-not [string]::IsNullOrWhiteSpace($tc.GitSha) -and $tc.GitSha -ne 'unknown') {
+        $pyArgs += @('--commit-sha', $tc.GitSha)
+    }
     $jsonText = (& $tc.PythonExe @pyArgs) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "pe_version.py failed with exit code $LASTEXITCODE"
@@ -156,6 +159,9 @@ function Invoke-AndroidKotlinCheck {
         $gradleArgs.Add("-PtargetApp=$TargetApp")
         $gradleArgs.Add("-PversionName=$($meta.versionName)")
         $gradleArgs.Add("-PversionCode=$($meta.versionCode)")
+        if (-not [string]::IsNullOrWhiteSpace($tc.GitSha) -and $tc.GitSha -ne 'unknown') {
+            $gradleArgs.Add("-PbuildId=$($tc.GitSha)")
+        }
         $gradleArgs.Add(':app:processDebugMainManifest')
         $gradleArgs.Add(':app:compileDebugKotlin')
         $checkMainClass = Join-Path $androidDir 'app\build\tmp\kotlin-classes\debug\org\ra3native\MainActivity.class'
@@ -487,6 +493,9 @@ function Invoke-BuildDebugApk {
     $gArgs.Add("-PtargetApp=$app")
     $gArgs.Add("-PversionName=$($meta.versionName)")
     $gArgs.Add("-PversionCode=$($meta.versionCode)")
+    if (-not [string]::IsNullOrWhiteSpace($tc.GitSha) -and $tc.GitSha -ne 'unknown') {
+        $gArgs.Add("-PbuildId=$($tc.GitSha)")
+    }
     $gArgs.Add("-PprebuiltJniLibsDir=$($jniLibsRoot -replace '\\','/')")
     if ($hasPrebuiltAssets) {
         $gArgs.Add("-PprebuiltAssetsDir=$($assetsRoot -replace '\\','/')")
