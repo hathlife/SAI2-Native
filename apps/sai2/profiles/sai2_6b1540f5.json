@@ -6,6 +6,12 @@
   "sha256": "d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491",
   "active_tool_ptr_rva": "0x4a5f30",
   "text_tool_vma": "0x200541600",
+  "text_tool_semantic_supported": "1",
+  "text_tool_builtin_table_rva": "0x488d40",
+  "text_tool_builtin_count": "10",
+  "text_tool_type_offset": "0x1c",
+  "text_tool_type_id": "5",
+  "text_tool_name": "newtext",
   "sfl_layout_supported": "1",
   "sfl_wininfo_style_offset": "0xc0",
   "sfl_caption_box_mask": "0x00030000",
@@ -28,5 +34,5 @@
   "tool_slot_max_bid": "0x0fffffff",
   "tool_slot_count": "3",
   "tool_slot_override_mask": "0x6",
-  "notes": "text_tool_vma is a guest heap VMA snapshot (deterministic for current runtime/target, more fragile than active_tool_ptr_rva). Device snapshot neighbors: RectSelect=0x200540e00, Pencil=0x200542800, AirBrush=0x200543e00."
+  "notes": "Semantic text-tool binding resolves active_tool against the active workspace tool list and built-in tool pointer table DAT_140488d40[0..9] (wrapper+0x30 -> inner, type+0x1c=5, name+0xa8='newtext'); text_tool_vma is kept only as a fallback guest heap VMA snapshot when tables are not yet initialized. Device snapshot neighbors: RectSelect=0x200540e00, Pencil=0x200542800, AirBrush=0x200543e00."
 }

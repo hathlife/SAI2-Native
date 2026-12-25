@@ -6,6 +6,12 @@
   "sha256": "41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109",
   "active_tool_ptr_rva": "0x4a8070",
   "text_tool_vma": "0x23101600",
+  "text_tool_semantic_supported": "1",
+  "text_tool_builtin_table_rva": "0x48ae40",
+  "text_tool_builtin_count": "10",
+  "text_tool_type_offset": "0x1c",
+  "text_tool_type_id": "5",
+  "text_tool_name": "newtext",
   "sfl_layout_supported": "1",
   "sfl_wininfo_style_offset": "0xc0",
   "sfl_caption_box_mask": "0x00030000",
@@ -28,5 +34,5 @@
   "tool_slot_max_bid": "0x0fffffff",
   "tool_slot_count": "3",
   "tool_slot_override_mask": "0x6",
-  "notes": "Alpha 2026.12.21: active-tool pointer, toolbids slots, workspace index/table recovered by cross-build function matching and Ghidra decompilation; text_tool_vma validated on device with runtime active-tool probe (newtext). New-build default slot0 reference observed as 0x80000004; workspace tools still use 0x90000000|bid and eraser bid is 6. SFL virtual style at SYSTEMAX-WININFO+0xc0 was validated against old 2026.12.06 by Ghidra decompilation (same style/exstyle/state/button fields and bit coercion)."
+  "notes": "Alpha 2026.12.21: active-tool pointer, toolbids slots, workspace index/table, and built-in tool table DAT_14048ae40[0..9] (FUN_1401e6ba0/DAT_1403d5d10, type+0x1c=5, name+0xa8='newtext') recovered by cross-build function matching and Ghidra/PE verification; semantic binding resolves active_tool via workspace + built-in tool tables with text_tool_vma kept only as an initialization fallback. New-build default slot0 reference observed as 0x80000004; workspace tools still use 0x90000000|bid and eraser bid is 6. SFL virtual style at SYSTEMAX-WININFO+0xc0 was validated against old 2026.12.06 by Ghidra decompilation (same style/exstyle/state/button fields and bit coercion)."
 }

@@ -12,6 +12,7 @@
 //  Bit 6: Four-language switching (en/ja/zh-cn/zh-tw: sai2.ini [locale] override, 5 codepages,
 //         .lpk SHA-256 match live recompiled ARM64 .rdata pointer override + SHA-256 mismatch safe fallback)
 
+#include "application_runtime.hpp"
 #include "font_registry.hpp"
 #include "guest_heap.hpp"
 #include "guest_path.hpp"
@@ -30,6 +31,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -1089,6 +1091,346 @@ bool test_gate8_virtual_alloc_low32_and_commit_safety() {
     return true;
 }
 
+bool test_gate9_sai2_text_tool_semantic_binding(const std::string& base_tmp) {
+    using recomp::mem::GuestVmaManager;
+    using recomp::mem::kMemCommit;
+    using recomp::mem::kMemRelease;
+    using recomp::mem::kMemReserve;
+    using recomp::mem::kPageReadWrite;
+
+    namespace fs = std::filesystem;
+    const fs::path work_dir = fs::path(base_tmp) / "sai2_text_semantic";
+    const fs::path profiles_dir = work_dir / "profiles";
+    std::error_code ec;
+    fs::remove_all(work_dir, ec);
+    fs::create_directories(profiles_dir, ec);
+
+    // Minimal PE32+ executable (is_dll=false, ts=0x6b28887b, SizeOfImage=0x10000).
+    constexpr uint32_t kTs = 0x6b28887bu;
+    constexpr uint32_t kSoi = 0x10000u;
+    std::vector<uint8_t> raw_pe(0x400u, 0);
+    raw_pe[0] = 'M';
+    raw_pe[1] = 'Z';
+    const uint32_t e_lfanew = 0x80u;
+    std::memcpy(raw_pe.data() + 0x3C, &e_lfanew, 4);
+    std::memcpy(raw_pe.data() + e_lfanew, "PE\0\0", 4);
+    const uint16_t machine = 0x8664u;
+    const uint16_t opt_size = 0xF0u;
+    const uint16_t chars = 0x0022u; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    std::memcpy(raw_pe.data() + e_lfanew + 4, &machine, 2);
+    std::memcpy(raw_pe.data() + e_lfanew + 8, &kTs, 4);
+    std::memcpy(raw_pe.data() + e_lfanew + 20, &opt_size, 2);
+    std::memcpy(raw_pe.data() + e_lfanew + 22, &chars, 2);
+    const size_t opt_off = e_lfanew + 24;
+    const uint16_t magic = 0x020Bu; // PE32+
+    const uint32_t sec_align = 0x1000u;
+    const uint32_t file_align = 0x200u;
+    const uint32_t size_of_headers = 0x200u;
+    const uint64_t image_base_hdr = 0x140000000ULL;
+    std::memcpy(raw_pe.data() + opt_off + 0, &magic, 2);
+    std::memcpy(raw_pe.data() + opt_off + 24, &image_base_hdr, 8);
+    std::memcpy(raw_pe.data() + opt_off + 32, &sec_align, 4);
+    std::memcpy(raw_pe.data() + opt_off + 36, &file_align, 4);
+    std::memcpy(raw_pe.data() + opt_off + 56, &kSoi, 4);
+    std::memcpy(raw_pe.data() + opt_off + 60, &size_of_headers, 4);
+
+    const fs::path pe_path = work_dir / "sai2_sem_probe.exe";
+    {
+        std::ofstream ofs(pe_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(raw_pe.data()), static_cast<std::streamsize>(raw_pe.size()));
+    }
+
+    // Allocate a low-39-bit guest region for simulated workspace/builtin tool objects.
+    auto& vma = GuestVmaManager::instance();
+    const uint64_t heap_va = vma.virtual_alloc(0, 0x10000u, kMemReserve | kMemCommit, kPageReadWrite);
+    if (heap_va == 0) return false;
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(heap_va)), 0, 0x10000u);
+
+    // Layout inside heap_va:
+    //   +0x0000: workspace object
+    //   +0x0200: workspace tools pointer array (2 entries: pencil, eraser)
+    //   +0x1000..+0x1400: wrappers (builtin marquee, builtin newtext, ws pencil, ws eraser)
+    //   +0x2000..+0x2800: inners   (builtin marquee, builtin newtext, ws pencil, ws eraser)
+    const uint64_t ws_obj_va = heap_va + 0x0000u;
+    const uint64_t ws_tools_va = heap_va + 0x0200u;
+    const uint64_t w_marquee = heap_va + 0x1000u;
+    const uint64_t w_newtext = heap_va + 0x1100u;
+    const uint64_t w_pencil = heap_va + 0x1200u;
+    const uint64_t w_eraser = heap_va + 0x1300u;
+    const uint64_t i_marquee = heap_va + 0x2000u;
+    const uint64_t i_newtext = heap_va + 0x2200u; // deliberately != stale text_tool_vma
+    const uint64_t i_pencil = heap_va + 0x2400u;  // deliberately collides with stale text_tool_vma
+    const uint64_t i_eraser = heap_va + 0x2600u;
+
+    auto init_tool = [](uint64_t wrapper, uint64_t inner, uint32_t bid, uint32_t type, const char* name) {
+        recomp::mem_w<uint64_t>(wrapper + 0x30u, inner);
+        recomp::mem_w<uint32_t>(wrapper + 0x3cu, bid);
+        recomp::mem_w<uint32_t>(inner + 0x1cu, type);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(inner + 0xa8u)), name, std::strlen(name) + 1u);
+    };
+    init_tool(w_marquee, i_marquee, 0u, 1u, "marquee");
+    init_tool(w_newtext, i_newtext, 4u, 5u, "newtext");
+    init_tool(w_pencil, i_pencil, 1u, 13u, "pencil");
+    init_tool(w_eraser, i_eraser, 6u, 15u, "eraser");
+
+    recomp::mem_w<uint64_t>(ws_tools_va + 0u, w_pencil);
+    recomp::mem_w<uint64_t>(ws_tools_va + 8u, w_eraser);
+    recomp::mem_w<uint64_t>(ws_obj_va + 0x28u, ws_tools_va);
+    recomp::mem_w<uint32_t>(ws_obj_va + 0x30u, 2u);
+
+    // Write a profile where text_tool_vma intentionally points to i_pencil (stale/colliding VMA!).
+    constexpr uint64_t kActiveToolRva = 0x2000u;
+    constexpr uint64_t kWsIndexRva = 0x2200u;
+    constexpr uint64_t kWsTableRva = 0x3000u;
+    constexpr uint64_t kBuiltinTableRva = 0x4000u;
+    {
+        char json_buf[2048];
+        std::snprintf(
+            json_buf, sizeof(json_buf),
+            "{\n"
+            "  \"schema_version\": 2,\n"
+            "  \"app_id\": \"sai2\",\n"
+            "  \"pe_timestamp\": \"0x6b28887b\",\n"
+            "  \"size_of_image\": \"0x10000\",\n"
+            "  \"active_tool_ptr_rva\": \"0x2000\",\n"
+            "  \"text_tool_vma\": \"0x%llx\",\n"
+            "  \"text_tool_semantic_supported\": \"1\",\n"
+            "  \"text_tool_builtin_table_rva\": \"0x4000\",\n"
+            "  \"text_tool_builtin_count\": \"10\",\n"
+            "  \"text_tool_type_offset\": \"0x1c\",\n"
+            "  \"text_tool_type_id\": \"5\",\n"
+            "  \"text_tool_name\": \"newtext\",\n"
+            "  \"tool_slot_override_supported\": \"1\",\n"
+            "  \"tool_slot_eraser_name\": \"eraser\",\n"
+            "  \"tool_slot_slots_rva\": \"0x2100\",\n"
+            "  \"tool_slot_workspace_index_rva\": \"0x2200\",\n"
+            "  \"tool_slot_workspace_table_rva\": \"0x3000\",\n"
+            "  \"tool_slot_workspace_stride\": \"0x80\",\n"
+            "  \"tool_slot_workspace_tools_offset\": \"0x28\",\n"
+            "  \"tool_slot_workspace_count_offset\": \"0x30\",\n"
+            "  \"tool_slot_workspace_capacity\": \"16\",\n"
+            "  \"tool_slot_inner_offset\": \"0x30\",\n"
+            "  \"tool_slot_bid_offset\": \"0x3c\",\n"
+            "  \"tool_slot_name_offset\": \"0xa8\",\n"
+            "  \"tool_slot_name_capacity\": \"16\",\n"
+            "  \"tool_slot_ref_tag\": \"0x90000000\",\n"
+            "  \"tool_slot_max_bid\": \"0x0fffffff\",\n"
+            "  \"tool_slot_count\": \"3\",\n"
+            "  \"tool_slot_override_mask\": \"0x6\"\n"
+            "}\n",
+            static_cast<unsigned long long>(i_pencil));
+        std::ofstream ofs(profiles_dir / "sai2_6b28887b.json");
+        ofs << json_buf;
+    }
+
+    auto& mm = ModuleManager::instance();
+    mm.reset_dynamic_modules_for_tests();
+    recomp::apps::set_application_profiles_directory(profiles_dir.string());
+    recomp::apps::register_application_overrides();
+    mm.register_recompiled_source(
+        "sai2_sem_probe.exe",
+        RegisteredRecompSource{pe_path.string(), "C:\\SAI2\\sai2_sem_probe.exe", nullptr, ""});
+    const uint64_t mod_base = mm.load_library_a("sai2_sem_probe.exe");
+    if (mod_base == 0) {
+        vma.virtual_free(heap_va, 0, kMemRelease);
+        std::fprintf(stderr, "[P3-G9] FAIL: load synthetic exe failed\n");
+        return false;
+    }
+
+    // Populate workspace table + built-in tool pointer table inside mapped image.
+    recomp::mem_w<uint32_t>(mod_base + kWsIndexRva, 0u);
+    recomp::mem_w<uint64_t>(mod_base + kWsTableRva, ws_obj_va);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 0u * 8u, w_marquee);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 4u * 8u, w_newtext);
+
+    const std::string summary = recomp::apps::get_last_application_profile_summary();
+    // 1. Shifted heap VMA for newtext -> semantic binding must return true.
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_newtext);
+    const bool ok_newtext = recomp::apps::is_application_text_tool_active(mod_base);
+    // 2. Built-in marquee -> false.
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_marquee);
+    const bool ok_marquee = !recomp::apps::is_application_text_tool_active(mod_base);
+    // 3. Workspace eraser -> false.
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_eraser);
+    const bool ok_eraser = !recomp::apps::is_application_text_tool_active(mod_base);
+    // 4. Workspace pencil colliding with stale text_tool_vma -> built-in/workspace binding rejects.
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_pencil);
+    const bool ok_stale_collision = !recomp::apps::is_application_text_tool_active(mod_base);
+    // 5. Built-in table alone rejects a non-workspace tool colliding with stale text_tool_vma
+    //    even if the workspace table is uninitialized (zeroed) or corrupt (wrapping high VA).
+    recomp::mem_w<uint64_t>(mod_base + kWsTableRva, 0xFFFFFFFFFFFFFFF0ULL);
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_pencil);
+    const bool ok_builtin_alone_reject = !recomp::apps::is_application_text_tool_active(mod_base);
+    // 6. Workspace fallback alone rejects a colliding workspace brush before built-ins initialize,
+    //    and safely ignores NULL / wrapping high wrapper pointers without faulting.
+    recomp::mem_w<uint64_t>(mod_base + kWsTableRva, ws_obj_va);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 0u * 8u, 0xFFFFFFFFFFFFFFF0ULL);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 4u * 8u, 0ULL);
+    recomp::mem_w<uint64_t>(ws_tools_va + 0u, 0xFFFFFFFFFFFFFFF0ULL);
+    recomp::mem_w<uint64_t>(ws_tools_va + 8u, w_pencil);
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_pencil);
+    const bool ok_ws_fallback_and_wrap = !recomp::apps::is_application_text_tool_active(mod_base);
+    // 7. Semantic mismatch checks: wrong type with "newtext" name or type=5 with wrong name -> false.
+    recomp::mem_w<uint64_t>(ws_tools_va + 0u, w_pencil);
+    recomp::mem_w<uint64_t>(ws_tools_va + 8u, w_eraser);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 0u * 8u, w_marquee);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 4u * 8u, w_newtext);
+    recomp::mem_w<uint32_t>(i_newtext + 0x1cu, 13u); // wrong type, right name
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_newtext);
+    const bool ok_wrong_type = !recomp::apps::is_application_text_tool_active(mod_base);
+    recomp::mem_w<uint32_t>(i_newtext + 0x1cu, 5u);
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(i_newtext + 0xa8u)), "nottext", 8u);
+    const bool ok_wrong_name = !recomp::apps::is_application_text_tool_active(mod_base);
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(i_newtext + 0xa8u)), "newtext", 8u);
+    // 8. Before either table is initialized, fall back to text_tool_vma.
+    recomp::mem_w<uint64_t>(mod_base + kWsTableRva, 0ULL);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 0u * 8u, 0ULL);
+    recomp::mem_w<uint64_t>(mod_base + kBuiltinTableRva + 4u * 8u, 0ULL);
+    recomp::mem_w<uint64_t>(mod_base + kActiveToolRva, i_pencil);
+    const bool ok_fallback = recomp::apps::is_application_text_tool_active(mod_base);
+
+    // 9. Semantic-only profile (no text_tool_vma) loads cleanly with text=semantic.
+    auto reload_profile = [&](const std::string& json_text) -> uint64_t {
+        mm.reset_dynamic_modules_for_tests();
+        std::ofstream ofs(profiles_dir / "sai2_6b28887b.json", std::ios::trunc);
+        ofs << json_text;
+        ofs.close();
+        recomp::apps::set_application_profiles_directory(profiles_dir.string());
+        recomp::apps::register_application_overrides();
+        mm.register_recompiled_source(
+            "sai2_sem_probe.exe",
+            RegisteredRecompSource{pe_path.string(), "C:\\SAI2\\sai2_sem_probe.exe", nullptr, ""});
+        return mm.load_library_a("sai2_sem_probe.exe");
+    };
+    const uint64_t mod_sem_only = reload_profile(
+        "{\n"
+        "  \"schema_version\": 2,\n"
+        "  \"app_id\": \"sai2\",\n"
+        "  \"pe_timestamp\": \"0x6b28887b\",\n"
+        "  \"size_of_image\": \"0x10000\",\n"
+        "  \"active_tool_ptr_rva\": \"0x2000\",\n"
+        "  \"text_tool_semantic_supported\": \"1\",\n"
+        "  \"text_tool_builtin_table_rva\": \"0x4000\",\n"
+        "  \"text_tool_builtin_count\": \"10\",\n"
+        "  \"text_tool_type_offset\": \"0x1c\",\n"
+        "  \"text_tool_type_id\": \"5\",\n"
+        "  \"text_tool_name\": \"newtext\",\n"
+        "  \"text_tool_inner_offset\": \"0x30\",\n"
+        "  \"text_tool_name_offset\": \"0xa8\",\n"
+        "  \"text_tool_name_capacity\": \"16\"\n"
+        "}\n");
+    bool ok_sem_only = false;
+    std::string sem_only_summary;
+    if (mod_sem_only != 0) {
+        sem_only_summary = recomp::apps::get_last_application_profile_summary();
+        recomp::mem_w<uint64_t>(mod_sem_only + kBuiltinTableRva + 4u * 8u, w_newtext);
+        recomp::mem_w<uint64_t>(mod_sem_only + kActiveToolRva, i_newtext);
+        const bool is_txt = recomp::apps::is_application_text_tool_active(mod_sem_only);
+        recomp::mem_w<uint64_t>(mod_sem_only + kActiveToolRva, i_pencil);
+        const bool not_txt = !recomp::apps::is_application_text_tool_active(mod_sem_only);
+        ok_sem_only = (sem_only_summary.find("text=semantic ") != std::string::npos) &&
+                      is_txt && not_txt;
+    }
+
+    // 10. Invalid semantic config WITH valid text_tool_vma degrades to vma_only(semantic_invalid).
+    char deg_buf[1024];
+    std::snprintf(
+        deg_buf, sizeof(deg_buf),
+        "{\n"
+        "  \"schema_version\": 2,\n"
+        "  \"app_id\": \"sai2\",\n"
+        "  \"pe_timestamp\": \"0x6b28887b\",\n"
+        "  \"size_of_image\": \"0x10000\",\n"
+        "  \"active_tool_ptr_rva\": \"0x2000\",\n"
+        "  \"text_tool_vma\": \"0x%llx\",\n"
+        "  \"text_tool_semantic_supported\": \"1\",\n"
+        "  \"text_tool_builtin_table_rva\": \"0x4000\",\n"
+        "  \"text_tool_builtin_count\": \"0\",\n"
+        "  \"text_tool_type_offset\": \"0x1c\",\n"
+        "  \"text_tool_type_id\": \"5\",\n"
+        "  \"text_tool_name\": \"newtext\"\n"
+        "}\n",
+        static_cast<unsigned long long>(i_newtext));
+    const uint64_t mod_degraded = reload_profile(deg_buf);
+    bool ok_degraded = false;
+    std::string deg_summary;
+    if (mod_degraded != 0) {
+        deg_summary = recomp::apps::get_last_application_profile_summary();
+        recomp::mem_w<uint64_t>(mod_degraded + kActiveToolRva, i_newtext);
+        ok_degraded = (deg_summary.find("text=vma_only(semantic_invalid)") != std::string::npos) &&
+                      recomp::apps::is_application_text_tool_active(mod_degraded);
+    }
+
+    // 11. Invalid semantic config WITHOUT text_tool_vma fails closed atomically:
+    //     profile stays disabled(text_tool_semantic_invalid) AND stylus_slot_layout must NOT leak!
+    const uint64_t mod_atomic_reject = reload_profile(
+        "{\n"
+        "  \"schema_version\": 2,\n"
+        "  \"app_id\": \"sai2\",\n"
+        "  \"pe_timestamp\": \"0x6b28887b\",\n"
+        "  \"size_of_image\": \"0x10000\",\n"
+        "  \"active_tool_ptr_rva\": \"0x2000\",\n"
+        "  \"text_tool_semantic_supported\": \"1\",\n"
+        "  \"text_tool_builtin_table_rva\": \"0x4000\",\n"
+        "  \"text_tool_builtin_count\": \"0\",\n"
+        "  \"text_tool_type_offset\": \"0x1c\",\n"
+        "  \"text_tool_type_id\": \"5\",\n"
+        "  \"text_tool_name\": \"newtext\",\n"
+        "  \"tool_slot_override_supported\": \"1\",\n"
+        "  \"tool_slot_eraser_name\": \"eraser\",\n"
+        "  \"tool_slot_slots_rva\": \"0x2100\",\n"
+        "  \"tool_slot_workspace_index_rva\": \"0x2200\",\n"
+        "  \"tool_slot_workspace_table_rva\": \"0x3000\",\n"
+        "  \"tool_slot_workspace_stride\": \"0x80\",\n"
+        "  \"tool_slot_workspace_tools_offset\": \"0x28\",\n"
+        "  \"tool_slot_workspace_count_offset\": \"0x30\",\n"
+        "  \"tool_slot_workspace_capacity\": \"16\",\n"
+        "  \"tool_slot_inner_offset\": \"0x30\",\n"
+        "  \"tool_slot_bid_offset\": \"0x3c\",\n"
+        "  \"tool_slot_name_offset\": \"0xa8\",\n"
+        "  \"tool_slot_name_capacity\": \"16\",\n"
+        "  \"tool_slot_ref_tag\": \"0x90000000\",\n"
+        "  \"tool_slot_max_bid\": \"0x0fffffff\",\n"
+        "  \"tool_slot_count\": \"3\",\n"
+        "  \"tool_slot_override_mask\": \"0x6\"\n"
+        "}\n");
+    bool ok_atomic_reject = false;
+    std::string rej_summary;
+    if (mod_atomic_reject != 0) {
+        rej_summary = recomp::apps::get_last_application_profile_summary();
+        recomp::mem_w<uint64_t>(mod_atomic_reject + kActiveToolRva, i_newtext);
+        ok_atomic_reject =
+            (rej_summary == "disabled(text_tool_semantic_invalid)") &&
+            (recomp::apps::get_application_stylus_slot_layout() == nullptr) &&
+            !recomp::apps::is_application_text_tool_active(mod_atomic_reject);
+    }
+
+    mm.reset_dynamic_modules_for_tests();
+    recomp::apps::set_application_profiles_directory("");
+    vma.virtual_free(heap_va, 0, kMemRelease);
+    fs::remove_all(work_dir, ec);
+
+    const bool ok_summary = summary.find("text=semantic+vma") != std::string::npos;
+    if (!ok_summary || !ok_newtext || !ok_marquee || !ok_eraser || !ok_stale_collision ||
+        !ok_builtin_alone_reject || !ok_ws_fallback_and_wrap || !ok_wrong_type || !ok_wrong_name ||
+        !ok_fallback || !ok_sem_only || !ok_degraded || !ok_atomic_reject) {
+        std::fprintf(
+            stderr,
+            "[P3-G9] FAIL: summary='%s' newtext=%d marquee=%d eraser=%d stale_reject=%d "
+            "builtin_only=%d ws_wrap=%d wrong_type=%d wrong_name=%d fallback=%d "
+            "sem_only=%d('%s') degraded=%d('%s') atomic_reject=%d('%s')\n",
+            summary.c_str(), ok_newtext ? 1 : 0, ok_marquee ? 1 : 0, ok_eraser ? 1 : 0,
+            ok_stale_collision ? 1 : 0, ok_builtin_alone_reject ? 1 : 0,
+            ok_ws_fallback_and_wrap ? 1 : 0, ok_wrong_type ? 1 : 0, ok_wrong_name ? 1 : 0,
+            ok_fallback ? 1 : 0, ok_sem_only ? 1 : 0, sem_only_summary.c_str(),
+            ok_degraded ? 1 : 0, deg_summary.c_str(), ok_atomic_reject ? 1 : 0,
+            rej_summary.c_str());
+        return false;
+    }
+    std::printf("[P3-G9] text_semantic=ok shifted_vma=true stale_collision_rejected=true wrap_safe=true atomic_reject=true fallback=true\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1110,8 +1452,9 @@ int main(int argc, char** argv) {
     if (!test_gate6_ntdll_kernel_and_cleanroom_ini()) fail_mask |= (1u << 5);
     if (!test_gate7_four_locales_and_lpk_rdata()) fail_mask |= (1u << 6);
     if (!test_gate8_virtual_alloc_low32_and_commit_safety()) fail_mask |= (1u << 7);
+    if (!test_gate9_sai2_text_tool_semantic_binding(base_tmp)) fail_mask |= (1u << 8);
 
-    std::printf("[P3-SUITE] fail_mask=0x%x (g1_mod=%s g2_open=%s g3_save=%s g4_com=%s g5_gates=%s g6_os_ini=%s g7_i18n_lpk=%s g8_vma_low32=%s)\n",
+    std::printf("[P3-SUITE] fail_mask=0x%x (g1_mod=%s g2_open=%s g3_save=%s g4_com=%s g5_gates=%s g6_os_ini=%s g7_i18n_lpk=%s g8_vma_low32=%s g9_text_sem=%s)\n",
                 fail_mask,
                 (fail_mask & (1u << 0)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 1)) ? "FAIL" : "PASS",
@@ -1120,6 +1463,7 @@ int main(int argc, char** argv) {
                 (fail_mask & (1u << 4)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 5)) ? "FAIL" : "PASS",
                 (fail_mask & (1u << 6)) ? "FAIL" : "PASS",
-                (fail_mask & (1u << 7)) ? "FAIL" : "PASS");
+                (fail_mask & (1u << 7)) ? "FAIL" : "PASS",
+                (fail_mask & (1u << 8)) ? "FAIL" : "PASS");
     return static_cast<int>(fail_mask);
 }

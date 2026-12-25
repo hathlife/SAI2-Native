@@ -7,9 +7,11 @@
 #include "module_manager.hpp"
 #include "ntdll_kernel_hle.hpp"
 #include "application_runtime.hpp"
+#include "recomp_helpers.hpp"
 #include "sai2_sfl_layout.hpp"
 #include "win32_window_styles.hpp"
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -31,12 +33,27 @@ struct AppOverrideHooks {
     bool enforce_saf_file_dialogs = true;
 };
 
+struct TextToolSemanticLayout {
+    bool supported = false;
+    uint64_t builtin_table_rva = 0;
+    uint32_t builtin_count = 0;
+    uint64_t tool_inner_offset = 0;
+    uint64_t tool_type_offset = 0;
+    uint64_t tool_name_offset = 0;
+    uint64_t tool_name_capacity = 0;
+    uint32_t text_tool_type_id = 0;
+    std::array<char, 33> text_tool_name{};
+};
+
 struct Sai2RuntimeProfile {
     bool enabled = false;
     uint32_t pe_timestamp = 0;
     uint32_t size_of_image = 0;
     uint64_t active_tool_ptr_rva = 0;
     uint64_t text_tool_vma = 0;
+    uint64_t workspace_index_rva = 0;
+    uint64_t workspace_table_rva = 0;
+    std::string text_tool_status = "vma_only";
     std::string stylus_slot_status = "unavailable";
     std::string sfl_layout_status = "disabled";
     std::string sfl_menu_status = "disabled";
@@ -49,6 +66,7 @@ static std::string g_lpk_dir;
 static std::string g_profiles_dir;
 static recomp::i18n::LpkApplyResult g_last_lpk_result{};
 static Sai2RuntimeProfile g_active_profile{};
+static TextToolSemanticLayout g_text_tool_semantic{};
 static StylusSlotLayout g_stylus_slot_profile{};
 static SflWindowInfoLayout g_sfl_window_info_layout{};
 static SflMenuLayout g_sfl_menu_layout{};
@@ -163,8 +181,11 @@ bool sha256_matches(const std::string& expected_hex, const std::vector<uint8_t>&
 // the POC capability is unavailable on this build; malformed or unsafe values
 // reject the layout without disabling the existing text-tool profile.
 bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
-                               uint64_t image_size, StylusSlotLayout& out) {
+                               uint64_t image_size, StylusSlotLayout& out,
+                               uint64_t& out_ws_index_rva, uint64_t& out_ws_table_rva) {
     out = StylusSlotLayout{};
+    out_ws_index_rva = 0;
+    out_ws_table_rva = 0;
     bool present = false;
     bool enabled = false;
     if (!bool_field(json, "tool_slot_override_supported", enabled, present)) return false;
@@ -199,12 +220,12 @@ bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
     }
     if (slot_count64 == 0 || slot_count64 > 3) return false;
     if (slot_mask64 == 0 || (slot_mask64 & ~((1ULL << slot_count64) - 1ULL)) != 0) return false;
-    if (ws_stride == 0 || ws_stride > 0x10000 || ws_capacity == 0 || ws_capacity > 256 ||
+    if (ws_stride == 0 || ws_stride >= 0x10000 || ws_capacity == 0 || ws_capacity > 256 ||
         ws_tools_off > ws_stride || ws_stride - ws_tools_off < 8 ||
         ws_count_off > ws_stride || ws_stride - ws_count_off < 4) {
         return false;
     }
-    if (inner_off == 0 || inner_off > 0x10000 || bid_off > 0x10000 || name_off > 0x10000 ||
+    if (inner_off == 0 || inner_off >= 0x10000 || bid_off >= 0x10000 || name_off >= 0x10000 ||
         name_capacity == 0 || name_capacity > 32) {
         return false;
     }
@@ -244,7 +265,185 @@ bool parse_stylus_slot_profile(const std::string& json, uintptr_t image_base,
     out.slot_count = static_cast<uint32_t>(slot_count64);
     out.override_slot_mask = static_cast<uint32_t>(slot_mask64);
     for (size_t i = 0; i < eraser_name.size(); ++i) out.eraser_name[i] = eraser_name[i];
+    out_ws_index_rva = ws_index_rva;
+    out_ws_table_rva = ws_table_rva;
     return true;
+}
+
+bool is_valid_guest_va(uint64_t va, size_t bytes) noexcept {
+    return va >= 0x10000ULL && va < recomp::kGuestVaLimit &&
+           bytes <= recomp::kGuestVaLimit - va;
+}
+
+// Validate base_va before adding offset so NULL or wrapping high pointers can
+// never alias into [0x10000, kGuestVaLimit).
+bool is_valid_guest_field(uint64_t base_va, uint64_t offset, size_t bytes) noexcept {
+    return is_valid_guest_va(base_va, 1u) &&
+           offset < recomp::kGuestVaLimit &&
+           base_va <= recomp::kGuestVaLimit - offset &&
+           is_valid_guest_va(base_va + offset, bytes);
+}
+
+// Parse and validate semantic Text-tool binding (built-in tool pointer table +
+// inner type/name offsets). Shares wrapper->inner and inner->name offsets with
+// the workspace tool layout unless overridden explicitly.
+bool parse_text_tool_semantic_layout(const std::string& json, uint64_t image_size,
+                                     const StylusSlotLayout& slot_profile,
+                                     TextToolSemanticLayout& out) {
+    out = TextToolSemanticLayout{};
+    bool present = false;
+    bool enabled = false;
+    if (!bool_field(json, "text_tool_semantic_supported", enabled, present)) return false;
+    if (!present || !enabled) return true;
+
+    uint64_t builtin_table_rva = 0, builtin_count64 = 0;
+    uint64_t type_off = 0, type_id64 = 0;
+    if (!u64_field(json, "text_tool_builtin_table_rva", builtin_table_rva) ||
+        !u64_field(json, "text_tool_builtin_count", builtin_count64) ||
+        !u64_field(json, "text_tool_type_offset", type_off) ||
+        !u64_field(json, "text_tool_type_id", type_id64)) {
+        return false;
+    }
+    std::string text_name;
+    if (!extract_json_string(json, "text_tool_name", text_name) ||
+        text_name.empty() || text_name.size() >= out.text_tool_name.size()) {
+        return false;
+    }
+
+    uint64_t inner_off = slot_profile.supported ? slot_profile.tool_inner_offset : 0;
+    uint64_t name_off = slot_profile.supported ? slot_profile.tool_name_offset : 0;
+    uint64_t name_cap = slot_profile.supported ? slot_profile.tool_name_capacity : 0;
+    std::string opt_str;
+    if (extract_json_string(json, "text_tool_inner_offset", opt_str)) {
+        if (!parse_u64_field(opt_str, inner_off)) return false;
+    } else if (inner_off == 0 && extract_json_string(json, "tool_slot_inner_offset", opt_str)) {
+        if (!parse_u64_field(opt_str, inner_off)) return false;
+    }
+    if (extract_json_string(json, "text_tool_name_offset", opt_str)) {
+        if (!parse_u64_field(opt_str, name_off)) return false;
+    } else if (name_off == 0 && extract_json_string(json, "tool_slot_name_offset", opt_str)) {
+        if (!parse_u64_field(opt_str, name_off)) return false;
+    }
+    if (extract_json_string(json, "text_tool_name_capacity", opt_str)) {
+        if (!parse_u64_field(opt_str, name_cap)) return false;
+    } else if (name_cap == 0 && extract_json_string(json, "tool_slot_name_capacity", opt_str)) {
+        if (!parse_u64_field(opt_str, name_cap)) return false;
+    }
+
+    if (builtin_count64 == 0 || builtin_count64 > 64u) return false;
+    if (type_id64 == 0 || type_id64 > 0xFFFFu) return false;
+    if (inner_off == 0 || inner_off >= 0x10000u || type_off >= 0x10000u ||
+        name_off >= 0x10000u || name_cap == 0 || name_cap > 32u ||
+        text_name.size() >= name_cap) {
+        return false;
+    }
+    const uint64_t table_bytes = builtin_count64 * sizeof(uint64_t);
+    if (builtin_table_rva == 0 || builtin_table_rva > image_size ||
+        table_bytes > image_size - builtin_table_rva) {
+        return false;
+    }
+
+    out.supported = true;
+    out.builtin_table_rva = builtin_table_rva;
+    out.builtin_count = static_cast<uint32_t>(builtin_count64);
+    out.tool_inner_offset = inner_off;
+    out.tool_type_offset = type_off;
+    out.tool_name_offset = name_off;
+    out.tool_name_capacity = name_cap;
+    out.text_tool_type_id = static_cast<uint32_t>(type_id64);
+    for (size_t i = 0; i < text_name.size(); ++i) out.text_tool_name[i] = text_name[i];
+    return true;
+}
+
+bool inner_matches_text_tool(uint64_t inner_va, const TextToolSemanticLayout& sem) noexcept {
+    if (!is_valid_guest_field(inner_va, sem.tool_type_offset, sizeof(uint32_t)) ||
+        !is_valid_guest_field(inner_va, sem.tool_name_offset, sem.tool_name_capacity)) {
+        return false;
+    }
+    const uint32_t tool_type = recomp::mem_r<uint32_t>(inner_va + sem.tool_type_offset);
+    if (tool_type != sem.text_tool_type_id) return false;
+    for (size_t i = 0; i < sem.text_tool_name.size(); ++i) {
+        const char expected = sem.text_tool_name[i];
+        const char actual = recomp::mem_r<char>(inner_va + sem.tool_name_offset + i);
+        if (actual != expected) return false;
+        if (expected == '\0') return true;
+    }
+    return false;
+}
+
+// Resolves active_tool against the active workspace tool list. Used only as a
+// fallback when the built-in tool table has not yet initialized newtext; when
+// active_tool matches a live workspace tool's inner pointer, sets out_is_text
+// from its semantic type/name and returns true so stale text_tool_vma values
+// cannot misclassify a workspace brush as Text.
+bool resolve_active_tool_in_workspace(uint64_t image_base, uint64_t ws_index_rva,
+                                      uint64_t ws_table_rva, uint64_t active_tool,
+                                      const StylusSlotLayout& ws_layout,
+                                      const TextToolSemanticLayout& sem,
+                                      bool& out_is_text) noexcept {
+    if (!ws_layout.supported || ws_index_rva == 0 || ws_table_rva == 0) return false;
+    if (!is_valid_guest_field(image_base, ws_index_rva, sizeof(uint32_t))) return false;
+    const uint32_t ws_index = recomp::mem_r<uint32_t>(image_base + ws_index_rva);
+    if (ws_index >= ws_layout.workspace_capacity) return false;
+    if (!is_valid_guest_field(image_base, ws_table_rva, sizeof(uint64_t))) return false;
+    const uint64_t ws_table_va = image_base + ws_table_rva;
+    const uint64_t ws_entry_offset = static_cast<uint64_t>(ws_index) * ws_layout.workspace_stride;
+    if (!is_valid_guest_field(ws_table_va, ws_entry_offset, sizeof(uint64_t))) return false;
+    const uint64_t ws = recomp::mem_r<uint64_t>(ws_table_va + ws_entry_offset);
+    if (!is_valid_guest_field(ws, ws_layout.workspace_tools_offset, sizeof(uint64_t)) ||
+        !is_valid_guest_field(ws, ws_layout.workspace_count_offset, sizeof(uint32_t))) {
+        return false;
+    }
+    const uint64_t tools = recomp::mem_r<uint64_t>(ws + ws_layout.workspace_tools_offset);
+    const uint32_t count = recomp::mem_r<uint32_t>(ws + ws_layout.workspace_count_offset);
+    if (count == 0 || count > 256u || !is_valid_guest_va(tools, count * sizeof(uint64_t))) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t wrapper = recomp::mem_r<uint64_t>(tools + i * sizeof(uint64_t));
+        if (!is_valid_guest_field(wrapper, ws_layout.tool_inner_offset, sizeof(uint64_t))) {
+            continue;
+        }
+        const uint64_t inner = recomp::mem_r<uint64_t>(wrapper + ws_layout.tool_inner_offset);
+        if (inner == active_tool) {
+            out_is_text = inner_matches_text_tool(inner, sem);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Resolves active_tool against SAI2's static built-in tool pointer table
+// (0..9), where newtext (type=5, name="newtext") lives. Checked before mutable
+// workspace tool lists so periodic UI-thread polling avoids racing workspace
+// edits once built-in tools are initialized.
+bool resolve_active_tool_in_builtins(uint64_t image_base, uint64_t active_tool,
+                                     const TextToolSemanticLayout& sem,
+                                     bool& out_is_text) noexcept {
+    const size_t table_bytes = static_cast<size_t>(sem.builtin_count) * sizeof(uint64_t);
+    if (!is_valid_guest_field(image_base, sem.builtin_table_rva, table_bytes)) return false;
+    const uint64_t table_va = image_base + sem.builtin_table_rva;
+
+    bool saw_builtin_text_tool = false;
+    for (uint32_t i = 0; i < sem.builtin_count; ++i) {
+        const uint64_t wrapper = recomp::mem_r<uint64_t>(table_va + i * sizeof(uint64_t));
+        if (!is_valid_guest_field(wrapper, sem.tool_inner_offset, sizeof(uint64_t))) {
+            continue;
+        }
+        const uint64_t inner = recomp::mem_r<uint64_t>(wrapper + sem.tool_inner_offset);
+        if (!is_valid_guest_va(inner, 1u)) continue;
+        const bool is_text = inner_matches_text_tool(inner, sem);
+        if (is_text) saw_builtin_text_tool = true;
+        if (inner == active_tool) {
+            out_is_text = is_text;
+            return true;
+        }
+    }
+    if (saw_builtin_text_tool) {
+        out_is_text = false;
+        return true;
+    }
+    return false;
 }
 
 // The SFL virtual-style word is private heap layout, validated independently
@@ -297,6 +496,7 @@ bool parse_sfl_menu_layout(const std::string& json, SflMenuLayout& out) {
 void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
                               const std::vector<uint8_t>& raw_pe) {
     g_active_profile = Sai2RuntimeProfile{};
+    g_text_tool_semantic = TextToolSemanticLayout{};
     g_stylus_slot_profile = StylusSlotLayout{};
     g_sfl_window_info_layout = SflWindowInfoLayout{};
     g_sfl_menu_layout = SflMenuLayout{};
@@ -337,17 +537,16 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
         oss << ifs.rdbuf();
         const std::string content = oss.str();
 
-        std::string ts_str, soi_str, rva_str, vma_str;
+        std::string ts_str, soi_str, rva_str;
         if (!extract_json_string(content, "pe_timestamp", ts_str) ||
             !extract_json_string(content, "size_of_image", soi_str) ||
-            !extract_json_string(content, "active_tool_ptr_rva", rva_str) ||
-            !extract_json_string(content, "text_tool_vma", vma_str)) {
+            !extract_json_string(content, "active_tool_ptr_rva", rva_str)) {
             continue;
         }
 
-        uint64_t ts = 0, soi = 0, rva = 0, vma = 0;
+        uint64_t ts = 0, soi = 0, rva = 0;
         if (!parse_u64_field(ts_str, ts) || !parse_u64_field(soi_str, soi) ||
-            !parse_u64_field(rva_str, rva) || !parse_u64_field(vma_str, vma)) {
+            !parse_u64_field(rva_str, rva)) {
             continue;
         }
 
@@ -359,40 +558,89 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
             g_active_profile.status = "pe_sha256_mismatch";
             return;
         }
-        if (rva == 0 || vma == 0 || rva > pe_soi ||
-            pe_soi - rva < sizeof(uint64_t)) {
+        if (rva == 0 || rva > pe_soi || pe_soi - rva < sizeof(uint64_t)) {
             g_active_profile.status = "profile_rva_oob";
             return;
         }
+
+        uint64_t vma = 0;
+        bool vma_malformed = false;
+        std::string vma_str;
+        if (extract_json_string(content, "text_tool_vma", vma_str)) {
+            if (!parse_u64_field(vma_str, vma)) {
+                vma_malformed = true;
+                vma = 0;
+            }
+        }
+
+        // Parse all optional capability layouts into locals before committing
+        // any global state so an early rejection can never leave half-enabled
+        // capabilities behind.
         StylusSlotLayout slot_profile{};
-        if (!parse_stylus_slot_profile(content, mod.base, pe_soi, slot_profile)) {
-            g_active_profile.stylus_slot_status = "invalid";
+        uint64_t ws_index_rva = 0;
+        uint64_t ws_table_rva = 0;
+        std::string stylus_slot_status = "unavailable";
+        if (!parse_stylus_slot_profile(content, mod.base, pe_soi, slot_profile,
+                                       ws_index_rva, ws_table_rva)) {
+            stylus_slot_status = "invalid";
         } else if (slot_profile.supported) {
-            g_stylus_slot_profile = slot_profile;
-            g_active_profile.stylus_slot_status = "matched";
+            stylus_slot_status = "matched";
         }
+
+        TextToolSemanticLayout text_semantic{};
+        bool text_semantic_invalid = false;
+        std::string text_tool_status = "vma_only";
+        if (!parse_text_tool_semantic_layout(content, pe_soi, slot_profile, text_semantic)) {
+            text_semantic_invalid = true;
+            text_tool_status = vma != 0 ? "vma_only(semantic_invalid)" : "invalid";
+        } else if (text_semantic.supported) {
+            text_tool_status =
+                vma != 0 ? "semantic+vma" : (vma_malformed ? "semantic(vma_invalid)" : "semantic");
+        } else {
+            text_tool_status = vma != 0 ? "vma_only" : (vma_malformed ? "vma_invalid" : "disabled");
+        }
+        if (!text_semantic.supported && vma == 0) {
+            g_active_profile.status = text_semantic_invalid
+                                          ? "text_tool_semantic_invalid"
+                                          : (vma_malformed ? "text_tool_vma_invalid"
+                                                           : "text_tool_config_missing");
+            return;
+        }
+
         SflWindowInfoLayout sfl_layout{};
+        std::string sfl_layout_status = "disabled";
         if (!parse_sfl_window_info_layout(content, sfl_layout)) {
-            g_active_profile.sfl_layout_status = "invalid";
+            sfl_layout_status = "invalid";
         } else if (sfl_layout.supported) {
-            g_sfl_window_info_layout = sfl_layout;
-            g_active_profile.sfl_layout_status = "matched";
+            sfl_layout_status = "matched";
         }
+
         SflMenuLayout sfl_menu{};
+        std::string sfl_menu_status = "disabled";
         if (!parse_sfl_menu_layout(content, sfl_menu)) {
-            g_active_profile.sfl_menu_status = "invalid";
+            sfl_menu_status = "invalid";
         } else if (sfl_menu.supported) {
-            g_sfl_menu_layout = sfl_menu;
             char mbuf[32];
             std::snprintf(mbuf, sizeof(mbuf), "matched(0x%x)", sfl_menu.other_menu_id);
-            g_active_profile.sfl_menu_status = mbuf;
+            sfl_menu_status = mbuf;
         }
+
+        if (slot_profile.supported) g_stylus_slot_profile = slot_profile;
+        if (text_semantic.supported) g_text_tool_semantic = text_semantic;
+        if (sfl_layout.supported) g_sfl_window_info_layout = sfl_layout;
+        if (sfl_menu.supported) g_sfl_menu_layout = sfl_menu;
 
         g_active_profile.enabled = true;
         g_active_profile.pe_timestamp = static_cast<uint32_t>(ts);
         g_active_profile.size_of_image = static_cast<uint32_t>(soi);
         g_active_profile.active_tool_ptr_rva = rva;
         g_active_profile.text_tool_vma = vma;
+        g_active_profile.workspace_index_rva = ws_index_rva;
+        g_active_profile.workspace_table_rva = ws_table_rva;
+        g_active_profile.text_tool_status = std::move(text_tool_status);
+        g_active_profile.stylus_slot_status = std::move(stylus_slot_status);
+        g_active_profile.sfl_layout_status = std::move(sfl_layout_status);
+        g_active_profile.sfl_menu_status = std::move(sfl_menu_status);
         g_active_profile.status = "matched";
         return;
     }
@@ -427,14 +675,15 @@ std::string get_last_sai2_profile_summary() {
     if (!g_active_profile.enabled) {
         return "disabled(" + g_active_profile.status + ")";
     }
-    char buf[384];
+    char buf[448];
     std::snprintf(buf, sizeof(buf),
-                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx slot=%s sfl=%s menu=%s)",
+                  "matched(%s ts=0x%08x soi=0x%x rva=0x%llx vma=0x%llx text=%s slot=%s sfl=%s menu=%s)",
                   g_active_profile.profile_name.c_str(),
                   g_active_profile.pe_timestamp,
                   g_active_profile.size_of_image,
                   static_cast<unsigned long long>(g_active_profile.active_tool_ptr_rva),
                   static_cast<unsigned long long>(g_active_profile.text_tool_vma),
+                  g_active_profile.text_tool_status.c_str(),
                   g_active_profile.stylus_slot_status.c_str(),
                   g_active_profile.sfl_layout_status.c_str(),
                   g_active_profile.sfl_menu_status.c_str());
@@ -442,13 +691,28 @@ std::string get_last_sai2_profile_summary() {
 }
 
 bool is_sai2_text_tool_active(uint64_t image_base) noexcept {
-    if (!g_active_profile.enabled || image_base == 0) return false;
-    uint64_t active_tool = 0;
-    std::memcpy(&active_tool,
-                reinterpret_cast<const void*>(
-                    static_cast<uintptr_t>(image_base + g_active_profile.active_tool_ptr_rva)),
-                sizeof(active_tool));
-    return active_tool == g_active_profile.text_tool_vma;
+    if (!g_active_profile.enabled ||
+        !is_valid_guest_field(image_base, g_active_profile.active_tool_ptr_rva, sizeof(uint64_t))) {
+        return false;
+    }
+    const uint64_t active_ptr_va = image_base + g_active_profile.active_tool_ptr_rva;
+    const uint64_t active_tool = recomp::mem_r<uint64_t>(active_ptr_va);
+    if (!is_valid_guest_va(active_tool, 1u)) return false;
+
+    if (g_text_tool_semantic.supported) {
+        bool is_text = false;
+        if (resolve_active_tool_in_builtins(image_base, active_tool,
+                                            g_text_tool_semantic, is_text)) {
+            return is_text;
+        }
+        if (resolve_active_tool_in_workspace(image_base, g_active_profile.workspace_index_rva,
+                                             g_active_profile.workspace_table_rva, active_tool,
+                                             g_stylus_slot_profile, g_text_tool_semantic,
+                                             is_text)) {
+            return is_text;
+        }
+    }
+    return g_active_profile.text_tool_vma != 0 && active_tool == g_active_profile.text_tool_vma;
 }
 
 const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {

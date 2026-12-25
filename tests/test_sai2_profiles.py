@@ -43,15 +43,28 @@ class SflProfileTests(unittest.TestCase):
 
     def test_known_profile_fingerprints_are_distinct_and_named_by_timestamp(self) -> None:
         expected = {
-            "sai2_6b1540f5.json": ("0x6b1540f5", "0x00534000", "0x200a8"),
-            "sai2_6b28887b.json": ("0x6b28887b", "0x00536000", "0x200aa"),
+            "sai2_6b1540f5.json": ("0x6b1540f5", "0x00534000", "0x200a8", "0x488d40"),
+            "sai2_6b28887b.json": ("0x6b28887b", "0x00536000", "0x200aa", "0x48ae40"),
         }
-        for filename, (timestamp, size_of_image, other_menu_id) in expected.items():
+        for filename, (timestamp, size_of_image, other_menu_id, builtin_table_rva) in expected.items():
             profile = json.loads((PROFILES / filename).read_text(encoding="utf8"))
             self.assertEqual(profile["pe_timestamp"], timestamp)
             self.assertEqual(profile["size_of_image"], size_of_image)
             self.assertEqual(profile["sfl_other_menu_id"], other_menu_id)
+            self.assertEqual(profile["text_tool_semantic_supported"], "1")
+            self.assertEqual(profile["text_tool_builtin_table_rva"], builtin_table_rva)
+            self.assertEqual(profile["text_tool_builtin_count"], "10")
+            self.assertEqual(profile["text_tool_type_offset"], "0x1c")
+            self.assertEqual(profile["text_tool_type_id"], "5")
+            self.assertEqual(profile["text_tool_name"], "newtext")
             self.assertEqual(len(profile["sha256"]), 64)
+
+    def test_text_tool_semantic_layout_stays_app_owned(self) -> None:
+        runtime_boundary = (REPO / "runtime" / "include" / "application_runtime.hpp").read_text(
+            encoding="utf8"
+        )
+        self.assertNotIn("TextToolSemanticLayout", runtime_boundary)
+        self.assertNotIn("text_tool_builtin_table_rva", runtime_boundary)
 
     def test_host_menu_strings_exist_in_all_four_locales(self) -> None:
         required_keys = (
