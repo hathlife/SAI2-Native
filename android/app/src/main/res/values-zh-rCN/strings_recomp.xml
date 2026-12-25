@@ -52,4 +52,9 @@
     <string name="recomp_stylus_failed">无法保存手写笔映射。</string>
     <string name="recomp_stylus_slot_override">将 SAI 备用工具槽设为 Eraser（POC）</string>
     <string name="recomp_stylus_slot_override_note">仅在内存中覆盖；可能影响笔/鼠标的备用工具切换。关闭后会恢复保存的原始槽值。</string>
+    <string name="recomp_delete_confirm_title">删除</string>
+    <string name="recomp_delete_confirm_single_file">确定要永久删除“%1$s”吗？此操作无法撤销。</string>
+    <string name="recomp_delete_confirm_single_folder">确定要永久删除文件夹“%1$s”及其中的所有内容吗？此操作无法撤销。</string>
+    <string name="recomp_delete_confirm_multiple">确定要永久删除这 %1$d 个项目吗？\n\n%2$s\n\n此操作无法撤销。</string>
+    <string name="recomp_delete_confirm_button">删除</string>
 </resources>

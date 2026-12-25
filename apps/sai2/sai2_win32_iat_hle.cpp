@@ -29,6 +29,7 @@
 #include "stylus_slot_override.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
+#include "win32_shell_constants.hpp"
 #include "win32_status.hpp"
 #include "win32_window_styles.hpp"
 
@@ -4424,9 +4425,16 @@ constexpr uint16_t kPidlMagic = 0x5346u;
 constexpr uint16_t kItemComponent = 1u;
 constexpr uint16_t kItemDrive = 2u;
 constexpr uint16_t kItemUsersFiles = 3u;
-constexpr uint32_t kSfgaoFolder = 0x20000000u;
-constexpr uint32_t kSfgaoFileSystem = 0x40000000u;
-constexpr uint32_t kSfgaoHasSubfolder = 0x80000000u;
+
+struct DeleteConfirmState {
+    std::mutex mu;
+    recomp::host::HostDeleteConfirmCallback cb;
+};
+
+DeleteConfirmState& delete_confirm_state() {
+    static DeleteConfirmState s;
+    return s;
+}
 
 struct PidlItemHeader {
     uint16_t cb;
@@ -4496,6 +4504,214 @@ std::u16string join_path(const std::u16string& base, const std::u16string& leaf)
     if (leaf.empty()) return base;
     if (base.back() == u'\\') return base + leaf;
     return base + u"\\" + leaf;
+}
+
+bool is_protected_shell_root(const std::u16string& win_path, bool users_files = false) {
+    std::u16string norm = win_path;
+    for (char16_t& ch : norm) if (ch == u'/') ch = u'\\';
+    while (norm.size() > 4u && (norm.rfind(u"\\\\?\\", 0) == 0u || norm.rfind(u"\\??\\", 0) == 0u)) {
+        norm.erase(0, 4u);
+    }
+    while (!norm.empty() && norm.back() == u'\\') norm.pop_back();
+    if (norm.empty()) return true;
+    if (norm.size() == 2u && norm[1] == u':') return true;
+    const std::u16string low = lower_u16(norm);
+    if (users_files && low == u"c:\\users\\sai2") return true;
+    if (low == u"s:\\saf") return true;
+    return false;
+}
+
+bool is_valid_windows_filename(const std::u16string& name) {
+    if (name.empty() || name == u"." || name == u"..") return false;
+    if (name.back() == u' ' || name.back() == u'.') return false;
+    for (char16_t ch : name) {
+        if (ch < 0x20u) return false;
+        switch (ch) {
+        case u'\\': case u'/': case u':': case u'*':
+        case u'?': case u'"': case u'<': case u'>': case u'|':
+            return false;
+        default:
+            break;
+        }
+    }
+    const size_t dot = name.find(u'.');
+    std::u16string stem = lower_u16(dot == std::u16string::npos ? name : name.substr(0, dot));
+    while (!stem.empty() && stem.back() == u' ') stem.pop_back();
+    if (stem == u"con" || stem == u"prn" || stem == u"aux" || stem == u"nul") return false;
+    if (stem.size() == 4u &&
+        ((stem[0] == u'c' && stem[1] == u'o' && stem[2] == u'm') ||
+         (stem[0] == u'l' && stem[1] == u'p' && stem[2] == u't')) &&
+        stem[3] >= u'1' && stem[3] <= u'9') {
+        return false;
+    }
+    return true;
+}
+
+std::u16string extract_win_leaf(const std::u16string& path) {
+    std::u16string norm = path;
+    while (!norm.empty() && (norm.back() == u'\\' || norm.back() == u'/')) norm.pop_back();
+    const size_t sep = norm.find_last_of(u"\\/");
+    return (sep == std::u16string::npos) ? norm : norm.substr(sep + 1);
+}
+
+uint32_t compute_sfgao(const std::u16string& target, const std::u16string& leaf,
+                       bool users_files, const struct stat& st) {
+    using namespace recomp::win32;
+    const bool is_dir = S_ISDIR(st.st_mode);
+    const bool protected_root = is_protected_shell_root(target, users_files);
+    uint32_t bits = kSfgaoFileSystem;
+    if (is_dir) {
+        bits |= kSfgaoFolder | kSfgaoHasSubfolder | kSfgaoDropTarget;
+    }
+    if (!protected_root) {
+        bits |= kSfgaoCanCopy | kSfgaoCanMove | kSfgaoCanRename | kSfgaoCanDelete;
+    }
+    if (!leaf.empty() && leaf.front() == u'.') {
+        bits |= kSfgaoHidden;
+    }
+    return bits;
+}
+
+std::string resolve_parent_plus_leaf_host(const std::u16string& win_path) {
+    const std::string utf8 = recomp::io::utf16_to_utf8(win_path.c_str());
+    const size_t sep = utf8.find_last_of("\\/");
+    if (sep != std::string::npos && sep + 1 < utf8.size()) {
+        const std::string parent_host = resolve_win_path_to_host(utf8.substr(0, sep), true);
+        return parent_host + "/" + utf8.substr(sep + 1);
+    }
+    return resolve_win_path_to_host(utf8, false);
+}
+
+bool is_same_or_descendant_host(const std::string& ancestor, const std::string& candidate) {
+    if (ancestor.empty() || candidate.size() < ancestor.size()) return false;
+    if (candidate.compare(0, ancestor.size(), ancestor) != 0) return false;
+    return candidate.size() == ancestor.size() || candidate[ancestor.size()] == '/';
+}
+
+#if defined(__linux__) || defined(__ANDROID__)
+bool delete_host_tree(const std::string& path, int depth = 0) {
+    if (depth > 64 || path.empty() || path == "/") return false;
+    struct stat st{};
+    if (lstat(path.c_str(), &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path.c_str()) == 0;
+    }
+    DIR* dir = opendir(path.c_str());
+    if (!dir) return false;
+    bool all_ok = true;
+    while (struct dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+        if (!delete_host_tree(path + "/" + name, depth + 1)) {
+            all_ok = false;
+        }
+    }
+    closedir(dir);
+    return all_ok && (rmdir(path.c_str()) == 0);
+}
+
+bool ensure_host_dir_recursive(const std::string& dir_path) {
+    if (dir_path.empty()) return false;
+    struct stat st{};
+    if (stat(dir_path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    const size_t slash = dir_path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        if (!ensure_host_dir_recursive(dir_path.substr(0, slash))) return false;
+    }
+    return mkdir(dir_path.c_str(), 0755) == 0 || errno == EEXIST;
+}
+
+bool copy_host_file(const std::string& src, const std::string& dst) {
+    const size_t slash = dst.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        if (!ensure_host_dir_recursive(dst.substr(0, slash))) return false;
+    }
+    std::FILE* fi = std::fopen(src.c_str(), "rb");
+    if (!fi) return false;
+    std::FILE* fo = std::fopen(dst.c_str(), "wb");
+    if (!fo) {
+        std::fclose(fi);
+        return false;
+    }
+    uint8_t buf[16384];
+    size_t n = 0;
+    bool ok = true;
+    while ((n = std::fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (std::fwrite(buf, 1, n, fo) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (std::ferror(fi)) ok = false;
+    std::fclose(fo);
+    std::fclose(fi);
+    return ok;
+}
+
+bool copy_host_tree(const std::string& src, const std::string& dst, int depth = 0) {
+    if (depth > 64 || src.empty() || dst.empty()) return false;
+    if (is_same_or_descendant_host(src, dst)) return false;
+    struct stat st{};
+    if (lstat(src.c_str(), &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        return copy_host_file(src, dst);
+    }
+    if (!ensure_host_dir_recursive(dst)) return false;
+    DIR* dir = opendir(src.c_str());
+    if (!dir) return false;
+    bool all_ok = true;
+    while (struct dirent* ent = readdir(dir)) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+        if (!copy_host_tree(src + "/" + name, dst + "/" + name, depth + 1)) {
+            all_ok = false;
+        }
+    }
+    closedir(dir);
+    return all_ok;
+}
+#endif
+
+std::u16string make_unique_collision_win_path(const std::u16string& desired_win, bool is_dir) {
+    struct stat st{};
+    if (!stat_host_path(desired_win, nullptr, &st)) return desired_win;
+    const size_t sep = desired_win.find_last_of(u"\\/");
+    const std::u16string parent = (sep == std::u16string::npos) ? std::u16string() : desired_win.substr(0, sep);
+    const std::u16string leaf = (sep == std::u16string::npos) ? desired_win : desired_win.substr(sep + 1);
+    std::u16string stem = leaf;
+    std::u16string ext;
+    if (!is_dir) {
+        const size_t dot = leaf.find_last_of(u'.');
+        if (dot != std::u16string::npos && dot > 0) {
+            stem = leaf.substr(0, dot);
+            ext = leaf.substr(dot);
+        }
+    }
+    for (int n = 2; n < 10000; ++n) {
+        const std::u16string suffix = u" (" + recomp::io::utf8_to_utf16(std::to_string(n)) + u")";
+        const std::u16string cand = join_path(parent, stem + suffix + ext);
+        if (!stat_host_path(cand, nullptr, &st)) return cand;
+    }
+    return desired_win;
+}
+
+std::vector<std::u16string> read_double_nul_u16_list(uint64_t va) {
+    std::vector<std::u16string> out;
+    if (!va) return out;
+    const auto* p = reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(va));
+    constexpr size_t kMaxPaths = 4096u;
+    constexpr size_t kMaxChars = 32768u;
+    while (out.size() < kMaxPaths && *p != 0) {
+        size_t len = 0;
+        while (len < kMaxChars && p[len] != 0) ++len;
+        if (len == 0 || len == kMaxChars) break;
+        std::u16string item(p, len);
+        for (char16_t& ch : item) if (ch == u'/') ch = u'\\';
+        while (item.size() > 3u && item.back() == u'\\') item.pop_back();
+        if (!item.empty()) out.push_back(std::move(item));
+        p += len + 1u;
+    }
+    return out;
 }
 
 bool make_pidl(const std::vector<PidlComponent>& comps, uint64_t* out_va) {
@@ -4663,6 +4879,7 @@ void isf_BindToObject(CPUContext* c);
 void isf_EnumObjects(CPUContext* c);
 void isf_GetAttributesOf(CPUContext* c);
 void isf_GetDisplayNameOf(CPUContext* c);
+void isf_SetNameOf(CPUContext* c);
 void isf_EnumNext(CPUContext* c);
 void isf_EnumNotImpl(CPUContext* c) { note_api(3, "IShellFolder::IEnumIDList_notimpl"); c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kENotImpl); }
 
@@ -4682,6 +4899,7 @@ uint64_t get_shell_folder_vtable() {
     v[5] = mm.register_hle_export("shell32.dll", "__isf_BindToObject", &isf_BindToObject);
     v[9] = mm.register_hle_export("shell32.dll", "__isf_GetAttributesOf", &isf_GetAttributesOf);
     v[11] = mm.register_hle_export("shell32.dll", "__isf_GetDisplayNameOf", &isf_GetDisplayNameOf);
+    v[12] = mm.register_hle_export("shell32.dll", "__isf_SetNameOf", &isf_SetNameOf);
     vtbl = reinterpret_cast<uintptr_t>(v);
     return vtbl;
 }
@@ -4787,8 +5005,9 @@ void isf_ParseDisplayName(CPUContext* c) {
     if (!make_pidl(comps, &pidl)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     if (a5(c)) *ptr_of<uint32_t>(a5(c)) = static_cast<uint32_t>(input.size());
     if (a7(c)) {
-        uint32_t attributes = kSfgaoFileSystem;
-        if (S_ISDIR(target_st.st_mode)) attributes |= kSfgaoFolder;
+        const bool is_users_files = !comps.empty() && comps.front().kind == kItemUsersFiles;
+        const std::u16string leaf = extract_win_leaf(target);
+        const uint32_t attributes = compute_sfgao(target, leaf, is_users_files, target_st);
         *ptr_of<uint32_t>(a7(c)) &= attributes;
     }
     *ppidl = pidl;
@@ -4918,26 +5137,93 @@ void isf_GetAttributesOf(CPUContext* c) {
     for (uint32_t i = 0; i < cidl; ++i) {
         if (!pidls || !pidls[i]) { actual = 0; break; }
         std::u16string target;
-        if (!decode_pidl(pidls[i], base, &target, nullptr)) { actual = 0; break; }
-        std::string host;
+        std::u16string leaf;
+        bool users_files = false;
+        if (!decode_pidl(pidls[i], base, &target, &leaf, &users_files)) { actual = 0; break; }
         struct stat st{};
-        const bool ok = is_dir_host(target, &host, &st);
-        (void)ok; // false for ordinary files; st still describes them
-        uint32_t bits = kSfgaoFileSystem;
-        if (stat(host.c_str(), &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                bits |= kSfgaoFolder;
-                // HASSUBFOLDER is advisory; reporting it for directories lets
-                // SAI request expansion without an extra synchronous probe.
-                bits |= kSfgaoHasSubfolder;
-            }
-        } else {
-            bits = 0;
+        uint32_t bits = 0u;
+        if (stat_host_path(target, nullptr, &st)) {
+            bits = compute_sfgao(target, leaf, users_files, st);
         }
         actual &= bits;
     }
     *mask &= actual;
     c->gpr[0] = 0ULL;
+}
+
+void isf_SetNameOf(CPUContext* c) {
+    note_api(3, "IShellFolder::SetNameOf");
+    using namespace shell_hle;
+    auto* ppidl_out = ptr_of<uint64_t>(a6(c));
+    if (ppidl_out) *ppidl_out = 0;
+    std::u16string base;
+    if (!folder_path(a1(c), &base) || base.empty()) {
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
+        return;
+    }
+    std::u16string old_full, old_leaf;
+    bool old_users = false;
+    if (!a3(c) || !decode_pidl(a3(c), base, &old_full, &old_leaf, &old_users) ||
+        old_leaf.empty() || is_protected_shell_root(old_full, old_users)) {
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
+        return;
+    }
+    const auto* raw_name = ptr_of<const char16_t>(a4(c));
+    if (!raw_name) {
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
+        return;
+    }
+    const std::u16string new_name(raw_name);
+    if (!is_valid_windows_filename(new_name)) {
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg);
+        return;
+    }
+    std::string old_host;
+    struct stat old_st{};
+    if (!stat_host_path(old_full, &old_host, &old_st)) {
+        c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrFileNotFound);
+        return;
+    }
+    const std::u16string new_full = join_path(base, new_name);
+    if (new_name != old_leaf) {
+        const bool case_only = (lower_u16(new_name) == lower_u16(old_leaf));
+        if (!case_only && stat_host_path(new_full, nullptr, nullptr)) {
+            c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrAlreadyExists);
+            return;
+        }
+#if defined(__linux__) || defined(__ANDROID__)
+        const size_t slash = old_host.find_last_of('/');
+        const std::string parent_host = (slash == std::string::npos)
+            ? resolve_win_path_to_host(recomp::io::utf16_to_utf8(base.c_str()), true)
+            : old_host.substr(0, slash);
+        const std::string dst_host = parent_host + "/" + recomp::io::utf16_to_utf8(new_name.c_str());
+        if (old_host != dst_host) {
+            struct stat dst_st{};
+            if (lstat(dst_host.c_str(), &dst_st) == 0 &&
+                (dst_st.st_dev != old_st.st_dev || dst_st.st_ino != old_st.st_ino)) {
+                c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kHrAlreadyExists);
+                return;
+            }
+            if (rename(old_host.c_str(), dst_host.c_str()) != 0) {
+                const recomp::win32::HRESULT hr =
+                    (errno == EEXIST || errno == ENOTEMPTY) ? recomp::win32::kHrAlreadyExists
+                  : (errno == ENOENT ? recomp::win32::kHrFileNotFound : recomp::win32::kEAccessDenied);
+                c->gpr[0] = recomp::win32::hresult_to_guest_rax(hr);
+                return;
+            }
+        }
+#endif
+    }
+    if (ppidl_out) {
+        std::vector<PidlComponent> one{PidlComponent{kItemComponent, new_name}};
+        uint64_t new_pidl = 0;
+        if (!make_pidl(one, &new_pidl)) {
+            c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory);
+            return;
+        }
+        *ppidl_out = new_pidl;
+    }
+    c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kSOk);
 }
 
 void isf_GetDisplayNameOf(CPUContext* c) {
@@ -4951,7 +5237,10 @@ void isf_GetDisplayNameOf(CPUContext* c) {
     std::u16string full, leaf;
     if (!decode_pidl(a2(c), base, &full, &leaf)) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEInvalidArg); return; }
     const uint32_t flags = static_cast<uint32_t>(a3(c));
-    std::u16string value = ((flags & 0x8000u) != 0u && (flags & 1u) == 0u) || leaf.empty() ? full : leaf;
+    std::u16string value =
+        ((flags & recomp::win32::kShgdnForParsing) != 0u && (flags & recomp::win32::kShgdnInFolder) == 0u) ||
+            leaf.empty()
+        ? full : leaf;
     auto* dup = static_cast<char16_t*>(recomp::mem::hle_calloc(value.size() + 1u, sizeof(char16_t)));
     if (!dup) { c->gpr[0] = recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory); return; }
     std::memcpy(dup, value.data(), value.size() * sizeof(char16_t));
@@ -5002,6 +5291,196 @@ void sh32_SHGetDesktopFolder(CPUContext* c) {
     const uint64_t obj = get_or_create_desktop_shell_folder();
     *ptr_of<uint64_t>(a1(c)) = obj;
     c->gpr[0] = obj ? 0ULL : recomp::win32::hresult_to_guest_rax(recomp::win32::kEOutOfMemory);
+}
+
+void sh32_SHFileOperationW(CPUContext* c) {
+    note_api(3, "shell32!SHFileOperationW");
+    using namespace shell_hle;
+    using namespace recomp::win32;
+    struct ShFileOpStructW64 {
+        uint64_t hwnd;
+        uint32_t wFunc;
+        uint32_t _pad0;
+        uint64_t pFrom;
+        uint64_t pTo;
+        uint16_t fFlags;
+        uint16_t _pad1;
+        int32_t fAnyOperationsAborted;
+        uint64_t hNameMappings;
+        uint64_t lpszProgressTitle;
+    };
+    static_assert(sizeof(ShFileOpStructW64) == 0x38);
+    auto* op = ptr_of<ShFileOpStructW64>(a1(c));
+    if (!op) {
+        c->gpr[0] = kErrorInvalidParameter;
+        return;
+    }
+    op->fAnyOperationsAborted = 0;
+    const auto from_paths = read_double_nul_u16_list(op->pFrom);
+    if (from_paths.empty()) {
+        c->gpr[0] = kErrorInvalidParameter;
+        return;
+    }
+    const uint16_t flags = op->fFlags;
+
+    if (op->wFunc == kFoDelete) {
+        struct DeleteTarget {
+            std::u16string win_path;
+            std::string host_path;
+            std::string display_name;
+            bool is_dir = false;
+        };
+        std::vector<DeleteTarget> targets;
+        targets.reserve(from_paths.size());
+        std::vector<std::string> display_names;
+        display_names.reserve(from_paths.size());
+        bool any_dir = false;
+        for (const auto& wp : from_paths) {
+            if (is_protected_shell_root(wp, false)) {
+                c->gpr[0] = kErrorAccessDenied;
+                return;
+            }
+            std::string host;
+            struct stat st{};
+            if (!stat_host_path(wp, &host, &st)) {
+                c->gpr[0] = kErrorFileNotFound;
+                return;
+            }
+            if (host.empty() || host == "/") {
+                c->gpr[0] = kErrorAccessDenied;
+                return;
+            }
+            const bool is_dir = S_ISDIR(st.st_mode);
+            if (is_dir) any_dir = true;
+            const std::string leaf_utf8 = recomp::io::utf16_to_utf8(extract_win_leaf(wp).c_str());
+            display_names.push_back(leaf_utf8.empty() ? recomp::io::utf16_to_utf8(wp.c_str()) : leaf_utf8);
+            targets.push_back(DeleteTarget{wp, host, display_names.back(), is_dir});
+        }
+        if ((flags & kFofNoConfirmation) == 0u) {
+            recomp::host::HostDeleteConfirmCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(delete_confirm_state().mu);
+                cb = delete_confirm_state().cb;
+            }
+            if (cb) {
+                const bool permanent = (flags & kFofAllowUndo) == 0u;
+                if (!cb(display_names, any_dir, permanent)) {
+                    op->fAnyOperationsAborted = 1;
+                    c->gpr[0] = kErrorCancelled;
+                    return;
+                }
+            }
+        }
+#if defined(__linux__) || defined(__ANDROID__)
+        for (const auto& t : targets) {
+            if (!delete_host_tree(t.host_path)) {
+                c->gpr[0] = (errno == ENOENT) ? kErrorFileNotFound : kErrorAccessDenied;
+                return;
+            }
+        }
+        c->gpr[0] = kErrorSuccess;
+#else
+        c->gpr[0] = kErrorAccessDenied;
+#endif
+        return;
+    }
+
+    const auto to_paths = read_double_nul_u16_list(op->pTo);
+    if (to_paths.empty()) {
+        c->gpr[0] = kErrorInvalidParameter;
+        return;
+    }
+
+    if (op->wFunc == kFoRename) {
+        if (from_paths.size() != 1u || is_protected_shell_root(from_paths[0], false)) {
+            c->gpr[0] = kErrorInvalidParameter;
+            return;
+        }
+        const uint32_t mv_flags = (flags & kFofNoConfirmation) ? kMoveFileReplaceExisting : 0u;
+        const bool ok = hle_MoveFileExW(from_paths[0].c_str(), to_paths[0].c_str(), mv_flags);
+        const uint32_t err = hle_GetLastError();
+        c->gpr[0] = ok ? kErrorSuccess : (err != kErrorSuccess ? err : kErrorAccessDenied);
+        return;
+    }
+
+    if (op->wFunc == kFoMove || op->wFunc == kFoCopy) {
+        const bool multi_dest = (flags & kFofMultiDestFiles) != 0u;
+        const bool rename_on_collision = (flags & kFofRenameOnCollision) != 0u;
+        struct stat to0_st{};
+        const bool to0_is_dir = !multi_dest && stat_host_path(to_paths[0], nullptr, &to0_st) && S_ISDIR(to0_st.st_mode);
+        for (size_t i = 0; i < from_paths.size(); ++i) {
+            const std::u16string& src_win = from_paths[i];
+            if (is_protected_shell_root(src_win, false)) {
+                c->gpr[0] = kErrorAccessDenied;
+                return;
+            }
+            std::string src_host;
+            struct stat src_st{};
+            if (!stat_host_path(src_win, &src_host, &src_st)) {
+                c->gpr[0] = kErrorFileNotFound;
+                return;
+            }
+            const bool is_dir = S_ISDIR(src_st.st_mode);
+            std::u16string dst_win;
+            if (multi_dest) {
+                if (i >= to_paths.size()) {
+                    c->gpr[0] = kErrorInvalidParameter;
+                    return;
+                }
+                dst_win = to_paths[i];
+            } else if (to0_is_dir || from_paths.size() > 1u) {
+                dst_win = join_path(to_paths[0], extract_win_leaf(src_win));
+            } else {
+                dst_win = to_paths[0];
+            }
+            if (rename_on_collision) {
+                dst_win = make_unique_collision_win_path(dst_win, is_dir);
+            }
+            const std::string dst_host = resolve_parent_plus_leaf_host(dst_win);
+            if (is_dir && is_same_or_descendant_host(src_host, dst_host)) {
+                c->gpr[0] = kDeDestSubtree;
+                return;
+            }
+            if (op->wFunc == kFoCopy && src_host == dst_host) {
+                c->gpr[0] = kDeSameFile;
+                return;
+            }
+#if defined(__linux__) || defined(__ANDROID__)
+            if (op->wFunc == kFoCopy) {
+                if (!copy_host_tree(src_host, dst_host)) {
+                    c->gpr[0] = kErrorAccessDenied;
+                    return;
+                }
+            } else {
+                const size_t slash = dst_host.find_last_of('/');
+                if (slash != std::string::npos && slash > 0) {
+                    ensure_host_dir_recursive(dst_host.substr(0, slash));
+                }
+                if (src_host != dst_host) {
+                    if (rename(src_host.c_str(), dst_host.c_str()) != 0) {
+                        if (errno == EXDEV) {
+                            if (!copy_host_tree(src_host, dst_host) || !delete_host_tree(src_host)) {
+                                c->gpr[0] = kErrorAccessDenied;
+                                return;
+                            }
+                        } else {
+                            c->gpr[0] = (errno == ENOENT) ? kErrorFileNotFound : kErrorAccessDenied;
+                            return;
+                        }
+                    }
+                }
+            }
+            recomp::dialog::SafLeaseTable::instance().flush_if_leased(recomp::io::utf16_to_utf8(dst_win.c_str()));
+#else
+            c->gpr[0] = kErrorAccessDenied;
+            return;
+#endif
+        }
+        c->gpr[0] = kErrorSuccess;
+        return;
+    }
+
+    c->gpr[0] = kErrorInvalidParameter; // Unsupported wFunc
 }
 
 void shlw_StrRetToBufW(CPUContext* c) {
@@ -5528,7 +6007,7 @@ void register_sai2_win32_iat_hle() {
         reg("shell32.dll", "SHGetPathFromIDListW", &sh32_SHGetPathFromIDListW);
         reg("shell32.dll", "SHGetDesktopFolder", &sh32_SHGetDesktopFolder);
         reg("shell32.dll", "SHGetSettings", &sh32_ret_zero);
-        reg("shell32.dll", "SHFileOperationW", &sh32_ret_zero);
+        reg("shell32.dll", "SHFileOperationW", &sh32_SHFileOperationW);
 
         // ---- 6. ole32.dll (all 13 imports; OleInitialize/CoCreateInstance/CoTaskMem* already registered) ----
         reg("ole32.dll", "OleUninitialize", &ole_ret_s_ok);
@@ -5730,6 +6209,12 @@ void configure_sai2_host_menu(bool enabled,
 
 void set_sai2_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept {
     host_menu_state().callback.store(cb, std::memory_order_release);
+}
+
+void set_sai2_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb) {
+    auto& s = shell_hle::delete_confirm_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.cb = std::move(cb);
 }
 
 void notify_sai2_desktop_metrics_changed() noexcept {

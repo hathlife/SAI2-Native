@@ -22,6 +22,11 @@ object RecompNativeBridge {
     @Volatile
     var hostDialogHandler: ((Long, Boolean, String, String) -> Unit)? = null
 
+    // Called from the Guest thread when SHFileOperationW(FO_DELETE) requests a
+    // native confirmation prompt (Plan A). Completed via nativeCompleteHostDeleteConfirm.
+    @Volatile
+    var hostDeleteConfirmHandler: ((Long, Array<String>, Boolean, Boolean) -> Unit)? = null
+
     @Volatile
     var safFlushHandler: ((String, ByteArray) -> Boolean)? = null
 
@@ -51,6 +56,20 @@ object RecompNativeBridge {
             handler(requestId, isSave, defaultName, defaultExt)
         } catch (_: Throwable) {
             nativeCompleteHostDialogRequest(requestId, "")
+        }
+    }
+
+    @JvmStatic
+    fun onHostDeleteConfirmRequest(requestId: Long, items: Array<String>, anyDir: Boolean, permanent: Boolean) {
+        val handler = hostDeleteConfirmHandler
+        if (handler == null) {
+            nativeCompleteHostDeleteConfirm(requestId, false)
+            return
+        }
+        try {
+            handler(requestId, items, anyDir, permanent)
+        } catch (_: Throwable) {
+            nativeCompleteHostDeleteConfirm(requestId, false)
         }
     }
 
@@ -186,6 +205,9 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeCompleteHostDialogRequest(requestId: Long, chosenWinPath: String)
+
+    @JvmStatic
+    external fun nativeCompleteHostDeleteConfirm(requestId: Long, confirmed: Boolean)
 
     @JvmStatic
     external fun nativeLoadRealSai2(peHostPath: String, soHostPath: String): String

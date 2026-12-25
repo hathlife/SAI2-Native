@@ -111,6 +111,10 @@ void set_application_host_menu_action_callback(recomp::host::HostMenuActionCallb
     recomp::os::set_sai2_host_menu_action_callback(cb);
 }
 
+void set_application_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb) {
+    recomp::os::set_sai2_delete_confirm_callback(std::move(cb));
+}
+
 void notify_application_desktop_metrics_changed() noexcept {
     recomp::os::notify_sai2_desktop_metrics_changed();
 }

@@ -23,11 +23,14 @@
 #include "host_presentation_policy.hpp"
 #include "ime_bridge.hpp"
 #include "module_manager.hpp"
+#include "ntdll_kernel_hle.hpp"
 #include "sai2_owned_window_policy.hpp"
 #include "sai2_sfl_layout.hpp"
 #include "user32_queue.hpp"
 #include "wintab_hle.hpp"
 #include "win32_input_constants.hpp"
+#include "win32_shell_constants.hpp"
+#include "win32_status.hpp"
 #include "win32_window_commands.hpp"
 #include "win32_window_styles.hpp"
 
@@ -36,6 +39,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2960,6 +2965,413 @@ bool test_nested_enum_child_swp_noredraw_and_rdw_frame() {
     return ok;
 }
 
+bool test_shell_folder_rename_and_shfileop() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto& vma = recomp::mem::GuestVmaManager::instance();
+    recomp::os::register_application_hle();
+
+    const std::string prev_c_root = recomp::os::get_c_drive_root();
+    std::error_code ec;
+#if defined(__ANDROID__)
+    const std::filesystem::path base_tmp = "/data/local/tmp/sai2_fv_shellop_test_sandbox";
+#else
+    std::filesystem::path tmp_root = std::filesystem::temp_directory_path(ec);
+    if (ec || tmp_root.empty()) tmp_root = std::filesystem::current_path(ec);
+    const std::filesystem::path base_tmp = tmp_root / "sai2_fv_shellop_test_sandbox";
+#endif
+    const std::filesystem::path c_root = base_tmp / "c_drive";
+    const std::filesystem::path saf_root = base_tmp / "saf_shadow";
+    std::filesystem::remove_all(base_tmp, ec);
+    std::filesystem::create_directories(c_root / "fv_test" / "sub_dir", ec);
+    std::filesystem::create_directories(c_root / "fv_test" / "move_dst", ec);
+    std::filesystem::create_directories(saf_root, ec);
+
+    auto write_file = [](const std::filesystem::path& p, const std::string& body) -> bool {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs.good()) return false;
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        return ofs.good();
+    };
+    auto read_file_str = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs.good()) return {};
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    auto has_exact_entry = [](const std::filesystem::path& dir, const std::string& exact_name) -> bool {
+        std::error_code lec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, lec)) {
+            if (entry.path().filename().string() == exact_name) return true;
+        }
+        return false;
+    };
+
+    recomp::os::configure_sandbox_roots(c_root.string(), saf_root.string());
+
+    const uint64_t scratch_va = vma.virtual_alloc(
+        0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+    if (!scratch_va) {
+        recomp::os::configure_sandbox_roots(prev_c_root, "");
+        std::filesystem::remove_all(base_tmp, ec);
+        return false;
+    }
+    const uint64_t stack_va = scratch_va + 0x4000ULL;
+    const uint64_t data_va = scratch_va + 0x6000ULL;
+
+    auto invoke_va = [&](uint64_t stub_va, uint64_t p1 = 0, uint64_t p2 = 0, uint64_t p3 = 0,
+                         uint64_t p4 = 0, uint64_t p5 = 0, uint64_t p6 = 0, uint64_t p7 = 0) -> uint64_t {
+        if (!stub_va) return 0xFFFFFFFFFFFFFFFFULL;
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_va;
+        recomp::mem_w<uint64_t>(stack_va, 0x000000007F00BEE8ULL);
+        ctx.gpr[1] = p1;
+        ctx.gpr[2] = p2;
+        ctx.gpr[8] = p3;
+        ctx.gpr[9] = p4;
+        recomp::mem_w<uint64_t>(stack_va + 0x28ULL, p5);
+        recomp::mem_w<uint64_t>(stack_va + 0x30ULL, p6);
+        recomp::mem_w<uint64_t>(stack_va + 0x38ULL, p7);
+        mm.try_dispatch_hle(&ctx, stub_va);
+        return ctx.gpr[0];
+    };
+    auto call_sh32 = [&](const char* sym, uint64_t p1 = 0, uint64_t p2 = 0, uint64_t p3 = 0,
+                         uint64_t p4 = 0, uint64_t p5 = 0) -> uint64_t {
+        return invoke_va(mm.lookup_hle_stub_va("shell32.dll", sym), p1, p2, p3, p4, p5);
+    };
+    auto call_isf = [&](uint64_t obj_va, size_t slot, uint64_t p2 = 0, uint64_t p3 = 0,
+                        uint64_t p4 = 0, uint64_t p5 = 0, uint64_t p6 = 0, uint64_t p7 = 0) -> uint64_t {
+        const uint64_t vtbl = recomp::mem_r<uint64_t>(obj_va);
+        const uint64_t fn_va = recomp::mem_r<uint64_t>(vtbl + slot * sizeof(uint64_t));
+        return invoke_va(fn_va, obj_va, p2, p3, p4, p5, p6, p7);
+    };
+    auto put_u16 = [&](uint64_t offset, const std::u16string& s) -> uint64_t {
+        const uint64_t va = data_va + offset;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), s.c_str(),
+                    (s.size() + 1u) * sizeof(char16_t));
+        return va;
+    };
+    auto put_double_nul_u16 = [&](uint64_t offset, const std::vector<std::u16string>& items) -> uint64_t {
+        const uint64_t va = data_va + offset;
+        auto* dst = reinterpret_cast<char16_t*>(static_cast<uintptr_t>(va));
+        size_t pos = 0;
+        for (const auto& item : items) {
+            std::memcpy(dst + pos, item.c_str(), (item.size() + 1u) * sizeof(char16_t));
+            pos += item.size() + 1u;
+        }
+        dst[pos] = u'\0';
+        return va;
+    };
+
+    bool ok = true;
+    uint32_t sub_fail = 0;
+    auto check_step = [&](int bit, bool cond) {
+        if (!cond) {
+            sub_fail |= (1u << bit);
+            ok = false;
+        }
+    };
+
+    check_step(0, write_file(c_root / "fv_test" / "sketch.sai2", "SKETCH_DATA_1"));
+    check_step(0, write_file(c_root / "fv_test" / "other.sai2", "OTHER_DATA_2"));
+    check_step(0, write_file(c_root / "fv_test" / "sub_dir" / "nested.txt", "NESTED_DATA"));
+
+    // 1. SHGetDesktopFolder + drive root SFGAO protection (C:\ must NOT be CANRENAME/CANDELETE)
+    const uint64_t out_ptr_va = data_va + 0x0100ULL;
+    const uint64_t attr_va = data_va + 0x0110ULL;
+    const uint64_t pidl_arr_va = data_va + 0x0120ULL;
+    const uint64_t strret_va = data_va + 0x0200ULL;
+    recomp::mem_w<uint64_t>(out_ptr_va, 0);
+    check_step(1, call_sh32("SHGetDesktopFolder", out_ptr_va) == hresult_to_guest_rax(kSOk));
+    const uint64_t desktop = recomp::mem_r<uint64_t>(out_ptr_va);
+    check_step(1, desktop != 0);
+
+    uint64_t drive_pidl = 0;
+    {
+        const uint64_t s_va = put_u16(0x0400ULL, u"C:\\");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        recomp::mem_w<uint32_t>(attr_va, 0x600FC177u);
+        check_step(2, call_isf(desktop, 3 /*ParseDisplayName*/, 0, 0, s_va, 0, out_ptr_va, attr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        drive_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        const uint32_t drive_attrs = recomp::mem_r<uint32_t>(attr_va);
+        check_step(2, drive_pidl != 0 && (drive_attrs & kSfgaoFileSystem) != 0 &&
+                          (drive_attrs & kSfgaoFolder) != 0 &&
+                          (drive_attrs & (kSfgaoCanRename | kSfgaoCanDelete)) == 0);
+        recomp::mem_w<uint64_t>(pidl_arr_va, drive_pidl);
+        recomp::mem_w<uint32_t>(attr_va, 0x600FC177u);
+        check_step(3, call_isf(desktop, 9 /*GetAttributesOf*/, 1, pidl_arr_va, attr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        const uint32_t drive_attrs2 = recomp::mem_r<uint32_t>(attr_va);
+        check_step(3, (drive_attrs2 & (kSfgaoCanRename | kSfgaoCanDelete)) == 0);
+    }
+
+    // 2. BindToObject(C:\fv_test) + normal file & folder SFGAO capabilities
+    uint64_t fv_folder = 0;
+    {
+        const uint64_t s_va = put_u16(0x0400ULL, u"C:\\fv_test");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        check_step(4, call_isf(desktop, 3, 0, 0, s_va, 0, out_ptr_va, 0) == hresult_to_guest_rax(kSOk));
+        const uint64_t fv_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        check_step(4, call_isf(desktop, 5 /*BindToObject*/, fv_pidl, 0, 0, out_ptr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        fv_folder = recomp::mem_r<uint64_t>(out_ptr_va);
+        check_step(4, fv_folder != 0);
+    }
+
+    const uint32_t kExpectedFileSfgao =
+        kSfgaoFileSystem | kSfgaoCanCopy | kSfgaoCanMove | kSfgaoCanRename | kSfgaoCanDelete;
+    const uint32_t kExpectedDirSfgao = kExpectedFileSfgao | kSfgaoFolder | kSfgaoDropTarget;
+    uint64_t file_pidl = 0;
+    uint64_t dir_pidl = 0;
+    {
+        const uint64_t f_va = put_u16(0x0400ULL, u"sketch.sai2");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        recomp::mem_w<uint32_t>(attr_va, 0x600FC177u);
+        check_step(5, call_isf(fv_folder, 3, 0, 0, f_va, 0, out_ptr_va, attr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        file_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        const uint32_t f_attrs = recomp::mem_r<uint32_t>(attr_va);
+        check_step(5, file_pidl != 0 && (f_attrs & kExpectedFileSfgao) == kExpectedFileSfgao &&
+                          (f_attrs & kSfgaoFolder) == 0);
+
+        const uint64_t d_va = put_u16(0x0400ULL, u"sub_dir");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        recomp::mem_w<uint32_t>(attr_va, 0x600FC177u);
+        check_step(6, call_isf(fv_folder, 3, 0, 0, d_va, 0, out_ptr_va, attr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        dir_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        const uint32_t d_attrs = recomp::mem_r<uint32_t>(attr_va);
+        check_step(6, dir_pidl != 0 && (d_attrs & kExpectedDirSfgao) == kExpectedDirSfgao);
+    }
+
+    // 3. IShellFolder::SetNameOf (file rename, case-only rename, collision, invalid name, folder rename)
+    uint64_t renamed_pidl = 0;
+    {
+        const uint64_t n_va = put_u16(0x0400ULL, u"renamed.sai2");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        check_step(7, call_isf(fv_folder, 12 /*SetNameOf*/, 0, file_pidl, n_va, kShgdnNormal, out_ptr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        renamed_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        check_step(7, renamed_pidl != 0 && (renamed_pidl >> recomp::kGuestVaBits) == 0 &&
+                          !std::filesystem::exists(c_root / "fv_test" / "sketch.sai2") &&
+                          read_file_str(c_root / "fv_test" / "renamed.sai2") == "SKETCH_DATA_1");
+
+        // GetDisplayNameOf on returned relative PIDL (both editing name and parsing path)
+        check_step(8, call_isf(fv_folder, 11 /*GetDisplayNameOf*/, renamed_pidl, kShgdnInFolder, strret_va) ==
+                          hresult_to_guest_rax(kSOk));
+        const uint64_t w_leaf = recomp::mem_r<uint64_t>(strret_va + 8ULL);
+        check_step(8, w_leaf != 0 &&
+                          std::u16string(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(w_leaf))) ==
+                              u"renamed.sai2");
+        check_step(8, call_isf(fv_folder, 11, renamed_pidl, kShgdnForParsing, strret_va) ==
+                          hresult_to_guest_rax(kSOk));
+        const uint64_t w_full = recomp::mem_r<uint64_t>(strret_va + 8ULL);
+        check_step(8, w_full != 0 &&
+                          std::u16string(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(w_full))) ==
+                              u"C:\\fv_test\\renamed.sai2");
+
+        // Case-only rename via SetNameOf
+        const uint64_t c_va = put_u16(0x0400ULL, u"Renamed.SAI2");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        check_step(9, call_isf(fv_folder, 12, 0, renamed_pidl, c_va, kShgdnNormal, out_ptr_va) ==
+                          hresult_to_guest_rax(kSOk));
+        renamed_pidl = recomp::mem_r<uint64_t>(out_ptr_va);
+        check_step(9, renamed_pidl != 0 && has_exact_entry(c_root / "fv_test", "Renamed.SAI2"));
+
+        // Sibling collision & invalid filename & protected drive root rejection
+        const uint64_t col_va = put_u16(0x0400ULL, u"other.sai2");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0x1234ULL);
+        const uint64_t hr_col = call_isf(fv_folder, 12, 0, renamed_pidl, col_va, kShgdnNormal, out_ptr_va);
+        check_step(10, hr_col == hresult_to_guest_rax(kHrAlreadyExists) &&
+                           recomp::mem_r<uint64_t>(out_ptr_va) == 0ULL &&
+                           read_file_str(c_root / "fv_test" / "other.sai2") == "OTHER_DATA_2");
+
+        const uint64_t bad_va = put_u16(0x0400ULL, u"bad:name.sai2");
+        const uint64_t hr_bad = call_isf(fv_folder, 12, 0, renamed_pidl, bad_va, kShgdnNormal, out_ptr_va);
+        check_step(11, hr_bad == hresult_to_guest_rax(kEInvalidArg));
+        const uint64_t dev_va = put_u16(0x0400ULL, u"CON");
+        const uint64_t hr_dev = call_isf(fv_folder, 12, 0, renamed_pidl, dev_va, kShgdnNormal, out_ptr_va);
+        check_step(11, hr_dev == hresult_to_guest_rax(kEInvalidArg));
+        const uint64_t hr_root = call_isf(desktop, 12, 0, drive_pidl, n_va, kShgdnNormal, out_ptr_va);
+        check_step(11, hr_root == hresult_to_guest_rax(kEInvalidArg));
+
+        // Folder rename preserves nested children
+        const uint64_t dn_va = put_u16(0x0400ULL, u"sub_renamed");
+        recomp::mem_w<uint64_t>(out_ptr_va, 0);
+        check_step(12, call_isf(fv_folder, 12, 0, dir_pidl, dn_va, kShgdnNormal, out_ptr_va) ==
+                           hresult_to_guest_rax(kSOk));
+        check_step(12, recomp::mem_r<uint64_t>(out_ptr_va) != 0 &&
+                           !std::filesystem::exists(c_root / "fv_test" / "sub_dir") &&
+                           read_file_str(c_root / "fv_test" / "sub_renamed" / "nested.txt") == "NESTED_DATA");
+    }
+
+    // 4. hle_MoveFileExW case-only rename without false ERROR_ALREADY_EXISTS
+    {
+        check_step(13, recomp::os::hle_MoveFileExW(
+                           u"C:\\fv_test\\other.sai2", u"C:\\fv_test\\Other.SAI2",
+                           recomp::os::kMoveFileWriteThrough));
+        check_step(13, has_exact_entry(c_root / "fv_test", "Other.SAI2") &&
+                           read_file_str(c_root / "fv_test" / "Other.SAI2") == "OTHER_DATA_2");
+    }
+
+    // 5. SHFileOperationW (Plan A delete confirmation, cancel, recursive dir delete, FOF_NOCONFIRMATION,
+    //    protected root guard, FO_COPY with FOF_RENAMEONCOLLISION & DE_SAMEFILE, FO_MOVE, FO_RENAME)
+    struct TestShFileOp64 {
+        uint64_t hwnd;
+        uint32_t wFunc;
+        uint32_t _pad0;
+        uint64_t pFrom;
+        uint64_t pTo;
+        uint16_t fFlags;
+        uint16_t _pad1;
+        int32_t fAnyOperationsAborted;
+        uint64_t hNameMappings;
+        uint64_t lpszProgressTitle;
+    };
+    static_assert(sizeof(TestShFileOp64) == 0x38);
+    const uint64_t op_va = data_va + 0x0800ULL;
+
+    int confirm_calls = 0;
+    std::vector<std::string> last_confirm_items;
+    bool last_any_dir = false;
+    bool last_permanent = false;
+    bool next_confirm_answer = false;
+    recomp::apps::set_application_delete_confirm_callback(
+        [&](const std::vector<std::string>& items, bool any_dir, bool permanent) -> bool {
+            ++confirm_calls;
+            last_confirm_items = items;
+            last_any_dir = any_dir;
+            last_permanent = permanent;
+            return next_confirm_answer;
+        });
+
+    // 5a. FO_DELETE cancelled by user (Plan A) -> ERROR_CANCELLED + fAnyOperationsAborted=1 + files intact
+    {
+        next_confirm_answer = false;
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\Renamed.SAI2", u"C:\\fv_test\\sub_renamed"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoDelete;
+        op.pFrom = from_va;
+        op.fFlags = kFofAllowUndo; // confirm still required
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        std::memcpy(&op, reinterpret_cast<const void*>(static_cast<uintptr_t>(op_va)), sizeof(op));
+        check_step(14, res == recomp::os::kErrorCancelled && op.fAnyOperationsAborted == 1 && confirm_calls == 1 &&
+                           last_confirm_items.size() == 2u && last_any_dir && !last_permanent &&
+                           std::filesystem::exists(c_root / "fv_test" / "Renamed.SAI2") &&
+                           std::filesystem::exists(c_root / "fv_test" / "sub_renamed" / "nested.txt"));
+    }
+
+    // 5b. FO_DELETE confirmed by user -> removes file and recursively deletes non-empty folder
+    {
+        next_confirm_answer = true;
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\Renamed.SAI2", u"C:\\fv_test\\sub_renamed"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoDelete;
+        op.pFrom = from_va;
+        op.fFlags = 0u; // permanent (Shift+Delete)
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        std::memcpy(&op, reinterpret_cast<const void*>(static_cast<uintptr_t>(op_va)), sizeof(op));
+        check_step(15, res == recomp::os::kErrorSuccess && op.fAnyOperationsAborted == 0 &&
+                           confirm_calls == 2 && last_permanent &&
+                           !std::filesystem::exists(c_root / "fv_test" / "Renamed.SAI2") &&
+                           !std::filesystem::exists(c_root / "fv_test" / "sub_renamed"));
+    }
+
+    // 5c. FO_DELETE with FOF_NOCONFIRMATION bypasses confirmation callback
+    {
+        check_step(16, write_file(c_root / "fv_test" / "silent.sai2", "SILENT"));
+        const int before_calls = confirm_calls;
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\silent.sai2"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoDelete;
+        op.pFrom = from_va;
+        op.fFlags = kFofNoConfirmation;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        check_step(16, res == recomp::os::kErrorSuccess && confirm_calls == before_calls &&
+                           !std::filesystem::exists(c_root / "fv_test" / "silent.sai2"));
+    }
+
+    // 5d. Protected root rejection on FO_DELETE (C:\)
+    {
+        const int before_calls = confirm_calls;
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoDelete;
+        op.pFrom = from_va;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        check_step(17, res == recomp::os::kErrorAccessDenied && confirm_calls == before_calls &&
+                           std::filesystem::exists(c_root));
+    }
+
+    // 5e. FO_COPY onto itself without FOF_RENAMEONCOLLISION -> DE_SAMEFILE without truncating file
+    {
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\Other.SAI2"});
+        const uint64_t to_va = put_double_nul_u16(0x0B00ULL, {u"C:\\fv_test\\Other.SAI2"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoCopy;
+        op.pFrom = from_va;
+        op.pTo = to_va;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        check_step(18, res == kDeSameFile &&
+                           read_file_str(c_root / "fv_test" / "Other.SAI2") == "OTHER_DATA_2");
+    }
+
+    // 5f. FO_COPY with FOF_RENAMEONCOLLISION creates unique sibling copy ("Other (2).SAI2")
+    {
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\Other.SAI2"});
+        const uint64_t to_va = put_double_nul_u16(0x0B00ULL, {u"C:\\fv_test"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoCopy;
+        op.pFrom = from_va;
+        op.pTo = to_va;
+        op.fFlags = kFofRenameOnCollision;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res = call_sh32("SHFileOperationW", op_va);
+        check_step(19, res == recomp::os::kErrorSuccess &&
+                           read_file_str(c_root / "fv_test" / "Other (2).SAI2") == "OTHER_DATA_2");
+    }
+
+    // 5g. FO_MOVE into directory + FO_RENAME
+    {
+        const uint64_t from_va = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\Other (2).SAI2"});
+        const uint64_t to_va = put_double_nul_u16(0x0B00ULL, {u"C:\\fv_test\\move_dst"});
+        TestShFileOp64 op{};
+        op.wFunc = kFoMove;
+        op.pFrom = from_va;
+        op.pTo = to_va;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res_mv = call_sh32("SHFileOperationW", op_va);
+        check_step(20, res_mv == recomp::os::kErrorSuccess &&
+                           !std::filesystem::exists(c_root / "fv_test" / "Other (2).SAI2") &&
+                           read_file_str(c_root / "fv_test" / "move_dst" / "Other (2).SAI2") == "OTHER_DATA_2");
+
+        const uint64_t rn_from = put_double_nul_u16(0x0900ULL, {u"C:\\fv_test\\move_dst\\Other (2).SAI2"});
+        const uint64_t rn_to = put_double_nul_u16(0x0B00ULL, {u"C:\\fv_test\\move_dst\\final.sai2"});
+        op.wFunc = kFoRename;
+        op.pFrom = rn_from;
+        op.pTo = rn_to;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(op_va)), &op, sizeof(op));
+        const uint64_t res_rn = call_sh32("SHFileOperationW", op_va);
+        check_step(21, res_rn == recomp::os::kErrorSuccess &&
+                           read_file_str(c_root / "fv_test" / "move_dst" / "final.sai2") == "OTHER_DATA_2");
+    }
+
+    recomp::apps::set_application_delete_confirm_callback(nullptr);
+    vma.virtual_free(scratch_va, 0, recomp::mem::kMemRelease);
+    recomp::os::configure_sandbox_roots(prev_c_root, "");
+    std::filesystem::remove_all(base_tmp, ec);
+
+    std::printf("[SHELL-RENAME-SHFILEOP] sfgao_setnameof_movefile_shfileop=%s sub_fail=0x%x\n",
+                ok ? "true" : "false", sub_fail);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -2982,6 +3394,7 @@ int main() {
     if (!test_sfl_host_menu_injection_and_desktop_resize()) fail_mask |= (1u << 15);
     if (!test_fullscreen_windowposchanging_and_framechanged()) fail_mask |= (1u << 16);
     if (!test_nested_enum_child_swp_noredraw_and_rdw_frame()) fail_mask |= (1u << 17);
+    if (!test_shell_folder_rename_and_shfileop()) fail_mask |= (1u << 18);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

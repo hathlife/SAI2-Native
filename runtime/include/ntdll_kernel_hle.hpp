@@ -29,6 +29,7 @@ inline constexpr uint32_t kErrorInvalidParameter = 87u;
 inline constexpr uint32_t kErrorAlreadyExists = 183u;
 inline constexpr uint32_t kErrorMoreData = 234u;
 inline constexpr uint32_t kErrorMrMidNotFound = 317u;
+inline constexpr uint32_t kErrorCancelled = 1223u;
 inline constexpr uint32_t kErrorNotAReparsePoint = 4390u;
 
 inline constexpr uint32_t kFileBasicInformation = 4u;
@@ -51,6 +52,7 @@ inline constexpr uint32_t kOpenAlways = 4u;
 inline constexpr uint32_t kTruncateExisting = 5u;
 
 inline constexpr uint32_t kMoveFileReplaceExisting = 0x00000001u;
+inline constexpr uint32_t kMoveFileWriteThrough = 0x00000008u;
 inline constexpr uint32_t kFileMapWrite = 0x0002u;
 inline constexpr uint32_t kFileMapRead = 0x0004u;
 

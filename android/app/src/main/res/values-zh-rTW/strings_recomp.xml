@@ -52,4 +52,9 @@
     <string name="recomp_stylus_failed">無法儲存手寫筆對應。</string>
     <string name="recomp_stylus_slot_override">將 SAI 備用工具槽設為 Eraser（POC）</string>
     <string name="recomp_stylus_slot_override_note">僅在記憶體中覆寫；可能影響筆／滑鼠的備用工具切換。關閉後會還原儲存的原始槽值。</string>
+    <string name="recomp_delete_confirm_title">刪除</string>
+    <string name="recomp_delete_confirm_single_file">確定要永久刪除「%1$s」嗎？此操作無法復原。</string>
+    <string name="recomp_delete_confirm_single_folder">確定要永久刪除資料夾「%1$s」及其中的所有內容嗎？此操作無法復原。</string>
+    <string name="recomp_delete_confirm_multiple">確定要永久刪除這 %1$d 個項目嗎？\n\n%2$s\n\n此操作無法復原。</string>
+    <string name="recomp_delete_confirm_button">刪除</string>
 </resources>

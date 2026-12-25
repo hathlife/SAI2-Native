@@ -52,4 +52,9 @@
     <string name="recomp_cert_err_too_large">The certificate exceeds the 1 MiB limit</string>
     <string name="recomp_cert_err_empty">The certificate file is empty</string>
     <string name="recomp_cert_err_storage">Could not write to SAI\'s private directory</string>
+    <string name="recomp_delete_confirm_title">Delete</string>
+    <string name="recomp_delete_confirm_single_file">Permanently delete \"%1$s\"? This cannot be undone.</string>
+    <string name="recomp_delete_confirm_single_folder">Permanently delete folder \"%1$s\" and all of its contents? This cannot be undone.</string>
+    <string name="recomp_delete_confirm_multiple">Permanently delete %1$d items?\n\n%2$s\n\nThis cannot be undone.</string>
+    <string name="recomp_delete_confirm_button">Delete</string>
 </resources>

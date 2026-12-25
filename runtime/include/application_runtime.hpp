@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,12 @@ struct HostMenuEntry {
 
 using HostMenuActionCallback = void (*)(uint32_t action_id);
 
+// Synchronous confirmation prompt invoked from a Guest thread (never on the
+// Android UI thread) when SHFileOperationW(FO_DELETE) runs without
+// FOF_NOCONFIRMATION. Returns true only when the user explicitly confirms.
+using HostDeleteConfirmCallback =
+    std::function<bool(const std::vector<std::string>& items, bool any_dir, bool permanent)>;
+
 } // namespace recomp::host
 
 namespace recomp::apps {
@@ -115,6 +122,7 @@ bool is_application_host_menu_supported() noexcept;
 void configure_application_host_menu(bool enabled,
                                      const std::vector<recomp::host::HostMenuEntry>& entries);
 void set_application_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept;
+void set_application_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb);
 void notify_application_desktop_metrics_changed() noexcept;
 
 } // namespace recomp::apps

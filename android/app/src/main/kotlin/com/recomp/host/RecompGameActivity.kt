@@ -86,6 +86,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var exitProcessOnDestroy: Boolean = false
     private var latestRawInsets = DisplaySafeAreaPolicy.RawDisplayInsets()
     private var restoreToolbarDialog: AlertDialog? = null
+    private var deleteConfirmDialog: AlertDialog? = null
     private val mainUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val presentScheduled = AtomicBoolean(false)
     private val surfaceReady = AtomicBoolean(false)
@@ -270,6 +271,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var certificateButton: Button? = null
     private lateinit var sai2InstallDir: File
     private val pendingHostDialogRequestId = AtomicLong(0L)
+    private val pendingDeleteConfirmRequestId = AtomicLong(0L)
 
     private val renderFrameCallback = Choreographer.FrameCallback {
         presentScheduled.set(false)
@@ -339,6 +341,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     // Empty string = user cancelled; non-empty = staged S:\saf path.
                     pendingHostDialogRequestId.compareAndSet(requestId, 0L)
                     RecompNativeBridge.nativeCompleteHostDialogRequest(requestId, winPath ?: "")
+                }
+            }
+        }
+        RecompNativeBridge.hostDeleteConfirmHandler = { requestId, items, anyDir, permanent ->
+            if (!RecompNativeBridge.loaded || lifecycleStopping) {
+                RecompNativeBridge.nativeCompleteHostDeleteConfirm(requestId, false)
+            } else if (!pendingDeleteConfirmRequestId.compareAndSet(0L, requestId)) {
+                RecompNativeBridge.nativeCompleteHostDeleteConfirm(requestId, false)
+            } else {
+                runOnUiThread {
+                    showHostDeleteConfirmDialog(requestId, items, anyDir, permanent)
                 }
             }
         }
@@ -461,10 +474,23 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     }
 
                     override fun onHardwareKeyEvent(event: KeyEvent) {
+                        if (!RecompNativeBridge.loaded) return
                         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) {
-                            if (RecompNativeBridge.loaded) {
-                                latestImeText = RecompNativeBridge.nativeOnImeEvent(3, "", 0, 1, 0)
-                                refreshStatusStrip()
+                            latestImeText = RecompNativeBridge.nativeOnImeEvent(3, "", 0, 1, 0)
+                            refreshStatusStrip()
+                            return
+                        }
+                        if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                            val vk = when (event.keyCode) {
+                                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Win32VirtualKey.Return
+                                KeyEvent.KEYCODE_FORWARD_DEL -> Win32VirtualKey.Delete
+                                KeyEvent.KEYCODE_ESCAPE -> Win32VirtualKey.Escape
+                                KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
+                                else -> 0
+                            }
+                            if (vk != 0) {
+                                RecompNativeBridge.nativeOnKeyEvent(vk, event.action == KeyEvent.ACTION_DOWN)
+                                requestPresentFrame()
                             }
                         }
                     }
@@ -1318,9 +1344,89 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         if (!RecompNativeBridge.loaded || !sai2Booted) return
         // VK_F11 toggles SAI2's native Window -> FullScreen mode (0 -> 1 -> 2 -> 0),
         // letting touch-only tablets escape mode 2 where SFL's menu bar is hidden.
-        RecompNativeBridge.nativeOnKeyEvent(0x7A, true)
-        RecompNativeBridge.nativeOnKeyEvent(0x7A, false)
+        RecompNativeBridge.nativeOnKeyEvent(Win32VirtualKey.F11, true)
+        RecompNativeBridge.nativeOnKeyEvent(Win32VirtualKey.F11, false)
         requestPresentFrame()
+    }
+
+    private fun showHostDeleteConfirmDialog(
+        requestId: Long,
+        items: Array<String>,
+        anyDir: Boolean,
+        @Suppress("UNUSED_PARAMETER") permanent: Boolean,
+    ) {
+        val completed = AtomicBoolean(false)
+        fun finishConfirm(confirmed: Boolean) {
+            if (completed.compareAndSet(false, true)) {
+                pendingDeleteConfirmRequestId.compareAndSet(requestId, 0L)
+                if (RecompNativeBridge.loaded) {
+                    RecompNativeBridge.nativeCompleteHostDeleteConfirm(requestId, confirmed)
+                }
+            }
+        }
+        if (isFinishing || isDestroyed || lifecycleStopping) {
+            finishConfirm(false)
+            return
+        }
+
+        val cleaned = items.map { it.trim() }.filter { it.isNotEmpty() }
+        val message = when {
+            cleaned.size <= 1 -> {
+                val targetName = cleaned.firstOrNull() ?: ""
+                hudContext.getString(
+                    if (anyDir) {
+                        R.string.recomp_delete_confirm_single_folder
+                    } else {
+                        R.string.recomp_delete_confirm_single_file
+                    },
+                    targetName,
+                )
+            }
+            else -> {
+                val maxPreview = 5
+                val preview = buildString {
+                    for (idx in 0 until minOf(cleaned.size, maxPreview)) {
+                        if (idx > 0) append('\n')
+                        append("• ")
+                        append(cleaned[idx])
+                    }
+                    if (cleaned.size > maxPreview) {
+                        append("\n…")
+                    }
+                }
+                hudContext.getString(
+                    R.string.recomp_delete_confirm_multiple,
+                    cleaned.size,
+                    preview,
+                )
+            }
+        }
+
+        deleteConfirmDialog?.dismiss()
+        deleteConfirmDialog = null
+        try {
+            deleteConfirmDialog = AlertDialog.Builder(this)
+                .setTitle(hudContext.getString(R.string.recomp_delete_confirm_title))
+                .setMessage(message)
+                .setPositiveButton(hudContext.getString(R.string.recomp_delete_confirm_button)) { _, _ ->
+                    finishConfirm(true)
+                }
+                .setNegativeButton(hudContext.getString(R.string.recomp_dialog_cancel)) { _, _ ->
+                    finishConfirm(false)
+                }
+                .setOnCancelListener {
+                    finishConfirm(false)
+                }
+                .setOnDismissListener {
+                    deleteConfirmDialog = null
+                    finishConfirm(false)
+                }
+                .show()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to present delete confirmation dialog", t)
+            deleteConfirmDialog = null
+            finishConfirm(false)
+        }
     }
 
     private fun showRestoreToolbarDialog() {
@@ -1994,8 +2100,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 KeyEvent.KEYCODE_ESCAPE -> Win32VirtualKey.Escape
                 KeyEvent.KEYCODE_SPACE -> Win32VirtualKey.Space
                 KeyEvent.KEYCODE_DEL -> Win32VirtualKey.Back
+                KeyEvent.KEYCODE_FORWARD_DEL -> Win32VirtualKey.Delete
                 KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
-                KeyEvent.KEYCODE_F11 -> 0x7A
+                KeyEvent.KEYCODE_F1 -> Win32VirtualKey.F1
+                KeyEvent.KEYCODE_F2 -> Win32VirtualKey.F2
+                KeyEvent.KEYCODE_F3 -> Win32VirtualKey.F3
+                KeyEvent.KEYCODE_F4 -> Win32VirtualKey.F4
+                KeyEvent.KEYCODE_F5 -> Win32VirtualKey.F5
+                KeyEvent.KEYCODE_F6 -> Win32VirtualKey.F6
+                KeyEvent.KEYCODE_F7 -> Win32VirtualKey.F7
+                KeyEvent.KEYCODE_F8 -> Win32VirtualKey.F8
+                KeyEvent.KEYCODE_F9 -> Win32VirtualKey.F9
+                KeyEvent.KEYCODE_F10 -> Win32VirtualKey.F10
+                KeyEvent.KEYCODE_F11 -> Win32VirtualKey.F11
+                KeyEvent.KEYCODE_F12 -> Win32VirtualKey.F12
                 else -> 0
             }
             if (vk != 0) {
@@ -2086,13 +2204,20 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         // Drop the Activity-bound lambda and release any Guest Open request that
         // was waiting on its picker, so the runtime never holds a dead Activity.
         RecompNativeBridge.hostDialogHandler = null
+        RecompNativeBridge.hostDeleteConfirmHandler = null
         RecompNativeBridge.safFlushHandler = null
         RecompNativeBridge.hostMenuActionHandler = null
         restoreToolbarDialog?.dismiss()
         restoreToolbarDialog = null
+        deleteConfirmDialog?.dismiss()
+        deleteConfirmDialog = null
         val pending = pendingHostDialogRequestId.getAndSet(0L)
         if (pending != 0L) {
             RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")
+        }
+        val pendingDelete = pendingDeleteConfirmRequestId.getAndSet(0L)
+        if (pendingDelete != 0L) {
+            RecompNativeBridge.nativeCompleteHostDeleteConfirm(pendingDelete, false)
         }
         super.onDestroy()
         if (exitProcessOnDestroy) {

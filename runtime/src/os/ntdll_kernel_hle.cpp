@@ -1057,18 +1057,49 @@ bool hle_MoveFileExW(const char16_t* existing_path, const char16_t* new_path, ui
     const std::string src_win = recomp::io::utf16_to_utf8(existing_path);
     const std::string dst_win = recomp::io::utf16_to_utf8(new_path);
     const std::string src_host = resolve_win_path_to_host(src_win, true);
-    const std::string dst_host = resolve_win_path_to_host(dst_win, false);
+    std::string dst_host;
+    {
+        const size_t wsep = dst_win.find_last_of("\\/");
+        if (wsep != std::string::npos && wsep + 1 < dst_win.size()) {
+            const std::string parent_host = resolve_win_path_to_host(dst_win.substr(0, wsep), true);
+            dst_host = parent_host + "/" + dst_win.substr(wsep + 1);
+        } else {
+            dst_host = resolve_win_path_to_host(dst_win, false);
+        }
+    }
 #if defined(__linux__) || defined(__ANDROID__)
     const size_t slash = dst_host.find_last_of('/');
     if (slash != std::string::npos) ensure_dir_recursive(dst_host.substr(0, slash));
-    if ((flags & kMoveFileReplaceExisting) == 0) {
+    struct stat src_st{};
+    if (lstat(src_host.c_str(), &src_st) != 0) {
+        hle_SetLastError(kErrorFileNotFound);
+        return false;
+    }
+    const bool case_only_same_file = [&]() {
+        const size_t s_sep = src_host.find_last_of('/');
+        const size_t d_sep = dst_host.find_last_of('/');
+        if (s_sep == std::string::npos || d_sep == std::string::npos) return false;
+        if (src_host.substr(0, s_sep) != dst_host.substr(0, d_sep)) return false;
+        const std::string sl = src_host.substr(s_sep + 1);
+        const std::string dl = dst_host.substr(d_sep + 1);
+        if (sl.size() != dl.size()) return false;
+        for (size_t i = 0; i < sl.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(sl[i])) !=
+                std::tolower(static_cast<unsigned char>(dl[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    if (!case_only_same_file && (flags & kMoveFileReplaceExisting) == 0) {
+        const std::string existing_dst = resolve_win_path_to_host(dst_win, true);
         struct stat st{};
-        if (lstat(dst_host.c_str(), &st) == 0) {
+        if (lstat(existing_dst.c_str(), &st) == 0) {
             hle_SetLastError(kErrorAlreadyExists);
             return false;
         }
     }
-    if (rename(src_host.c_str(), dst_host.c_str()) != 0) {
+    if (src_host != dst_host && rename(src_host.c_str(), dst_host.c_str()) != 0) {
         hle_SetLastError(errno == ENOENT ? kErrorFileNotFound : kErrorAccessDenied);
         return false;
     }

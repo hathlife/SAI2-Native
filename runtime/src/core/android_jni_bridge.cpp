@@ -167,9 +167,24 @@ HostDialogPromptGate& host_dialog_gate() {
     return g;
 }
 
+struct HostDeleteConfirmGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t next_id = 1;
+    uint64_t active_id = 0;
+    bool completed = false;
+    bool confirmed = false;
+};
+
+HostDeleteConfirmGate& host_delete_confirm_gate() {
+    static HostDeleteConfirmGate g;
+    return g;
+}
+
 JavaVM* g_host_java_vm = nullptr;
 jclass g_bridge_class_global = nullptr;
 jmethodID g_host_dialog_request_mid = nullptr;
+jmethodID g_host_delete_confirm_mid = nullptr;
 jmethodID g_saf_flush_request_mid = nullptr;
 jmethodID g_host_menu_action_mid = nullptr;
 
@@ -324,6 +339,99 @@ bool android_dialog_prompt(bool is_save, const std::string& default_name, const 
     LOGI("SAI dialog prompt: request=%llu completed ok=%d path='%s'",
          static_cast<unsigned long long>(request_id), ok ? 1 : 0, out_win_path.c_str());
     return ok;
+}
+
+bool android_delete_confirm(const std::vector<std::string>& items, bool any_dir, bool permanent) {
+    if (!g_host_java_vm || !g_bridge_class_global || !g_host_delete_confirm_mid) {
+        LOGW("SAI delete confirm: Kotlin host bridge is not registered (fail-closed)");
+        return false;
+    }
+    auto& gate = host_delete_confirm_gate();
+    uint64_t request_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        if (gate.active_id != 0) return false;
+        request_id = gate.next_id++;
+        gate.active_id = request_id;
+        gate.completed = false;
+        gate.confirmed = false;
+    }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>("SAI2-DeleteConfirm");
+        args.group = nullptr;
+        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.active_id = 0;
+            return false;
+        }
+        attached_here = true;
+    }
+    jclass str_cls = env->FindClass("java/lang/String");
+    jobjectArray j_items = str_cls ? env->NewObjectArray(static_cast<jsize>(items.size()), str_cls, nullptr) : nullptr;
+    if (j_items) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            const std::u16string u16 = recomp::io::utf8_to_utf16(items[i]);
+            jstring js = env->NewString(reinterpret_cast<const jchar*>(u16.data()),
+                                        static_cast<jsize>(u16.size()));
+            if (!js) {
+                const jchar empty = 0;
+                js = env->NewString(&empty, 0);
+            }
+            if (js) {
+                env->SetObjectArrayElement(j_items, static_cast<jsize>(i), js);
+                env->DeleteLocalRef(js);
+            }
+        }
+    }
+    bool dispatched = false;
+    if (j_items) {
+        env->CallStaticVoidMethod(g_bridge_class_global, g_host_delete_confirm_mid,
+                                  static_cast<jlong>(request_id), j_items,
+                                  any_dir ? JNI_TRUE : JNI_FALSE,
+                                  permanent ? JNI_TRUE : JNI_FALSE);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            LOGW("SAI delete confirm: Kotlin dispatch threw an exception");
+        } else {
+            dispatched = true;
+        }
+        env->DeleteLocalRef(j_items);
+    }
+    if (str_cls) env->DeleteLocalRef(str_cls);
+    if (attached_here) g_host_java_vm->DetachCurrentThread();
+
+    if (!dispatched) {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        if (gate.active_id == request_id) {
+            gate.active_id = 0;
+            gate.completed = false;
+        }
+        return false;
+    }
+
+    bool confirmed = false;
+    {
+        std::unique_lock<std::mutex> lk(gate.mu);
+        gate.cv.wait_for(lk, std::chrono::seconds(120), [&]() {
+            return gate.active_id == request_id && gate.completed;
+        });
+        if (gate.active_id == request_id && gate.completed) {
+            confirmed = gate.confirmed;
+            gate.active_id = 0;
+            gate.completed = false;
+        } else {
+            LOGW("SAI delete confirm: timed out waiting for user confirmation");
+            gate.active_id = 0;
+        }
+    }
+    LOGI("SAI delete confirm: request=%llu items=%zu confirmed=%d",
+         static_cast<unsigned long long>(request_id), items.size(), confirmed ? 1 : 0);
+    return confirmed;
 }
 
 inline uint8_t q15_blend_channel(uint8_t src, uint8_t dst, uint16_t alpha_q15) noexcept {
@@ -622,6 +730,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             jclass global_cls = static_cast<jclass>(env->NewGlobalRef(bridge_cls));
             jmethodID mid = env->GetStaticMethodID(
                 bridge_cls, "onHostDialogRequest", "(JZLjava/lang/String;Ljava/lang/String;)V");
+            jmethodID delete_mid = env->GetStaticMethodID(
+                bridge_cls, "onHostDeleteConfirmRequest", "(J[Ljava/lang/String;ZZ)V");
             jmethodID flush_mid = env->GetStaticMethodID(
                 bridge_cls, "onSafFlushRequest", "(Ljava/lang/String;[B)Z");
             jmethodID menu_mid = env->GetStaticMethodID(
@@ -635,6 +745,14 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             } else {
                 env->ExceptionClear();
                 LOGW("SAI dialog prompt: Kotlin onHostDialogRequest method is missing");
+            }
+            if (global_cls && delete_mid) {
+                g_host_delete_confirm_mid = delete_mid;
+                recomp::apps::set_application_delete_confirm_callback(&android_delete_confirm);
+                LOGI("SAI delete confirm: registered Kotlin onHostDeleteConfirmRequest callback");
+            } else {
+                env->ExceptionClear();
+                LOGW("SAI delete confirm: Kotlin onHostDeleteConfirmRequest method is missing");
             }
             if (global_cls && flush_mid) {
                 g_saf_flush_request_mid = flush_mid;
@@ -1847,6 +1965,22 @@ JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeCompleteHos
         }
         gate.chosen_win_path = path;
         gate.accepted = !path.empty();
+        gate.completed = true;
+    }
+    gate.cv.notify_all();
+}
+
+JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeCompleteHostDeleteConfirm(
+    JNIEnv* /*env*/, jclass /*cls*/, jlong request_id, jboolean j_confirmed) {
+    auto& gate = host_delete_confirm_gate();
+    {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        if (gate.active_id != static_cast<uint64_t>(request_id)) {
+            LOGW("SAI delete confirm: ignoring stale completion request=%lld active=%llu",
+                 static_cast<long long>(request_id), static_cast<unsigned long long>(gate.active_id));
+            return;
+        }
+        gate.confirmed = (j_confirmed == JNI_TRUE);
         gate.completed = true;
     }
     gate.cv.notify_all();

@@ -54,6 +54,7 @@ bool is_sai2_host_menu_supported() noexcept;
 void configure_sai2_host_menu(bool enabled,
                               const std::vector<recomp::host::HostMenuEntry>& entries);
 void set_sai2_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept;
+void set_sai2_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb);
 void notify_sai2_desktop_metrics_changed() noexcept;
 
 } // namespace recomp::os
