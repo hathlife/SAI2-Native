@@ -120,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 - **屏幕 IME：** 文本输入桥接到 guest IME/text 状态；宿主 HUD 提供显示或隐藏 Android 键盘的输入法按钮。
 - **手写笔按键映射：** HUD 提供主侧键、副侧键和物理橡皮擦端的映射选择。
 - **备用工具槽 POC：** 映射对话框中的 checkbox 会临时把 SAI 主工具槽改成 `Eraser`。它只在内存中覆盖，禁用/关闭后会恢复保存的原槽值。它要求匹配的 SAI profile，并且只支持已验证的构建。这是 proof of concept，不是承诺通用重映射系统。
-- **HUD 控件：** SAI2-Native 顶栏提供语言切换/重启、IME、手写笔映射、实时诊断，以及现有的证书替换研究路径。SAI 窗口本身保留类似桌面的菜单与对话框。
+- **HUD 控件与工作区全屏：** SAI2-Native 顶栏提供语言切换/重启、IME、手写笔映射、实时诊断以及现有的证书替换研究路径。在匹配 profile 的构建中，可将宿主菜单项可选注入 SAI2 原生 SFL **其他** 菜单（隐藏 Kotlin 顶/底栏并启用四角挖孔/圆角安全区、正常退出回桌面、原生 `窗口 → 全屏模式` `0/1/2` 及返回键逃生）。详见 [工作区顶栏注入、圆角安全区与原生全屏模式设计说明](docs/sai2-workspace-hud-fullscreen.zh-cn.md)。
 
 不要假设其它 SAI Android 项目的未记录手势或快捷键。壳和 guest 使用不同的输入路径，未经确认的组合仍是实验性的。
 
@@ -239,6 +239,7 @@ LPK 基线配置使用仓库变量 `SAI2_LPK_BASELINE_REPO`、`SAI2_LPK_BASELINE
 
 - [Software Bill of Materials 与许可证矩阵](docs/SBOM.md)
 - [Runtime 概念图](docs/x64-runtime-concept-map.zh-cn.md)（[English](docs/x64-runtime-concept-map.en.md)、[日本語](docs/x64-runtime-concept-map.ja.md)、[Русский](docs/x64-runtime-concept-map.ru.md)）
+- [工作区顶栏注入、圆角安全区与原生全屏模式设计说明](docs/sai2-workspace-hud-fullscreen.zh-cn.md)（[English](docs/sai2-workspace-hud-fullscreen.en.md)、[日本語](docs/sai2-workspace-hud-fullscreen.ja.md)、[Русский](docs/sai2-workspace-hud-fullscreen.ru.md)）
 - [本地化 LPK 重绑定](docs/localization-lpk.md)
 - [Kotlin launcher icon 生成](docs/sai2-launcher-icons.md)
 - [Android workflow](.github/workflows/android.yml)

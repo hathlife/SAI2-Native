@@ -120,7 +120,7 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 - **画面上 IME：** テキスト入力を guest IME/text 状態へ橋渡しし、HUD に Android キーボードを表示/非表示するボタンがあります。
 - **スタイラスボタン設定：** HUD で主ボタン、副ボタン、物理消しゴム端の動作を設定できます。
 - **代替工具スロット POC：** そのダイアログの checkbox が SAI の主工具スロットを一時的に `Eraser` に変更します。メモリ内のみで、無効化/終了で保存済み値に戻ります。対応 SAI profile が必要で、検証済みビルドだけが対象です。一般的な再マップ機能を約束するものではありません。
-- **HUD ボタン：** 言語切替/再起動、IME、スタイラス設定、ライブ診断、既存の証明書置換研究経路を提供。SAI ウィンドウ自体はデスクトップ風の独自メニューとダイアログを維持します。
+- **HUD ボタンとワークスペース全画面：** 言語切替/再起動、IME、スタイラス設定、ライブ診断、既存の証明書置換研究経路を提供します。profile 一致ビルドではホスト項目を SAI2 の SFL **その他** メニューへ統合し、Kotlin 上下バーを非表示にできます（四隅カットアウト／角丸セーフエリア、ランチャーへの正常終了、ネイティブ `ウィンドウ → 全画面モード` `0/1/2`、戻るキー脱出に対応）。詳細は [ワークスペース上部バー統合・角丸セーフエリア・ネイティブ全画面モード設計](docs/sai2-workspace-hud-fullscreen.ja.md) を参照してください。
 
 別の SAI Android プロジェクトの未記載ジェスチャーやショートカットを前提にしないでください。シェルと guest は異なる入力経路を使い、未確認の組み合わせは実験的です。
 
@@ -239,6 +239,7 @@ LPK ベースラインは repository variables `SAI2_LPK_BASELINE_REPO`、`SAI2_
 
 - [SBOM とライセンス対応表](docs/SBOM.md)
 - [ランタイム概念マップ](docs/x64-runtime-concept-map.ja.md)（[English](docs/x64-runtime-concept-map.en.md)、[简体中文](docs/x64-runtime-concept-map.zh-cn.md)、[Русский](docs/x64-runtime-concept-map.ru.md)）
+- [ワークスペース上部バー統合・角丸セーフエリア・ネイティブ全画面モード設計](docs/sai2-workspace-hud-fullscreen.ja.md)（[English](docs/sai2-workspace-hud-fullscreen.en.md)、[简体中文](docs/sai2-workspace-hud-fullscreen.zh-cn.md)、[Русский](docs/sai2-workspace-hud-fullscreen.ru.md)）
 - [LPK ローカライズ再バインド](docs/localization-lpk.md)
 - [Kotlin launcher icon 生成](docs/sai2-launcher-icons.md)
 - [Android workflow](.github/workflows/android.yml)

@@ -120,7 +120,7 @@ The current shell is tailored around SAI2 and an Android tablet/phone with stylu
 - **On-screen IME:** text input is bridged to the guest IME/text state, while the host HUD has an input-method button for showing or hiding the Android keyboard.
 - **Stylus button mapping:** the HUD exposes primary button, secondary button and physical eraser-end mapping choices.
 - **Alternate tool slot POC:** a checkbox in that mapping dialog temporarily redirects SAI's primary tool slot to `Eraser`. It is in-memory only and restores the saved slot when disabled/closed. It requires the matching SAI profile and supports only validated builds. It is a proof of concept, not a promised general remapping system.
-- **HUD controls:** the SAI2-Native strip provides language switching/restart, IME, stylus mapping, live diagnostics and the existing certificate-replacement research path. The SAI window itself keeps its own desktop-like menus and dialogs.
+- **HUD controls & workspace full-screen:** the SAI2-Native strip provides language switching/restart, IME, stylus mapping, live diagnostics and the existing certificate-replacement research path. On profile-matched builds, host entries can optionally be injected into SAI2's SFL **Other** menu (hiding the Kotlin top/bottom chrome with four-corner cutout/rounded-corner safe padding, clean exit to Launcher, native `Window → Full Screen` `0/1/2` support, and Back-key recovery). See [Workspace HUD, rounded-corner safe area & native Full Screen](docs/sai2-workspace-hud-fullscreen.en.md).
 
 Do not assume undocumented gestures or shortcuts from other SAI Android projects. The shell and guest consume different input paths, and unsupported combinations remain experimental.
 
@@ -239,6 +239,7 @@ This is an unofficial, non-commercial research project and is not affiliated wit
 
 - [Software Bill of Materials & licence matrix](docs/SBOM.md)
 - [Runtime concept map](docs/x64-runtime-concept-map.en.md) ([中文](docs/x64-runtime-concept-map.zh-cn.md), [日本語](docs/x64-runtime-concept-map.ja.md), [Русский](docs/x64-runtime-concept-map.ru.md))
+- [Workspace HUD, SFL "Other" menu injection, rounded-corner safe area & native Full Screen](docs/sai2-workspace-hud-fullscreen.en.md) ([简体中文](docs/sai2-workspace-hud-fullscreen.zh-cn.md), [日本語](docs/sai2-workspace-hud-fullscreen.ja.md), [Русский](docs/sai2-workspace-hud-fullscreen.ru.md))
 - [Localization LPK rebinding](docs/localization-lpk.md)
 - [Kotlin launcher-icon generation](docs/sai2-launcher-icons.md)
 - [Android workflow](.github/workflows/android.yml)
