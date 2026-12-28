@@ -23,6 +23,7 @@
     <string name="recomp_fullscreen_escape_title">Full Screen Mode Active</string>
     <string name="recomp_fullscreen_escape_message">SAI2\'s menu bar is hidden in full screen stage 2. Exit full screen mode?</string>
     <string name="recomp_exit_fullscreen_button">Exit Full Screen</string>
+    <string name="recomp_toast_fullscreen_mode2_hint">Press Back or swipe an edge twice to exit full screen</string>
     <string name="recomp_diag_title">SAI2-Native Runtime Diagnostics</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_dialog_cancel">Cancel</string>

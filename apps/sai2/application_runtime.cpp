@@ -119,4 +119,12 @@ void notify_application_desktop_metrics_changed() noexcept {
     recomp::os::notify_sai2_desktop_metrics_changed();
 }
 
+bool is_application_fullscreen_chrome_hidden() noexcept {
+    return recomp::os::is_sai2_fullscreen_chrome_hidden();
+}
+
+uint64_t get_application_fullscreen_chrome_hidden_enter_generation() noexcept {
+    return recomp::os::get_sai2_fullscreen_chrome_hidden_enter_generation();
+}
+
 } // namespace recomp::apps

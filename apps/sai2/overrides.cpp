@@ -476,6 +476,28 @@ bool parse_sfl_window_info_layout(const std::string& json, SflWindowInfoLayout& 
     out.style_offset = static_cast<uint32_t>(style_offset);
     out.caption_box_mask = static_cast<uint32_t>(caption_box_mask);
     out.placement_mask = static_cast<uint32_t>(placement_mask);
+
+    std::string flags_off_str, fs_mask_str, fs_off_str;
+    const bool has_flags_off = extract_json_string(json, "sfl_wininfo_flags_offset", flags_off_str);
+    const bool has_fs_mask = extract_json_string(json, "sfl_wininfo_fullscreen_flag_mask", fs_mask_str);
+    const bool has_fs_off = extract_json_string(json, "sfl_wininfo_fullscreen_offset", fs_off_str);
+    if (has_flags_off || has_fs_mask || has_fs_off) {
+        uint64_t flags_off = 0, fs_mask = 0, fs_off = 0;
+        if (!has_flags_off || !has_fs_mask || !has_fs_off ||
+            !parse_u64_field(flags_off_str, flags_off) ||
+            !parse_u64_field(fs_mask_str, fs_mask) ||
+            !parse_u64_field(fs_off_str, fs_off) ||
+            flags_off < sizeof(uint32_t) || flags_off > kMaxWinInfoOffset || (flags_off & 3u) != 0 ||
+            fs_off < sizeof(uint32_t) || fs_off > kMaxWinInfoOffset ||
+            fs_mask == 0 || fs_mask > 0xFFFFFFFFULL) {
+            out = SflWindowInfoLayout{};
+            return false;
+        }
+        out.fullscreen_supported = true;
+        out.flags_offset = static_cast<uint32_t>(flags_off);
+        out.fullscreen_flag_mask = static_cast<uint32_t>(fs_mask);
+        out.fullscreen_offset = static_cast<uint32_t>(fs_off);
+    }
     return true;
 }
 
@@ -612,7 +634,7 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
         if (!parse_sfl_window_info_layout(content, sfl_layout)) {
             sfl_layout_status = "invalid";
         } else if (sfl_layout.supported) {
-            sfl_layout_status = "matched";
+            sfl_layout_status = sfl_layout.fullscreen_supported ? "matched+fs" : "matched";
         }
 
         SflMenuLayout sfl_menu{};
@@ -721,6 +743,10 @@ const StylusSlotLayout* get_application_stylus_slot_layout() noexcept {
 
 SflWindowInfoLayout get_sai2_sfl_window_info_layout() noexcept {
     return g_sfl_window_info_layout;
+}
+
+void set_sai2_sfl_window_info_layout_for_tests(const SflWindowInfoLayout& layout) noexcept {
+    g_sfl_window_info_layout = layout;
 }
 
 SflMenuLayout get_sai2_sfl_menu_layout() noexcept {

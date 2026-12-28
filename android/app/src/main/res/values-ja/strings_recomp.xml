@@ -22,6 +22,7 @@
     <string name="recomp_fullscreen_escape_title">全画面モード中</string>
     <string name="recomp_fullscreen_escape_message">SAI2 のメニューバーが全画面モードで非表示になっています。全画面モードを終了しますか？</string>
     <string name="recomp_exit_fullscreen_button">全画面モードを終了</string>
+    <string name="recomp_toast_fullscreen_mode2_hint">戻るキーまたは画面端を2回スワイプして全画面を終了</string>
     <string name="recomp_diag_title">SAI2-Native ランタイム診断</string>
     <string name="recomp_dialog_ok">OK</string>
     <string name="recomp_toast_opened">開きました: %1$s</string>

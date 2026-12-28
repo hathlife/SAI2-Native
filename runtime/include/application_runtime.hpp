@@ -125,4 +125,10 @@ void set_application_host_menu_action_callback(recomp::host::HostMenuActionCallb
 void set_application_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb);
 void notify_application_desktop_metrics_changed() noexcept;
 
+// Host-observable fullscreen stage-2 ("chrome/menu bar hidden") state and
+// lock-free monotonic rising-edge generation counter (incremented each time
+// the primary window enters the menu-bar-hidden fullscreen stage).
+bool is_application_fullscreen_chrome_hidden() noexcept;
+uint64_t get_application_fullscreen_chrome_hidden_enter_generation() noexcept;
+
 } // namespace recomp::apps

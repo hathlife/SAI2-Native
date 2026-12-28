@@ -18,11 +18,15 @@ class SflProfileTests(unittest.TestCase):
         app_header = (REPO / "apps" / "sai2" / "sai2_sfl_layout.hpp").read_text(encoding="utf8")
         self.assertNotIn("SflWindowInfoLayout", runtime_boundary)
         self.assertNotIn("sfl_window_info_layout", runtime_boundary)
+        self.assertNotIn("sfl_wininfo_flags_offset", runtime_boundary)
+        self.assertNotIn("sfl_wininfo_fullscreen_offset", runtime_boundary)
+        self.assertNotIn("evaluate_sai2_sfl_fullscreen_stage2", runtime_boundary)
         self.assertNotIn("SflMenuLayout", runtime_boundary)
         self.assertNotIn("sfl_menu_layout", runtime_boundary)
         self.assertNotIn("sfl_other_menu_id", runtime_boundary)
         self.assertIn("struct SflWindowInfoLayout", app_header)
         self.assertIn("get_sai2_sfl_window_info_layout", app_header)
+        self.assertIn("evaluate_sai2_sfl_fullscreen_stage2", app_header)
         self.assertIn("struct SflMenuLayout", app_header)
         self.assertIn("get_sai2_sfl_menu_layout", app_header)
 
@@ -37,6 +41,9 @@ class SflProfileTests(unittest.TestCase):
                 self.assertEqual(profile["sfl_wininfo_style_offset"], "0xc0")
                 self.assertEqual(profile["sfl_caption_box_mask"], "0x00030000")
                 self.assertEqual(profile["sfl_placement_mask"], "0x21000000")
+                self.assertEqual(profile["sfl_wininfo_flags_offset"], "0xdc")
+                self.assertEqual(profile["sfl_wininfo_fullscreen_flag_mask"], "0x02")
+                self.assertEqual(profile["sfl_wininfo_fullscreen_offset"], "0xe2")
                 other_id = int(profile["sfl_other_menu_id"], 0)
                 self.assertGreaterEqual(other_id, 0x20000)
                 self.assertLessEqual(other_id, 0x27FFF)
@@ -75,6 +82,7 @@ class SflProfileTests(unittest.TestCase):
             "recomp_menu_show_top_toolbar",
             "recomp_restore_toolbar_title",
             "recomp_restore_toolbar_message",
+            "recomp_toast_fullscreen_mode2_hint",
         )
         res_root = REPO / "android" / "app" / "src" / "main" / "res"
         for values_dir in ("values", "values-ja", "values-zh-rCN", "values-zh-rTW"):

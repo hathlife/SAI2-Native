@@ -173,6 +173,9 @@ object RecompNativeBridge {
     external fun nativeIsPrimaryMenuBarHidden(): Boolean
 
     @JvmStatic
+    external fun nativeGetFullscreenStage2EnterGeneration(): Long
+
+    @JvmStatic
     external fun nativeConfigureHostMenu(
         enabled: Boolean,
         actionIds: IntArray,

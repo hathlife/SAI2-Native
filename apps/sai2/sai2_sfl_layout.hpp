@@ -12,9 +12,30 @@ struct SflWindowInfoLayout {
     uint32_t style_offset = 0;
     uint32_t caption_box_mask = 0;
     uint32_t placement_mask = 0;
+    // Optional read-only fullscreen stage observation (WININFO+0xdc flags,
+    // bit 1 = fullscreen-capable root window; WININFO+0xe2 = 0/1/2 stage).
+    bool fullscreen_supported = false;
+    uint32_t flags_offset = 0;
+    uint32_t fullscreen_flag_mask = 0;
+    uint32_t fullscreen_offset = 0;
 };
 
 SflWindowInfoLayout get_sai2_sfl_window_info_layout() noexcept;
+void set_sai2_sfl_window_info_layout_for_tests(const SflWindowInfoLayout& layout) noexcept;
+
+inline constexpr uint8_t kSai2FullscreenStage2 = 2u;
+
+// Evaluates SAI2's SFL fullscreen stage-2 state from a validated WININFO read.
+// Matches SflGetFullScreenMode (Alpha 2026-12-06 0x140244f00 / 2026-12-21 0x1402458e0):
+// stage 2 is active only when the root-window fullscreen-capable flag is set and
+// the low nibble of WININFO+0xe2 equals 2.
+inline bool evaluate_sai2_sfl_fullscreen_stage2(
+    uint32_t wininfo_flags, uint8_t fullscreen_mode,
+    const SflWindowInfoLayout& layout) noexcept {
+    if (!layout.fullscreen_supported || layout.fullscreen_flag_mask == 0) return false;
+    if ((wininfo_flags & layout.fullscreen_flag_mask) == 0) return false;
+    return (fullscreen_mode & 0x0Fu) == kSai2FullscreenStage2;
+}
 
 // SAI2's SFL top-level menus tag each popup HMENU with a build-specific
 // category ID via SetMenuInfo(MIM_MENUDATA). Only a matching, SHA-checked

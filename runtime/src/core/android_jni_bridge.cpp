@@ -1923,16 +1923,12 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsHostM
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsPrimaryMenuBarHidden(
     JNIEnv*, jclass) {
-    const uint64_t primary = recomp::os::get_win32_hle_telemetry().primary_hwnd;
-    if (primary == 0) return JNI_FALSE;
-    auto& wm = recomp::gui::WindowManager::instance();
-    recomp::gui::WinRect outer{};
-    recomp::gui::WinRect client{};
-    if (!wm.get_window_rect(primary, &outer) || !wm.get_client_bounds(primary, &client)) {
-        return JNI_FALSE;
-    }
-    const bool has_area = (outer.right - outer.left) > 0 && (outer.bottom - outer.top) > 0;
-    return (has_area && client.left == 0 && client.top == 0) ? JNI_TRUE : JNI_FALSE;
+    return recomp::apps::is_application_fullscreen_chrome_hidden() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetFullscreenStage2EnterGeneration(
+    JNIEnv*, jclass) {
+    return static_cast<jlong>(recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation());
 }
 
 JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeConfigureHostMenu(

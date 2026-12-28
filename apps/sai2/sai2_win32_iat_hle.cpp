@@ -1840,6 +1840,7 @@ void u32_RegisterClassExW(CPUContext* c) {
     c->gpr[0] = atom;
 }
 static void sfl_sync_primary_caption_controls();
+static void sync_primary_fullscreen_stage2_state();
 struct FloatPanelDockSize {
     int32_t width = 0;
     int32_t height = 0;
@@ -1976,6 +1977,15 @@ void u32_DestroyWindow(CPUContext* c) {
         g_pending_default_center.erase(hwnd);
         g_float_panel_dock_sizes.erase(hwnd);
     }
+    if (destroyed && hwnd != 0) {
+        {
+            std::lock_guard<std::mutex> lk(u32_aux().mu);
+            u32_aux().hwnd_props.erase(hwnd);
+        }
+        if (hwnd == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+            sync_primary_fullscreen_stage2_state();
+        }
+    }
     if (hwnd != 0 && hwnd == tel().file_browser_hwnd.load(std::memory_order_relaxed)) {
         tel().file_browser_hwnd.store(0, std::memory_order_release);
         tel().file_browser_default_rect_applied.store(false, std::memory_order_release);
@@ -2018,6 +2028,93 @@ static bool sfl_write_virtual_style(uint64_t hwnd, uint32_t style) {
         !recomp::is_valid_guest_range(pit->second, win_info_bytes)) return false;
     std::memcpy(ptr_of<uint8_t>(pit->second) + layout.style_offset, &style, sizeof(style));
     return true;
+}
+
+struct FullscreenStage2Tracker {
+    std::mutex mu;
+    bool stage2_active = false;
+    bool saw_menu_bar_chrome = false;
+    std::atomic<uint64_t> enter_generation{0};
+};
+
+static FullscreenStage2Tracker& fullscreen_stage2_tracker() {
+    static FullscreenStage2Tracker tr;
+    return tr;
+}
+
+static bool sfl_read_fullscreen_state(uint64_t hwnd, uint32_t* out_flags, uint8_t* out_mode) {
+    const auto layout = recomp::apps::get_sai2_sfl_window_info_layout();
+    if (!out_flags || !out_mode || !layout.fullscreen_supported) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(u32_aux().mu);
+    auto hit = u32_aux().hwnd_props.find(hwnd);
+    if (hit == u32_aux().hwnd_props.end()) return false;
+    auto pit = hit->second.find("SYSTEMAX-WININFO");
+    const uint64_t flags_end = static_cast<uint64_t>(layout.flags_offset) + sizeof(uint32_t);
+    const uint64_t mode_end = static_cast<uint64_t>(layout.fullscreen_offset) + sizeof(uint8_t);
+    const uint64_t needed_bytes = std::max(flags_end, mode_end);
+    if (pit == hit->second.end() || pit->second == 0 ||
+        !recomp::is_valid_guest_range(pit->second, needed_bytes)) {
+        return false;
+    }
+    const uint8_t* base = ptr_of<const uint8_t>(pit->second);
+    std::memcpy(out_flags, base + layout.flags_offset, sizeof(*out_flags));
+    *out_mode = base[layout.fullscreen_offset];
+    return true;
+}
+
+// Probes whether the primary window is currently in stage-2 fullscreen (title
+// bar + menu bar hidden). Prefers the validated SFL WININFO+0xdc/+0xe2 profile
+// read; when unavailable on an unprofiled build, falls back to Win32 client-rect
+// geometry. Never holds u32_aux().mu while calling WindowManager.
+static bool probe_primary_fullscreen_stage2(bool* out_authoritative, bool* out_has_menu_bar_chrome) {
+    if (out_authoritative) *out_authoritative = false;
+    if (out_has_menu_bar_chrome) *out_has_menu_bar_chrome = false;
+    const uint64_t primary = tel().primary_hwnd.load(std::memory_order_acquire);
+    if (primary == 0) return false;
+    auto& wm = recomp::gui::WindowManager::instance();
+    if (!wm.is_window_visible(primary)) return false;
+    recomp::gui::WinRect outer{};
+    recomp::gui::WinRect client{};
+    if (!wm.get_window_rect(primary, &outer) || !wm.get_client_bounds(primary, &client)) {
+        return false;
+    }
+    const bool has_area = (outer.right - outer.left) > 0 && (outer.bottom - outer.top) > 0;
+    if (!has_area) return false;
+    if (out_has_menu_bar_chrome) {
+        *out_has_menu_bar_chrome = (client.top > 0);
+    }
+    uint32_t flags = 0;
+    uint8_t fs_mode = 0;
+    if (sfl_read_fullscreen_state(primary, &flags, &fs_mode)) {
+        if (out_authoritative) *out_authoritative = true;
+        return recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(
+            flags, fs_mode, recomp::apps::get_sai2_sfl_window_info_layout());
+    }
+    return client.left == 0 && client.top == 0;
+}
+
+static void sync_primary_fullscreen_stage2_state() {
+    bool authoritative = false;
+    bool has_chrome = false;
+    const bool raw_stage2 = probe_primary_fullscreen_stage2(&authoritative, &has_chrome);
+    auto& tr = fullscreen_stage2_tracker();
+    std::lock_guard<std::mutex> lk(tr.mu);
+    if (has_chrome) {
+        tr.saw_menu_bar_chrome = true;
+    }
+    // Under a validated profile, WININFO+0xdc/+0xe2 is authoritative even when
+    // SAI2 cold-boots straight into persisted mode 2. Under the unprofiled Win32
+    // fallback, require having observed non-zero menu-bar/titlebar chrome first
+    // so early pre-chrome window setup never emits a spurious enter-stage-2 toast.
+    const bool effective_stage2 = authoritative ? raw_stage2 : (tr.saw_menu_bar_chrome && raw_stage2);
+    if (effective_stage2 && !tr.stage2_active) {
+        const uint64_t next_gen = tr.enter_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        SAI2_LOGI("FullscreenStage2 entered (gen=%llu, authoritative=%d)\n",
+                  static_cast<unsigned long long>(next_gen), authoritative ? 1 : 0);
+    }
+    tr.stage2_active = effective_stage2;
 }
 
 static void sfl_set_virtual_placement_style(uint64_t hwnd, uint32_t placement_bits) {
@@ -2192,6 +2289,7 @@ void u32_ShowWindow(CPUContext* c) {
         if (notify_primary_maximize) {
             sfl_glyph_refresh_timer().schedule(a1(c));
         }
+        sync_primary_fullscreen_stage2_state();
     }
     if (owned_ui_root) sfl_sync_primary_caption_controls();
 }
@@ -2207,6 +2305,9 @@ void u32_RedrawWindow(CPUContext* c) {
     note_api(1, "user32!RedrawWindow");
     auto& wm = recomp::gui::WindowManager::instance();
     wm.redraw_window(a1(c), ptr_of<const recomp::gui::WinRect>(a2(c)), static_cast<uint32_t>(a4(c)));
+    if (a1(c) != 0 && a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        sync_primary_fullscreen_stage2_state();
+    }
     c->gpr[0] = 1ULL;
 }
 void u32_InvalidateRgn(CPUContext* c) {
@@ -2219,6 +2320,9 @@ void u32_MoveWindow(CPUContext* c) {
     c->gpr[0] = recomp::gui::WindowManager::instance().move_window(
         a1(c), static_cast<int32_t>(a2(c)), static_cast<int32_t>(a3(c)),
         static_cast<int32_t>(a4(c)), static_cast<int32_t>(a5(c)), a6(c) != 0) ? 1ULL : 0ULL;
+    if (a1(c) != 0 && a1(c) == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        sync_primary_fullscreen_stage2_state();
+    }
 }
 struct DeferredWindowPosEntry {
     uint64_t hwnd = 0;
@@ -2309,6 +2413,9 @@ void u32_SetWindowPos(CPUContext* c) {
         // splitter drags resize recursively and need their saved maximize
         // placement uninterrupted.
         sfl_sync_primary_caption_controls();
+    }
+    if (hwnd != 0 && hwnd == tel().primary_hwnd.load(std::memory_order_relaxed)) {
+        sync_primary_fullscreen_stage2_state();
     }
     if (centered_floating_root) {
         for (const auto& visible : wm.get_visible_windows_in_z_order()) {
@@ -2731,6 +2838,9 @@ void u32_DefWindowProcW(CPUContext* c) {
         (sc == recomp::win32::kScMinimize || sc == recomp::win32::kScRestore)) {
         // The fullscreen HUD does not expose desktop caption actions. Keep the
         // fixed presentation even if a keyboard or Guest shortcut asks for it.
+        // SFL's WM_SYSCOMMAND handler clears WININFO+0xe2 before forwarding
+        // SC_RESTORE, so refresh the fullscreen tracker before returning.
+        sync_primary_fullscreen_stage2_state();
         c->gpr[0] = 0;
         return;
     }
@@ -2743,6 +2853,7 @@ void u32_DefWindowProcW(CPUContext* c) {
                 a1(c), static_cast<uint32_t>(wm.get_window_long_ptr_w(a1(c), -16)));
             wm.invalidate_nonclient_hit_cache(a1(c));
             wm.request_nonclient_paint(a1(c), false);
+            sync_primary_fullscreen_stage2_state();
         }
     }
 }
@@ -6184,6 +6295,17 @@ void reset_sai2_win32_telemetry() {
         g_defer_batches.clear();
         g_next_hdwp = 0x33000100ULL;
     }
+    {
+        std::lock_guard<std::mutex> lk(u32_aux().mu);
+        u32_aux().hwnd_props.clear();
+    }
+    {
+        auto& tr = fullscreen_stage2_tracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        tr.stage2_active = false;
+        tr.saw_menu_bar_chrome = false;
+        tr.enter_generation.store(0, std::memory_order_release);
+    }
     sfl_glyph_refresh_timer().cancel();
     t.total_calls.store(0);
     t.k32_calls.store(0);
@@ -6241,6 +6363,14 @@ void notify_sai2_desktop_metrics_changed() noexcept {
         recomp::gui::WindowManager::instance().post_message_hwnd(
             primary, recomp::gui::kWmNull, 0ULL, 0LL);
     }
+}
+
+bool is_sai2_fullscreen_chrome_hidden() noexcept {
+    return probe_primary_fullscreen_stage2(nullptr, nullptr);
+}
+
+uint64_t get_sai2_fullscreen_chrome_hidden_enter_generation() noexcept {
+    return fullscreen_stage2_tracker().enter_generation.load(std::memory_order_acquire);
 }
 
 void set_sai2_boot_trace_file(const std::string& path) {

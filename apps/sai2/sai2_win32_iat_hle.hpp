@@ -56,5 +56,7 @@ void configure_sai2_host_menu(bool enabled,
 void set_sai2_host_menu_action_callback(recomp::host::HostMenuActionCallback cb) noexcept;
 void set_sai2_delete_confirm_callback(recomp::host::HostDeleteConfirmCallback cb);
 void notify_sai2_desktop_metrics_changed() noexcept;
+bool is_sai2_fullscreen_chrome_hidden() noexcept;
+uint64_t get_sai2_fullscreen_chrome_hidden_enter_generation() noexcept;
 
 } // namespace recomp::os

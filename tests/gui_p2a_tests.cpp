@@ -3652,6 +3652,246 @@ bool test_hardware_keyboard_ime_bridge_contracts() {
     return ok;
 }
 
+bool test_fullscreen_stage2_enter_generation_and_profile_fallback() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto& vma = recomp::mem::GuestVmaManager::instance();
+    wm.reset_for_tests();
+    recomp::os::register_application_hle();
+    recomp::os::reset_win32_hle_telemetry();
+    recomp::apps::set_sai2_sfl_window_info_layout_for_tests({});
+
+    const uint64_t scratch_va = vma.virtual_alloc(
+        0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+    if (!scratch_va) return false;
+    const uint64_t stack_va = scratch_va + 0x4000ULL;
+    const uint64_t data_va = scratch_va + 0x6000ULL;
+
+    auto call_u32 = [&](const char* sym, uint64_t p1 = 0, uint64_t p2 = 0, uint64_t p3 = 0,
+                        uint64_t p4 = 0, uint64_t p5 = 0, uint64_t p6 = 0, uint64_t p7 = 0,
+                        uint64_t p8 = 0, uint64_t p9 = 0, uint64_t p10 = 0, uint64_t p11 = 0,
+                        uint64_t p12 = 0) -> uint64_t {
+        const uint64_t stub = mm.lookup_hle_stub_va("user32.dll", sym);
+        if (!stub) return 0;
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_va;
+        recomp::mem_w<uint64_t>(stack_va, 0x000000007F00BEE8ULL);
+        ctx.gpr[1] = p1;
+        ctx.gpr[2] = p2;
+        ctx.gpr[8] = p3;
+        ctx.gpr[9] = p4;
+        recomp::mem_w<uint64_t>(stack_va + 0x28ULL, p5);
+        recomp::mem_w<uint64_t>(stack_va + 0x30ULL, p6);
+        recomp::mem_w<uint64_t>(stack_va + 0x38ULL, p7);
+        recomp::mem_w<uint64_t>(stack_va + 0x40ULL, p8);
+        recomp::mem_w<uint64_t>(stack_va + 0x48ULL, p9);
+        recomp::mem_w<uint64_t>(stack_va + 0x50ULL, p10);
+        recomp::mem_w<uint64_t>(stack_va + 0x58ULL, p11);
+        recomp::mem_w<uint64_t>(stack_va + 0x60ULL, p12);
+        mm.try_dispatch_hle(&ctx, stub);
+        return ctx.gpr[0];
+    };
+
+    bool ok = true;
+    uint32_t sub_fail = 0;
+    auto check = [&](uint32_t bit, bool cond) {
+        if (!cond) {
+            ok = false;
+            sub_fail |= (1u << bit);
+        }
+    };
+
+    // 0. Pure profile evaluator contracts (flags bit 1 + WININFO+0xe2 == 2)
+    const recomp::apps::SflWindowInfoLayout fs_layout{
+        true, 0xc0u, 0x00030000u, 0x21000000u, true, 0xdcu, 0x02u, 0xe2u};
+    const recomp::apps::SflWindowInfoLayout no_fs_layout{
+        true, 0xc0u, 0x00030000u, 0x21000000u, false, 0u, 0u, 0u};
+    check(0, !recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x03u, 2u, no_fs_layout) &&
+                 !recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x01u, 2u, fs_layout) &&
+                 !recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x03u, 0u, fs_layout) &&
+                 !recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x03u, 1u, fs_layout) &&
+                 recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x03u, 2u, fs_layout) &&
+                 recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x02u, 2u, fs_layout) &&
+                 recomp::apps::evaluate_sai2_sfl_fullscreen_stage2(0x82u, 2u, fs_layout));
+
+    // Shared WndProc simulating SFL WM_NCCALCSIZE insets for modes 0 / 1 / 2
+    static int32_t s_sim_mode = 0;
+    s_sim_mode = 0;
+    const uint64_t sim_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+                if (s_sim_mode == 0) {
+                    params->rgrc[0].left += 6;
+                    params->rgrc[0].top += 80;
+                    params->rgrc[0].right -= 6;
+                } else if (s_sim_mode == 1) {
+                    params->rgrc[0].top += 44;
+                }
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"SflFsStage2Sim", sim_proc);
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+
+    const uint64_t cls_va = data_va;
+    const uint64_t title_va = data_va + 0x100ULL;
+    const uint64_t prop_va = data_va + 0x200ULL;
+    const uint64_t wininfo_va = data_va + 0x400ULL;
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(cls_va)),
+                u"SflFsStage2Sim", 15 * sizeof(char16_t));
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(title_va)),
+                u"PaintTool SAI Ver.2", 20 * sizeof(char16_t));
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(prop_va)),
+                u"SYSTEMAX-WININFO", 17 * sizeof(char16_t));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(wininfo_va)), 0, 0x100u);
+
+    // Part A: Profile-backed WININFO+0xdc/+0xe2 observation
+    recomp::apps::set_sai2_sfl_window_info_layout_for_tests(fs_layout);
+    recomp::mem_w<uint32_t>(wininfo_va + 0xc0ULL, 0x15CF0000u);
+    recomp::mem_w<uint32_t>(wininfo_va + 0xdcULL, 0x03u); // custom theme + fullscreen-capable
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 0u);
+
+    // Create primary window hidden (as real SFL does before sub_140003dc0)
+    const uint64_t hwnd1 = call_u32(
+        "CreateWindowExW", 0ULL, cls_va, title_va,
+        static_cast<uint64_t>(recomp::win32::kWsOverlappedWindow),
+        0ULL, 0ULL, 1280ULL, 720ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+    call_u32("SetPropW", hwnd1, prop_va, wininfo_va);
+    check(1, hwnd1 != 0 && !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 0u);
+
+    // Cold-start persisted mode 2: SflSetFullScreenMode(..., 2, apply_now=0) + ShowWindow(SW_MAXIMIZE)
+    s_sim_mode = 2;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 2u);
+    call_u32("ShowWindow", hwnd1, static_cast<uint64_t>(kSwShowMaximized));
+    check(2, recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 1u);
+
+    // Idempotent reframe/redraw while staying in mode 2 must not re-fire
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    call_u32("RedrawWindow", hwnd1, 0ULL, 0ULL, 0x481u);
+    check(3, recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 1u);
+
+    // 2 -> 0 exit clears active flag without incrementing enter generation
+    s_sim_mode = 0;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 0u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(4, !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 1u);
+
+    // 0 -> 1 (titlebar hidden, menu bar visible) must not trigger stage-2 toast
+    s_sim_mode = 1;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 1u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(5, !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 1u);
+
+    // 1 -> 2 runtime toggle triggers a fresh rising edge (gen == 2)
+    s_sim_mode = 2;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 2u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    call_u32("RedrawWindow", hwnd1, 0ULL, 0ULL, 0x481u);
+    check(6, recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 2u);
+
+    // SC_RESTORE clears WININFO+0xe2 before DefWindowProcW -> resets active state so next entry fires (gen == 3)
+    s_sim_mode = 0;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 0u);
+    call_u32("DefWindowProcW", hwnd1, static_cast<uint64_t>(kWmSysCommand),
+             static_cast<uint64_t>(recomp::win32::kScRestore), 0ULL);
+    const bool cleared_after_sc_restore = !recomp::apps::is_application_fullscreen_chrome_hidden();
+    s_sim_mode = 2;
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 2u);
+    call_u32("RedrawWindow", hwnd1, 0ULL, 0ULL, 0x481u);
+    check(7, cleared_after_sc_restore && recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 3u);
+
+    // Classic theme (flags = 0x02, no bit 0) still detects stage 2 authoritatively
+    s_sim_mode = 0;
+    recomp::mem_w<uint32_t>(wininfo_va + 0xdcULL, 0x02u);
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 0u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 2u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(8, recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 4u);
+
+    // Missing fullscreen-capable bit (flags = 0x01) must fail closed even when mode byte is 2
+    recomp::mem_w<uint32_t>(wininfo_va + 0xdcULL, 0x01u);
+    recomp::mem_w<uint8_t>(wininfo_va + 0xe2ULL, 2u);
+    call_u32("SetWindowPos", hwnd1, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(9, !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                 recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 4u);
+
+    call_u32("DestroyWindow", hwnd1);
+
+    // Part B: Unprofiled build fail-closed Win32 client-rect fallback
+    recomp::apps::set_sai2_sfl_window_info_layout_for_tests({});
+    recomp::os::reset_win32_hle_telemetry();
+    wm.reset_for_tests();
+    const uint64_t sim_proc2 = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmNcCalcSize && wp != 0 && lp != 0) {
+                auto* params = reinterpret_cast<TestNcCalcSizeParams*>(static_cast<uintptr_t>(lp));
+                if (s_sim_mode == 0) {
+                    params->rgrc[0].left += 6;
+                    params->rgrc[0].top += 80;
+                    params->rgrc[0].right -= 6;
+                } else if (s_sim_mode == 1) {
+                    params->rgrc[0].top += 44;
+                }
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"SflFsStage2Sim", sim_proc2);
+    wm.set_desktop_metrics(1280, 720, 1.0f);
+
+    // Before observing non-zero chrome (client.top > 0), borderless startup keeps Back escape
+    // active (is_application_fullscreen_chrome_hidden == true) without emitting a spurious toast.
+    s_sim_mode = 2;
+    const uint64_t hwnd2 = call_u32(
+        "CreateWindowExW", 0ULL, cls_va, title_va,
+        static_cast<uint64_t>(recomp::win32::kWsOverlappedWindow),
+        0ULL, 0ULL, 1280ULL, 720ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+    call_u32("ShowWindow", hwnd2, static_cast<uint64_t>(kSwShowMaximized));
+    WinRect fb_cb{};
+    check(10, hwnd2 != 0 && wm.get_client_bounds(hwnd2, &fb_cb) && fb_cb.top == 0 &&
+                  recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                  recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 0u);
+
+    // Observe mode 0 (top=80) and mode 1 (top=44): latches chrome, no toast
+    s_sim_mode = 0;
+    call_u32("SetWindowPos", hwnd2, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(11, wm.get_client_bounds(hwnd2, &fb_cb) && fb_cb.top == 80 &&
+                  !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                  recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 0u);
+    s_sim_mode = 1;
+    call_u32("SetWindowPos", hwnd2, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    check(12, wm.get_client_bounds(hwnd2, &fb_cb) && fb_cb.top == 44 &&
+                  !recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                  recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 0u);
+
+    // Transition mode 1 -> mode 2 (top: 44 -> 0) fires exactly once
+    s_sim_mode = 2;
+    call_u32("SetWindowPos", hwnd2, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0x3fu);
+    call_u32("RedrawWindow", hwnd2, 0ULL, 0ULL, 0x481u);
+    check(13, wm.get_client_bounds(hwnd2, &fb_cb) && fb_cb.top == 0 &&
+                  recomp::apps::is_application_fullscreen_chrome_hidden() &&
+                  recomp::apps::get_application_fullscreen_chrome_hidden_enter_generation() == 1u);
+
+    call_u32("DestroyWindow", hwnd2);
+    recomp::apps::set_sai2_sfl_window_info_layout_for_tests({});
+    recomp::os::reset_win32_hle_telemetry();
+    wm.reset_for_tests();
+    std::printf("[FULLSCREEN-STAGE2-HINT] ok=%s sub_fail=0x%x\n", ok ? "true" : "false", sub_fail);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3676,6 +3916,7 @@ int main() {
     if (!test_nested_enum_child_swp_noredraw_and_rdw_frame()) fail_mask |= (1u << 17);
     if (!test_shell_folder_rename_and_shfileop()) fail_mask |= (1u << 18);
     if (!test_hardware_keyboard_ime_bridge_contracts()) fail_mask |= (1u << 19);
+    if (!test_fullscreen_stage2_enter_generation_and_profile_fallback()) fail_mask |= (1u << 20);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

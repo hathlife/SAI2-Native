@@ -22,6 +22,7 @@
     <string name="recomp_fullscreen_escape_title">全螢幕模式已開啟</string>
     <string name="recomp_fullscreen_escape_message">SAI2 選單列在二階全螢幕下已隱藏，是否結束全螢幕模式？</string>
     <string name="recomp_exit_fullscreen_button">結束全螢幕模式</string>
+    <string name="recomp_toast_fullscreen_mode2_hint">按返回鍵或輕掃兩次邊緣結束全螢幕</string>
     <string name="recomp_diag_title">SAI2-Native 執行階段診斷</string>
     <string name="recomp_dialog_ok">確定</string>
     <string name="recomp_toast_opened">已開啟: %1$s</string>

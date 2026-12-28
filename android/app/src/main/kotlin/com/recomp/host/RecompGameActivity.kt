@@ -113,6 +113,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var lastSoftKeyboardRequestGeneration: Long = 0L
     private var lastCaretAnchorGeneration: Long = 0L
     private var lastImeCancelGeneration: Long = 0L
+    private var lastFullscreenStage2EnterGeneration: Long = 0L
+    private var fullscreenHintToast: Toast? = null
     private var lastImeHostDiagnostics: String = ""
     private var lastImeVisible: Boolean = false
     private val caretAnchorPx = FloatArray(3)
@@ -403,6 +405,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                         RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
                     lastImeCancelGeneration =
                         RecompNativeBridge.nativeGetImeCancelGeneration()
+                    lastFullscreenStage2EnterGeneration =
+                        RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()
                 } else {
                     Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
                 }
@@ -1020,6 +1024,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 restartInputConnection()
             }
         }
+        val fsStage2Gen = RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()
+        if (fsStage2Gen != lastFullscreenStage2EnterGeneration) {
+            val prevFsGen = lastFullscreenStage2EnterGeneration
+            lastFullscreenStage2EnterGeneration = fsStage2Gen
+            if (fsStage2Gen > prevFsGen && lifecycle == 1) {
+                showFullscreenMode2ExitHintToast()
+            }
+        }
         val gen = RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
         val imeVisible = isSoftwareKeyboardVisible()
         val externalKeyboard = hasExternalHardwareKeyboard()
@@ -1426,6 +1438,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private fun isPrimaryMenuBarHidden(): Boolean {
         return RecompNativeBridge.loaded && sai2Booted &&
             RecompNativeBridge.nativeIsPrimaryMenuBarHidden()
+    }
+
+    private fun showFullscreenMode2ExitHintToast() {
+        if (isFinishing || isDestroyed || lifecycleStopping) return
+        fullscreenHintToast?.cancel()
+        val toast = Toast.makeText(
+            this,
+            hudContext.getString(R.string.recomp_toast_fullscreen_mode2_hint),
+            Toast.LENGTH_LONG,
+        )
+        fullscreenHintToast = toast
+        toast.show()
     }
 
     private fun triggerExitFullscreenKey() {
@@ -2290,6 +2314,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         restoreToolbarDialog = null
         deleteConfirmDialog?.dismiss()
         deleteConfirmDialog = null
+        fullscreenHintToast?.cancel()
+        fullscreenHintToast = null
         val pending = pendingHostDialogRequestId.getAndSet(0L)
         if (pending != 0L) {
             RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")
