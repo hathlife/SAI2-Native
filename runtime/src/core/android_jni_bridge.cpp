@@ -1771,25 +1771,72 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnMouse
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnKeyEvent(
     JNIEnv* /*env*/, jclass /*cls*/, jint vk, jboolean down) {
-    auto& s = rt();
-    std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.sai2_boot_started) return JNI_FALSE;
-    auto& wm = recomp::gui::WindowManager::instance();
-    uint64_t target = wm.get_focus();
-    if (target == 0) {
-        const auto vis = wm.get_visible_windows_in_z_order();
-        if (!vis.empty()) target = vis.back().hwnd;
+    bool booted = false;
+    {
+        auto& s = rt();
+        std::lock_guard<std::mutex> lk(s.mu);
+        booted = s.sai2_boot_started;
     }
-    if (target == 0) return JNI_FALSE;
-    const uint32_t msg = (down == JNI_TRUE) ? recomp::gui::kWmKeyDown : recomp::gui::kWmKeyUp;
-    wm.post_message_hwnd(target, msg, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
-    if (down == JNI_TRUE &&
-        (vk == recomp::win32::kVkBack || vk == recomp::win32::kVkReturn ||
-         vk == recomp::win32::kVkEscape || vk == recomp::win32::kVkSpace ||
-         (vk >= recomp::win32::kVk0 && vk <= recomp::win32::kVkZ))) {
-        wm.post_message_hwnd(target, recomp::gui::kWmChar, static_cast<uint64_t>(static_cast<uint32_t>(vk)), 1LL);
+    if (!booted) return JNI_FALSE;
+    recomp::input::HardwareKeyEvent ev{};
+    ev.vk = static_cast<uint32_t>(vk);
+    ev.is_down = (down == JNI_TRUE);
+    return recomp::input::ImeBridge::instance().on_hardware_key_event(ev) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnHardwareKeyEvent(
+    JNIEnv* /*env*/, jclass /*cls*/, jint vk, jint specific_vk, jint scan_code, jboolean down,
+    jboolean extended, jint repeat_count, jint meta_flags, jint unicode_char) {
+    bool booted = false;
+    {
+        auto& s = rt();
+        std::lock_guard<std::mutex> lk(s.mu);
+        booted = s.sai2_boot_started;
     }
-    return JNI_TRUE;
+    if (!booted) return JNI_FALSE;
+    recomp::input::HardwareKeyEvent ev{};
+    ev.vk = static_cast<uint32_t>(vk);
+    ev.specific_vk = static_cast<uint8_t>(specific_vk & 0xFF);
+    ev.xt_scancode = static_cast<uint8_t>(scan_code & 0xFF);
+    ev.is_down = (down == JNI_TRUE);
+    ev.extended_key = (extended == JNI_TRUE);
+    ev.repeat_count = static_cast<uint16_t>(std::clamp<jint>(repeat_count, 1, 65535));
+    ev.unicode_char = unicode_char > 0 ? static_cast<uint32_t>(unicode_char) : 0u;
+    const uint32_t mf = static_cast<uint32_t>(meta_flags);
+    ev.has_meta_sync = (mf & 0x20u) != 0u;
+    ev.meta_shift = (mf & 0x01u) != 0u;
+    ev.meta_ctrl = (mf & 0x02u) != 0u;
+    ev.meta_alt = (mf & 0x04u) != 0u;
+    ev.meta_caps_lock = (mf & 0x08u) != 0u;
+    ev.meta_num_lock = (mf & 0x10u) != 0u;
+    return recomp::input::ImeBridge::instance().on_hardware_key_event(ev) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeReleaseAllHardwareKeys(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    bool booted = false;
+    {
+        auto& s = rt();
+        std::lock_guard<std::mutex> lk(s.mu);
+        booted = s.sai2_boot_started;
+    }
+    if (!booted) return JNI_FALSE;
+    return recomp::input::ImeBridge::instance().release_all_hardware_keys(0ULL) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsGuestImeEnabled(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    return recomp::input::ImeBridge::instance().is_focused_ime_enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsGuestImeComposing(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    return recomp::input::ImeBridge::instance().is_composing() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeCancelGeneration(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    return static_cast<jlong>(recomp::input::ImeBridge::instance().host_state().ime_cancel_generation);
 }
 
 JNIEXPORT void JNICALL Java_com_recomp_host_RecompNativeBridge_nativeSetBrush(
@@ -1824,9 +1871,10 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnImeEve
         s.ime_composing = utf8;
     } else if (kind == 1) { // commitText
         ime.on_commit_text(target, u16);
-        const std::u16string res = ime.take_result_utf16();
-        const std::u16string& chosen = res.empty() ? u16 : res;
-        s.ime_committed += recomp::io::utf16_to_utf8(chosen.c_str());
+        // Never call ime.take_result_utf16() here: result_utf16_ must remain
+        // intact until the Guest thread dequeues WM_IME_COMPOSITION and calls
+        // ImmGetCompositionStringW(GCS_RESULTSTR) / DefWindowProcW.
+        s.ime_committed += utf8;
         if (s.ime_committed.size() > 64) {
             s.ime_committed = s.ime_committed.substr(s.ime_committed.size() - 64);
         }
@@ -2053,11 +2101,13 @@ JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetCaretAn
 
 JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeHostDiagnostics(
     JNIEnv* env, jclass /*cls*/) {
-    const auto state = recomp::input::ImeBridge::instance().host_state();
+    auto& ime = recomp::input::ImeBridge::instance();
+    const auto state = ime.host_state();
     char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "caret[create=%llu show=%llu hide=%llu destroy=%llu setpos=%llu visible=%d] "
-                  "soft_keyboard_gen=%llu anchor_gen=%llu anchor=(%.1f,%.1f,%.1f) "
+                  "soft_keyboard_gen=%llu anchor_gen=%llu cancel_gen=%llu ime_active=%d composing=%d "
+                  "anchor=(%.1f,%.1f,%.1f) "
                   "imm[get=%llu release=%llu assoc=%llu assocEx=%llu setWin=%llu setFont=%llu notify=%llu compStr=%llu] "
                   "cursor[load=%llu set=%llu lastLoad=%u active=%u changes=%llu]",
                   static_cast<unsigned long long>(state.create_caret_calls),
@@ -2067,6 +2117,9 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetImeHo
                   static_cast<unsigned long long>(state.set_caret_pos_calls), state.caret_visible ? 1 : 0,
                   static_cast<unsigned long long>(state.soft_keyboard_generation),
                   static_cast<unsigned long long>(state.caret_anchor_generation),
+                  static_cast<unsigned long long>(state.ime_cancel_generation),
+                  ime.is_focused_ime_enabled() ? 1 : 0,
+                  ime.is_composing() ? 1 : 0,
                   state.caret_anchor.left_px, state.caret_anchor.top_px, state.caret_anchor.bottom_px,
                   static_cast<unsigned long long>(state.imm_get_context_calls),
                   static_cast<unsigned long long>(state.imm_release_context_calls),

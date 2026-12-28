@@ -112,9 +112,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var latestImeText: String = ""
     private var lastSoftKeyboardRequestGeneration: Long = 0L
     private var lastCaretAnchorGeneration: Long = 0L
+    private var lastImeCancelGeneration: Long = 0L
     private var lastImeHostDiagnostics: String = ""
     private var lastImeVisible: Boolean = false
     private val caretAnchorPx = FloatArray(3)
+    private val preImeBypassedKeyCodes = HashSet<Int>()
     private var textToolGestureStarted: Boolean = false
     private var pendingTextCanvasRequest: Boolean = false
     private var stylusPointerHidden: Boolean = false
@@ -399,6 +401,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                         sai2LoadedSummary.startsWith("sai2=ALREADY_LOADED")
                     lastSoftKeyboardRequestGeneration =
                         RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
+                    lastImeCancelGeneration =
+                        RecompNativeBridge.nativeGetImeCancelGeneration()
                 } else {
                     Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
                 }
@@ -440,6 +444,36 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val sv = object : SurfaceView(this) {
             override fun onCheckIsTextEditor(): Boolean = true
 
+            override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+                if (sai2Booted && RecompNativeBridge.loaded &&
+                    (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+                ) {
+                    if (event.action == KeyEvent.ACTION_UP &&
+                        preImeBypassedKeyCodes.remove(event.keyCode)
+                    ) {
+                        if (forwardKeyEventToNative(event)) {
+                            requestPresentFrame()
+                            return true
+                        }
+                    }
+                    val bypass = Win32VirtualKey.shouldBypassImeForHardwareKey(
+                        event = event,
+                        guestImeEnabled = RecompNativeBridge.nativeIsGuestImeEnabled(),
+                        guestImeComposing = RecompNativeBridge.nativeIsGuestImeComposing(),
+                    )
+                    if (bypass) {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            preImeBypassedKeyCodes.add(event.keyCode)
+                        }
+                        if (forwardKeyEventToNative(event)) {
+                            requestPresentFrame()
+                            return true
+                        }
+                    }
+                }
+                return super.dispatchKeyEventPreIme(event)
+            }
+
             override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
                 outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
                 outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
@@ -475,21 +509,16 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
                     override fun onHardwareKeyEvent(event: KeyEvent) {
                         if (!RecompNativeBridge.loaded) return
-                        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) {
+                        if (event.action == KeyEvent.ACTION_DOWN &&
+                            event.keyCode == KeyEvent.KEYCODE_DEL &&
+                            !Win32VirtualKey.isHardwareKeyboardEvent(event)
+                        ) {
                             latestImeText = RecompNativeBridge.nativeOnImeEvent(3, "", 0, 1, 0)
                             refreshStatusStrip()
                             return
                         }
                         if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-                            val vk = when (event.keyCode) {
-                                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Win32VirtualKey.Return
-                                KeyEvent.KEYCODE_FORWARD_DEL -> Win32VirtualKey.Delete
-                                KeyEvent.KEYCODE_ESCAPE -> Win32VirtualKey.Escape
-                                KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
-                                else -> 0
-                            }
-                            if (vk != 0) {
-                                RecompNativeBridge.nativeOnKeyEvent(vk, event.action == KeyEvent.ACTION_DOWN)
+                            if (forwardKeyEventToNative(event)) {
                                 requestPresentFrame()
                             }
                         }
@@ -592,7 +621,50 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 currentDisplay(),
             )
             applyChromeAndSafeAreaInsets()
+        } else {
+            releaseHeldHardwareKeys()
         }
+    }
+
+    override fun onPause() {
+        releaseHeldHardwareKeys()
+        super.onPause()
+    }
+
+    private fun releaseHeldHardwareKeys() {
+        preImeBypassedKeyCodes.clear()
+        if (sai2Booted && RecompNativeBridge.loaded) {
+            if (RecompNativeBridge.nativeReleaseAllHardwareKeys()) {
+                requestPresentFrame()
+            }
+        }
+    }
+
+    private fun forwardKeyEventToNative(event: KeyEvent): Boolean {
+        if (!RecompNativeBridge.loaded) return false
+        val mapped = Win32VirtualKey.mapAndroidKeyCode(event.keyCode) ?: return false
+        val isDown = event.action == KeyEvent.ACTION_DOWN
+        val isHardware = Win32VirtualKey.isHardwareKeyboardEvent(event)
+        val metaFlags = Win32VirtualKey.encodeMetaFlags(event.metaState, syncModifiers = isHardware)
+        val rawUnicode = if (isDown) event.getUnicodeChar(event.metaState) else 0
+        val unicodeChar = if (rawUnicode >= 0x20 &&
+            (rawUnicode and android.view.KeyCharacterMap.COMBINING_ACCENT) == 0
+        ) {
+            rawUnicode
+        } else {
+            0
+        }
+        val repeat = (event.repeatCount + 1).coerceIn(1, 65535)
+        return RecompNativeBridge.nativeOnHardwareKeyEvent(
+            mapped.vk,
+            mapped.specificVk,
+            0,
+            isDown,
+            mapped.extended,
+            repeat,
+            metaFlags,
+            unicodeChar,
+        )
     }
 
     private fun applyImmersiveSystemBars() {
@@ -909,6 +981,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun restartInputConnection() {
+        val sv = hostSurfaceView ?: return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        imm.restartInput(sv)
+    }
+
     private fun toggleSoftwareKeyboard() {
         if (!RecompNativeBridge.loaded || RecompNativeBridge.nativeGetSai2LifecycleState() != 1) return
         if (isSoftwareKeyboardVisible()) hideSoftwareKeyboard() else showSoftwareKeyboard()
@@ -933,22 +1011,32 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             pendingTextCanvasRequest = false
             textToolGestureStarted = false
         }
+        val cancelGen = RecompNativeBridge.nativeGetImeCancelGeneration()
+        if (cancelGen != lastImeCancelGeneration) {
+            val prevCancel = lastImeCancelGeneration
+            lastImeCancelGeneration = cancelGen
+            if (cancelGen > prevCancel && lifecycle == 1) {
+                Log.i(TAG, "RestartInput on Guest IME cancel generation=$cancelGen")
+                restartInputConnection()
+            }
+        }
         val gen = RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
         val imeVisible = isSoftwareKeyboardVisible()
+        val externalKeyboard = hasExternalHardwareKeyboard()
         if (gen > lastSoftKeyboardRequestGeneration) {
             lastSoftKeyboardRequestGeneration = gen
             val cfg = resources.configuration
             Log.i(
                 TAG,
                 "SoftKeyboard request gen=$gen lifecycle=$lifecycle visible=$imeVisible " +
-                    "externalKeyboard=${hasExternalHardwareKeyboard()} " +
+                    "externalKeyboard=$externalKeyboard " +
                     "cfgKeyboard=${cfg.keyboard} hardKeyboardHidden=${cfg.hardKeyboardHidden}",
             )
-            // Request the system IME on every new caret activation. Android's
-            // InputMethodManager applies the connected-hardware-keyboard policy
-            // (e.g. show_ime_with_hard_keyboard); without an external keyboard
-            // the request displays the selected virtual/floating IME.
-            if (lifecycle == 1 && !imeVisible) {
+            // When an external Bluetooth/USB keyboard is attached, avoid forcing
+            // the virtual keyboard open or restarting InputConnection on every
+            // caret creation (e.g. shortcut capture `keyc` or numeric fields).
+            // Users can still toggle the soft keyboard manually via the toolbar.
+            if (lifecycle == 1 && !imeVisible && !externalKeyboard) {
                 Log.i(TAG, "AutoShowIme generation=$gen")
                 showSoftwareKeyboard()
             }
@@ -957,7 +1045,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
         if (pendingTextCanvasRequest) {
             pendingTextCanvasRequest = false
-            if (textToolActive && !imeVisible) {
+            if (textToolActive && !imeVisible && !externalKeyboard) {
                 Log.i(TAG, "AutoShowIme text-canvas-tap")
                 showSoftwareKeyboard()
             }
@@ -2092,34 +2180,25 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
             return true
         }
-        if (sai2Booted && RecompNativeBridge.loaded &&
-            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
-        ) {
-            val vk = when (event.keyCode) {
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Win32VirtualKey.Return
-                KeyEvent.KEYCODE_ESCAPE -> Win32VirtualKey.Escape
-                KeyEvent.KEYCODE_SPACE -> Win32VirtualKey.Space
-                KeyEvent.KEYCODE_DEL -> Win32VirtualKey.Back
-                KeyEvent.KEYCODE_FORWARD_DEL -> Win32VirtualKey.Delete
-                KeyEvent.KEYCODE_TAB -> Win32VirtualKey.Tab
-                KeyEvent.KEYCODE_F1 -> Win32VirtualKey.F1
-                KeyEvent.KEYCODE_F2 -> Win32VirtualKey.F2
-                KeyEvent.KEYCODE_F3 -> Win32VirtualKey.F3
-                KeyEvent.KEYCODE_F4 -> Win32VirtualKey.F4
-                KeyEvent.KEYCODE_F5 -> Win32VirtualKey.F5
-                KeyEvent.KEYCODE_F6 -> Win32VirtualKey.F6
-                KeyEvent.KEYCODE_F7 -> Win32VirtualKey.F7
-                KeyEvent.KEYCODE_F8 -> Win32VirtualKey.F8
-                KeyEvent.KEYCODE_F9 -> Win32VirtualKey.F9
-                KeyEvent.KEYCODE_F10 -> Win32VirtualKey.F10
-                KeyEvent.KEYCODE_F11 -> Win32VirtualKey.F11
-                KeyEvent.KEYCODE_F12 -> Win32VirtualKey.F12
-                else -> 0
-            }
-            if (vk != 0) {
-                RecompNativeBridge.nativeOnKeyEvent(vk, event.action == KeyEvent.ACTION_DOWN)
+        if (sai2Booted && RecompNativeBridge.loaded) {
+            @Suppress("DEPRECATION")
+            if (event.action == KeyEvent.ACTION_MULTIPLE &&
+                event.keyCode == KeyEvent.KEYCODE_UNKNOWN &&
+                !event.characters.isNullOrEmpty()
+            ) {
+                latestImeText = RecompNativeBridge.nativeOnImeEvent(1, event.characters, 0, 0, 0)
+                refreshStatusStrip()
                 requestPresentFrame()
                 return true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    preImeBypassedKeyCodes.remove(event.keyCode)
+                }
+                if (forwardKeyEventToNative(event)) {
+                    requestPresentFrame()
+                    return true
+                }
             }
         }
         return super.dispatchKeyEvent(event)

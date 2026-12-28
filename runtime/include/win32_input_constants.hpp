@@ -115,6 +115,26 @@ inline constexpr VirtualKey kVkF9 = 0x78u;
 inline constexpr VirtualKey kVkF10 = 0x79u;
 inline constexpr VirtualKey kVkF11 = 0x7Au;
 inline constexpr VirtualKey kVkF12 = 0x7Bu;
+inline constexpr VirtualKey kVkF13 = 0x7Cu;
+inline constexpr VirtualKey kVkF14 = 0x7Du;
+inline constexpr VirtualKey kVkF15 = 0x7Eu;
+inline constexpr VirtualKey kVkF16 = 0x7Fu;
+inline constexpr VirtualKey kVkF17 = 0x80u;
+inline constexpr VirtualKey kVkF18 = 0x81u;
+inline constexpr VirtualKey kVkF19 = 0x82u;
+inline constexpr VirtualKey kVkF20 = 0x83u;
+inline constexpr VirtualKey kVkF21 = 0x84u;
+inline constexpr VirtualKey kVkF22 = 0x85u;
+inline constexpr VirtualKey kVkF23 = 0x86u;
+inline constexpr VirtualKey kVkF24 = 0x87u;
+inline constexpr VirtualKey kVkNumLock = 0x90u;
+inline constexpr VirtualKey kVkScroll = 0x91u;
+inline constexpr VirtualKey kVkLShift = 0xA0u;
+inline constexpr VirtualKey kVkRShift = 0xA1u;
+inline constexpr VirtualKey kVkLControl = 0xA2u;
+inline constexpr VirtualKey kVkRControl = 0xA3u;
+inline constexpr VirtualKey kVkLMenu = 0xA4u;
+inline constexpr VirtualKey kVkRMenu = 0xA5u;
 inline constexpr VirtualKey kVkOem1 = 0xBAu;
 inline constexpr VirtualKey kVkOemPlus = 0xBBu;
 inline constexpr VirtualKey kVkOemComma = 0xBCu;
@@ -126,12 +146,16 @@ inline constexpr VirtualKey kVkOem4 = 0xDBu;
 inline constexpr VirtualKey kVkOem5 = 0xDCu;
 inline constexpr VirtualKey kVkOem6 = 0xDDu;
 inline constexpr VirtualKey kVkOem7 = 0xDEu;
+inline constexpr VirtualKey kVkOem102 = 0xE2u;
+inline constexpr VirtualKey kVkProcessKey = 0xE5u;
 
 static_assert(kVkLButton == 0x01u && kVkReturn == 0x0Du && kVkShift == 0x10u);
 static_assert(kVkControl == 0x11u && kVkMenu == 0x12u && kVkEscape == 0x1Bu);
 static_assert(kVkSpace == 0x20u && kVkInsert == 0x2Du && kVkDelete == 0x2Eu);
 static_assert(kVk0 == 0x30u && kVkA == 0x41u && kVkZ == 0x5Au && kVkLWin == 0x5Bu);
-static_assert(kVkF1 == 0x70u && kVkF10 == 0x79u && kVkF12 == 0x7Bu);
-static_assert(kVkOem1 == 0xBAu && kVkOemPlus == 0xBBu && kVkOem7 == 0xDEu);
+static_assert(kVkF1 == 0x70u && kVkF10 == 0x79u && kVkF12 == 0x7Bu && kVkF24 == 0x87u);
+static_assert(kVkNumLock == 0x90u && kVkLShift == 0xA0u && kVkRMenu == 0xA5u);
+static_assert(kVkOem1 == 0xBAu && kVkOemPlus == 0xBBu && kVkOem7 == 0xDEu &&
+              kVkOem102 == 0xE2u && kVkProcessKey == 0xE5u);
 
 } // namespace recomp::win32

@@ -2665,7 +2665,12 @@ void u32_WaitMessage(CPUContext* c) {
     std::this_thread::sleep_for(std::chrono::milliseconds(8));
     c->gpr[0] = 1ULL;
 }
-void u32_TranslateMessage(CPUContext* c) { note_api(1, "user32!TranslateMessage"); c->gpr[0] = 0ULL; }
+void u32_TranslateMessage(CPUContext* c) {
+    note_api(1, "user32!TranslateMessage");
+    const auto* msg = ptr_of<const recomp::gui::WinMsg64>(a1(c));
+    if (!msg) { c->gpr[0] = 0ULL; return; }
+    c->gpr[0] = recomp::gui::WindowManager::instance().translate_message(*msg) ? 1ULL : 0ULL;
+}
 void u32_DispatchMessageW(CPUContext* c) {
     note_api(1, "user32!DispatchMessageW");
     const auto* msg = ptr_of<const recomp::gui::WinMsg64>(a1(c));
@@ -3035,6 +3040,18 @@ void u32_SetCaretPos(CPUContext* c) {
 void u32_GetKeyState(CPUContext* c) {
     note_api(1, "user32!GetKeyState");
     c->gpr[0] = static_cast<uint16_t>(recomp::input::ImeBridge::instance().get_key_state(static_cast<uint32_t>(a1(c))));
+}
+void u32_GetAsyncKeyState(CPUContext* c) {
+    note_api(1, "user32!GetAsyncKeyState");
+    c->gpr[0] = static_cast<uint16_t>(
+        recomp::input::ImeBridge::instance().get_async_key_state(static_cast<uint32_t>(a1(c))));
+}
+void u32_GetKeyboardState(CPUContext* c) {
+    note_api(1, "user32!GetKeyboardState");
+    auto* out = ptr_of<uint8_t>(a1(c));
+    if (!out) { c->gpr[0] = 0ULL; return; }
+    recomp::input::ImeBridge::instance().get_keyboard_state(out);
+    c->gpr[0] = 1ULL;
 }
 void u32_GetCursorPos(CPUContext* c) {
     note_api(1, "user32!GetCursorPos");
@@ -4364,8 +4381,7 @@ void ole_StringFromIID(CPUContext* c) {
 
 void imm_ImmGetContext(CPUContext* c) {
     note_api(3, "imm32!ImmGetContext");
-    recomp::input::ImeBridge::instance().note_imm_call(0);
-    c->gpr[0] = a1(c) ? (0x38000000ULL | (a1(c) & 0xFFFFULL)) : 0ULL;
+    c->gpr[0] = recomp::input::ImeBridge::instance().imm_get_context(a1(c));
 }
 void imm_ImmGetCompositionStringW(CPUContext* c) {
     note_api(3, "imm32!ImmGetCompositionStringW");
@@ -4380,13 +4396,12 @@ void imm_ImmReleaseContext(CPUContext* c) {
 }
 void imm_ImmAssociateContext(CPUContext* c) {
     note_api(3, "imm32!ImmAssociateContext");
-    recomp::input::ImeBridge::instance().note_imm_call(2);
-    c->gpr[0] = a1(c) ? (0x38000000ULL | (a1(c) & 0xFFFFULL)) : 0ULL;
+    c->gpr[0] = recomp::input::ImeBridge::instance().imm_associate_context(a1(c), a2(c));
 }
 void imm_ImmAssociateContextEx(CPUContext* c) {
     note_api(3, "imm32!ImmAssociateContextEx");
-    recomp::input::ImeBridge::instance().note_imm_call(3);
-    c->gpr[0] = 1ULL;
+    c->gpr[0] = recomp::input::ImeBridge::instance().imm_associate_context_ex(
+        a1(c), a2(c), static_cast<uint32_t>(a3(c))) ? 1ULL : 0ULL;
 }
 void imm_ImmSetCompositionWindow(CPUContext* c) {
     note_api(3, "imm32!ImmSetCompositionWindow");
@@ -4400,8 +4415,9 @@ void imm_ImmSetCompositionFontW(CPUContext* c) {
 }
 void imm_ImmNotifyIME(CPUContext* c) {
     note_api(3, "imm32!ImmNotifyIME");
-    recomp::input::ImeBridge::instance().note_imm_call(6);
-    c->gpr[0] = 1ULL;
+    c->gpr[0] = recomp::input::ImeBridge::instance().imm_notify_ime(
+        a1(c), static_cast<uint32_t>(a2(c)), static_cast<uint32_t>(a3(c)),
+        static_cast<uint32_t>(a4(c))) ? 1ULL : 0ULL;
 }
 
 void shlw_PathCanonicalizeW(CPUContext* c) {
@@ -5898,7 +5914,8 @@ void register_sai2_win32_iat_hle() {
         reg("user32.dll", "SetCaretPos", &u32_SetCaretPos);
 
         reg("user32.dll", "GetKeyState", &u32_GetKeyState);
-        reg("user32.dll", "GetAsyncKeyState", &u32_GetKeyState);
+        reg("user32.dll", "GetAsyncKeyState", &u32_GetAsyncKeyState);
+        reg("user32.dll", "GetKeyboardState", &u32_GetKeyboardState);
         reg("user32.dll", "GetCursorPos", &u32_GetCursorPos);
         reg("user32.dll", "SetCursor", &u32_SetCursor);
         reg("user32.dll", "ClipCursor", &u32_ret_one);

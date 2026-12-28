@@ -60,6 +60,9 @@ inline constexpr uint32_t kWmNcActivate = 0x0086u;
 inline constexpr uint32_t kWmKeyDown = 0x0100u;
 inline constexpr uint32_t kWmKeyUp = 0x0101u;
 inline constexpr uint32_t kWmChar = 0x0102u;
+inline constexpr uint32_t kWmSysKeyDown = 0x0104u;
+inline constexpr uint32_t kWmSysKeyUp = 0x0105u;
+inline constexpr uint32_t kWmSysChar = 0x0106u;
 inline constexpr uint32_t kWmImeStartComposition = 0x010Du;
 inline constexpr uint32_t kWmImeEndComposition = 0x010Eu;
 inline constexpr uint32_t kWmImeComposition = 0x010Fu;
@@ -82,6 +85,7 @@ inline constexpr uint32_t kWmMouseWheel = 0x020Au;
 inline constexpr uint32_t kWmMouseHWheel = 0x020Eu;
 inline constexpr uint32_t kWmParentNotify = 0x0210u;
 inline constexpr uint32_t kWmCaptureChanged = 0x0215u;
+inline constexpr uint32_t kWmImeChar = 0x0286u;
 inline constexpr uint32_t kWmMouseLeave = 0x02A3u;
 inline constexpr uint32_t kWmNcMouseMove = 0x00A0u;
 inline constexpr uint32_t kWmNcLButtonDown = 0x00A1u;
@@ -107,6 +111,8 @@ inline constexpr uint32_t kWmPointerHWheel = 0x024Fu;
 inline constexpr uint32_t kWmDpiChanged = 0x02E0u;
 
 static_assert(kWmEnable == 0x000Au && kWmShowWindow == 0x0018u);
+static_assert(kWmSysKeyDown == 0x0104u && kWmSysKeyUp == 0x0105u && kWmSysChar == 0x0106u &&
+              kWmImeChar == 0x0286u);
 static_assert(kWmWindowPosChanging == 0x0046u && kWmWindowPosChanged == 0x0047u);
 static_assert(kWmCommand == 0x0111u && kWmInitMenu == 0x0116u && kWmInitMenuPopup == 0x0117u);
 static_assert(kWmParentNotify == 0x0210u && kWmCaptureChanged == 0x0215u);
@@ -186,6 +192,9 @@ struct QueuedWinMsg {
     uint64_t extra_info = 0; // GetMessageExtraInfo() value for this retrieval
     uint32_t pointer_generation = 0; // Exact generation for WM_POINTER* snapshot lookup
     bool recompute_client_lparam = false; // Recompute client lParam from msg.pt on dequeue
+    bool sync_key_state_on_dequeue = false; // Advance queue-synced GetKeyState on fetch_message(remove)
+    uint8_t specific_vk = 0; // VK_L*/R* companion key for generic VK_SHIFT/CONTROL/MENU
+    uint32_t translated_char = 0; // Host-resolved Unicode scalar for TranslateMessage
 };
 
 struct SentMessagePacket {
@@ -630,6 +639,15 @@ public:
         q->wake();
     }
 
+    void post_message_front(uint32_t target_tid, const WinMsg64& msg, uint64_t extra_info = 0) {
+        auto q = get_or_create_queue(target_tid);
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            q->posted_queue.push_front(QueuedWinMsg{msg, extra_info, 0u, false, false, 0u, 0u});
+        }
+        q->wake();
+    }
+
     bool post_message_hwnd(uint64_t hwnd, uint32_t message, uint64_t wp, int64_t lp, uint64_t extra_info = 0) {
         const uint32_t tid = get_window_owner_tid(hwnd);
         if (tid == 0) return false;
@@ -639,6 +657,26 @@ public:
         m.wParam = wp;
         m.lParam = lp;
         post_message(tid, m, extra_info);
+        return true;
+    }
+
+    bool post_key_message(uint64_t hwnd, uint32_t message, uint64_t wp, int64_t lp,
+                          bool sync_key_state_on_dequeue, uint8_t specific_vk = 0,
+                          uint32_t translated_char = 0) {
+        const uint32_t tid = get_window_owner_tid(hwnd);
+        if (tid == 0) return false;
+        WinMsg64 m{};
+        m.hwnd = hwnd;
+        m.message = message;
+        m.wParam = wp;
+        m.lParam = lp;
+        auto q = get_or_create_queue(tid);
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            q->posted_queue.push_back(QueuedWinMsg{
+                m, 0ULL, 0u, false, sync_key_state_on_dequeue, specific_vk, translated_char});
+        }
+        q->wake();
         return true;
     }
 
@@ -703,6 +741,18 @@ public:
                             t_last_msg_extra_info = it->extra_info;
                             t_current_pointer_generation = it->pointer_generation;
                             sync_pointer_button_key_state(it->msg.message);
+                            if (it->sync_key_state_on_dequeue) {
+                                sync_dequeued_key_state(it->msg.message,
+                                                        static_cast<uint32_t>(it->msg.wParam),
+                                                        it->specific_vk, it->msg.lParam);
+                            }
+                            if (it->msg.message == kWmKeyDown || it->msg.message == kWmSysKeyDown) {
+                                note_dequeued_key_meta(it->msg.hwnd, it->msg.message,
+                                                       static_cast<uint32_t>(it->msg.wParam),
+                                                       it->msg.lParam, it->translated_char);
+                            } else {
+                                note_dequeued_key_meta(0ULL, 0u, 0u, 0LL, 0u);
+                            }
                             if (!is_fair_paint_yield_msg(it->msg.message)) {
                                 q->draining_paints = false;
                                 q->paint_drain_count = 0;
@@ -794,6 +844,11 @@ public:
         }
     }
 
+    // Win32 TranslateMessage: converts WM_KEYDOWN/WM_SYSKEYDOWN into WM_CHAR /
+    // WM_SYSCHAR only when the application message loop did not consume the key
+    // as a hotkey before calling TranslateMessage.
+    bool translate_message(const WinMsg64& msg);
+
     int64_t dispatch_message(const WinMsg64& msg) {
         if (msg.hwnd == 0) return 0;
         // Rebuild stale non-client hit regions on the Guest thread, before the
@@ -817,9 +872,13 @@ private:
         if ((lo != 0 || hi != 0) && (m.message < lo || m.message > hi)) return false;
         return true;
     }
-    // Win32 GetKeyState reflects button transitions when the owning Guest
-    // thread consumes the mouse message, never when the host posts it.
+    // Win32 GetKeyState reflects button and key transitions when the owning
+    // Guest thread consumes the message, never when the host posts it.
     static void sync_pointer_button_key_state(uint32_t message) noexcept;
+    static void sync_dequeued_key_state(uint32_t message, uint32_t vk, uint8_t specific_vk,
+                                        int64_t lparam) noexcept;
+    static void note_dequeued_key_meta(uint64_t hwnd, uint32_t message, uint32_t vk, int64_t lparam,
+                                       uint32_t translated_char) noexcept;
 
     bool try_synthesize_paint_or_timer(uint32_t tid, uint64_t f_hwnd, uint32_t lo, uint32_t hi,
                                        bool remove_msg, WinMsg64* out);

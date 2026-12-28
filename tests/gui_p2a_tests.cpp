@@ -3372,6 +3372,286 @@ bool test_shell_folder_rename_and_shfileop() {
     return ok;
 }
 
+bool test_hardware_keyboard_ime_bridge_contracts() {
+    auto& wm = WindowManager::instance();
+    auto& ime = ImeBridge::instance();
+    wm.reset_for_tests();
+    ime.reset_for_tests();
+
+    bool ok = true;
+    uint32_t sub_fail = 0;
+    auto check = [&](uint32_t bit, bool cond) {
+        if (!cond) {
+            ok = false;
+            sub_fail |= (1u << bit);
+        }
+    };
+
+    static std::u16string s_sai2_direct_commits;
+    static int s_sai2_wm_chars = 0;
+    static int s_sai2_wm_ime_chars = 0;
+    s_sai2_direct_commits.clear();
+    s_sai2_wm_chars = 0;
+    s_sai2_wm_ime_chars = 0;
+
+    // Mimics SAI2 Canvas (0x1402014c0 / 0x1401fdf70) & SFL Edit (0x1402cf3b0):
+    // reads ImmGetCompositionStringW(GCS_RESULTSTR), forwards WM_IME_COMPOSITION
+    // to DefWindowProcW, and swallows WM_IME_CHAR (0x0286) returning 0.
+    const uint64_t sai2_edit_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmImeComposition && (static_cast<uint32_t>(lp) & kGcsResultStr) != 0) {
+                auto& b = ImeBridge::instance();
+                const int32_t bytes = b.imm_get_composition_string_w(kGcsResultStr, nullptr, 0);
+                if (bytes > 0) {
+                    std::u16string buf(static_cast<size_t>(bytes) / 2u, u'\0');
+                    b.imm_get_composition_string_w(kGcsResultStr, buf.data(), static_cast<uint32_t>(bytes));
+                    s_sai2_direct_commits += buf;
+                }
+                return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+            }
+            if (msg == kWmImeChar) {
+                ++s_sai2_wm_ime_chars;
+                return 0;
+            }
+            if (msg == kWmChar) {
+                ++s_sai2_wm_chars;
+                return 0;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"HwKbdCanvasClass", kHleDefWindowProcRip);
+    wm.register_class_w(u"HwKbdEditClass", sai2_edit_proc);
+
+    const uint64_t canvas = wm.create_window_ex_w(0, u"HwKbdCanvasClass", u"Canvas", kWsVisible, 0, 0, 800, 600, 0);
+    const uint64_t edit = wm.create_window_ex_w(0, u"HwKbdEditClass", u"Edit", kWsVisible, 10, 10, 200, 30, canvas);
+    WinMsg64 msg{};
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+
+    // 1. P0: Per-HWND IMM32 association & lock-free focus tracking
+    check(0, ime.imm_get_context(canvas) != 0 && ime.imm_get_context(edit) != 0);
+    const uint64_t prev_canvas_himc = ime.imm_associate_context(canvas, 0ULL);
+    check(1, prev_canvas_himc != 0 && ime.imm_get_context(canvas) == 0 && !ime.is_hwnd_ime_enabled(canvas));
+    wm.set_focus(canvas);
+    check(2, !ime.is_focused_ime_enabled());
+    wm.set_focus(edit);
+    check(3, ime.is_focused_ime_enabled());
+    // Detach edit (like keyc / ES_NUMBER) then re-attach with IACE_DEFAULT
+    ime.imm_associate_context(edit, 0ULL);
+    check(4, ime.imm_get_context(edit) == 0 && !ime.is_focused_ime_enabled());
+    check(5, ime.imm_associate_context_ex(edit, 0ULL, kIaceDefault) &&
+                 ime.imm_get_context(edit) != 0 && ime.is_focused_ime_enabled());
+
+    // ImmNotifyIME(NI_COMPOSITIONSTR, CPS_CANCEL) clears composing and bumps cancel gen
+    const uint64_t cancel_before = ime.host_state().ime_cancel_generation;
+    ime.on_set_composing_text(edit, u"nihao", 5);
+    check(6, ime.is_composing());
+    ime.imm_notify_ime(ime.imm_get_context(edit), kNiCompositionStr, kCpsCancel, 0u);
+    check(7, !ime.is_composing() && ime.host_state().ime_cancel_generation == cancel_before + 1);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+
+    // 2. P1: Queue-synchronized GetKeyState vs GetAsyncKeyState on fast Ctrl+Z tap
+    wm.set_focus(canvas);
+    HardwareKeyEvent ev{};
+    ev.focus_hwnd = canvas;
+    ev.vk = kVkLControl;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkZ;
+    ev.specific_vk = 0;
+    ev.is_down = true;
+    ev.unicode_char = 'z';
+    ime.on_hardware_key_event(ev);
+    ev.is_down = false;
+    ev.unicode_char = 0;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkLControl;
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+
+    // Physical keys are already released in async state, while queue state
+    // replays chronologically as Guest fetches each message (no fast-tap race).
+    check(8, (ime.get_async_key_state(kVkControl) & static_cast<int16_t>(0x8000)) == 0 &&
+                 (ime.get_async_key_state(kVkZ) & static_cast<int16_t>(0x8000)) == 0);
+    check(9, wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == kWmKeyDown &&
+                 msg.wParam == kVkControl &&
+                 (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) != 0);
+    check(10, wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == kWmKeyDown &&
+                  msg.wParam == kVkZ &&
+                  (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) != 0 &&
+                  (ime.get_key_state(kVkZ) & static_cast<int16_t>(0x8000)) != 0);
+    // Hotkey consumed -> TranslateMessage NOT called -> next msg must be WM_KEYUP(Z), zero WM_CHAR!
+    check(11, wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == kWmKeyUp &&
+                  msg.wParam == kVkZ &&
+                  (ime.get_key_state(kVkZ) & static_cast<int16_t>(0x8000)) == 0 &&
+                  (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) != 0);
+    check(12, wm.fetch_message(&msg, 0, 0, 0, false, true) && msg.message == kWmKeyUp &&
+                  msg.wParam == kVkControl &&
+                  (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) == 0);
+
+    // 3. P1: TranslateMessage produces Ctrl+A -> WM_CHAR(0x01) before WM_KEYUP,
+    //    Shift+2 -> WM_CHAR('@'), and Alt+F -> WM_SYSKEYDOWN/WM_SYSCHAR (never WM_CHAR).
+    wm.set_focus(edit);
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = edit;
+    ev.vk = kVkControl;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkA;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkControl;
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+
+    std::vector<std::pair<uint32_t, uint64_t>> trace;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        trace.push_back({msg.message, msg.wParam});
+        wm.translate_message(msg);
+    }
+    check(13, trace.size() == 5 &&
+                  trace[0].first == kWmKeyDown && trace[0].second == kVkControl &&
+                  trace[1].first == kWmKeyDown && trace[1].second == kVkA &&
+                  trace[2].first == kWmChar && trace[2].second == 0x01ULL &&
+                  trace[3].first == kWmKeyUp && trace[3].second == kVkA &&
+                  trace[4].first == kWmKeyUp && trace[4].second == kVkControl);
+
+    // Alt+F uses WM_SYSKEYDOWN/WM_SYSKEYUP with lParam bit 29 and emits WM_SYSCHAR
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = edit;
+    ev.vk = kVkLMenu;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkF;
+    ev.specific_vk = 0;
+    ev.is_down = true;
+    ev.unicode_char = 'f';
+    ime.on_hardware_key_event(ev);
+    ev.is_down = false;
+    ev.unicode_char = 0;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkLMenu;
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+
+    bool saw_alt_sysdown = false, saw_f_sysdown_ctx = false, saw_syschar_f = false, saw_any_wmchar = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.message == kWmSysKeyDown && msg.wParam == kVkMenu) saw_alt_sysdown = true;
+        if (msg.message == kWmSysKeyDown && msg.wParam == kVkF && ((msg.lParam >> 29) & 1) != 0) {
+            saw_f_sysdown_ctx = true;
+        }
+        if (msg.message == kWmSysChar && msg.wParam == 'f') saw_syschar_f = true;
+        if (msg.message == kWmChar) saw_any_wmchar = true;
+        wm.translate_message(msg);
+    }
+    check(14, saw_alt_sysdown && saw_f_sysdown_ctx && saw_syschar_f && !saw_any_wmchar);
+
+    // Unicode character from host layout (Shift+2 -> '@')
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = edit;
+    ev.vk = kVk2;
+    ev.is_down = true;
+    ev.unicode_char = '@';
+    ime.on_hardware_key_event(ev);
+    ev.is_down = false;
+    ev.unicode_char = 0;
+    ime.on_hardware_key_event(ev);
+    bool saw_at_char = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.message == kWmChar && msg.wParam == '@') saw_at_char = true;
+        wm.translate_message(msg);
+    }
+    check(15, saw_at_char);
+
+    // 4. P2: L/R Shift merge + multi-source isolation (Hardware Space vs Gesture Space)
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = canvas;
+    ev.vk = kVkLShift;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkRShift;
+    ime.on_hardware_key_event(ev);
+    ev.vk = kVkLShift;
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    // RShift is still down, so VK_SHIFT must stay held!
+    check(16, (ime.get_key_state(kVkShift) & static_cast<int16_t>(0x8000)) != 0 &&
+                  (ime.get_async_key_state(kVkShift) & static_cast<int16_t>(0x8000)) != 0);
+    ev.vk = kVkRShift;
+    ev.is_down = false;
+    ime.on_hardware_key_event(ev);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    check(17, (ime.get_key_state(kVkShift) & static_cast<int16_t>(0x8000)) == 0);
+
+    // Hardware Space held while Gesture Space presses & releases -> Space must stay held
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = canvas;
+    ev.vk = kVkSpace;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    ime.on_sourced_key_event(KeyInputSource::Gesture, canvas, kVkSpace, 0x39u, true, false);
+    ime.on_sourced_key_event(KeyInputSource::Gesture, canvas, kVkSpace, 0x39u, false, false);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    check(18, (ime.get_key_state(kVkSpace) & static_cast<int16_t>(0x8000)) != 0);
+
+    // 5. P2: metaState drift auto-heal & release_all_hardware_keys
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = canvas;
+    ev.vk = kVkControl;
+    ev.is_down = true;
+    ime.on_hardware_key_event(ev);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    // Next key reports meta_ctrl == false (OS swallowed Ctrl UP) -> auto-heals Ctrl UP before B DOWN!
+    ev = HardwareKeyEvent{};
+    ev.focus_hwnd = canvas;
+    ev.vk = kVkB;
+    ev.is_down = true;
+    ev.has_meta_sync = true;
+    ev.meta_ctrl = false;
+    ime.on_hardware_key_event(ev);
+    bool healed_ctrl_up_before_b = false;
+    bool saw_b_down_after_heal = false;
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        if (msg.message == kWmKeyUp && msg.wParam == kVkControl && !saw_b_down_after_heal) {
+            healed_ctrl_up_before_b = true;
+        }
+        if (msg.message == kWmKeyDown && msg.wParam == kVkB) {
+            saw_b_down_after_heal = true;
+        }
+    }
+    check(19, healed_ctrl_up_before_b && saw_b_down_after_heal &&
+                  (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) == 0);
+
+    // release_all_hardware_keys releases physical Space & B without touching Stylus-held E
+    ime.on_sourced_key_event(KeyInputSource::Stylus, canvas, kVkE, 0u, true, false);
+    check(20, ime.release_all_hardware_keys(canvas));
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+    check(21, (ime.get_key_state(kVkSpace) & static_cast<int16_t>(0x8000)) == 0 &&
+                  (ime.get_key_state(kVkB) & static_cast<int16_t>(0x8000)) == 0 &&
+                  (ime.get_key_state(kVkE) & static_cast<int16_t>(0x8000)) != 0);
+    ime.on_sourced_key_event(KeyInputSource::Stylus, canvas, kVkE, 0u, false, false);
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {}
+
+    // 6. P2: SAI2 WM_IME_COMPOSITION -> WM_IME_CHAR dedup (single commit, zero duplicate WM_CHAR)
+    wm.set_focus(edit);
+    ime.on_set_composing_text(edit, u"nihao", 5);
+    ime.on_commit_text(edit, u"\u4F60\u597D");
+    while (wm.fetch_message(&msg, 0, 0, 0, false, true)) {
+        wm.dispatch_message(msg);
+    }
+    check(22, s_sai2_direct_commits == u"\u4F60\u597D" &&
+                  s_sai2_wm_ime_chars == 2 && s_sai2_wm_chars == 0);
+
+    wm.destroy_window(canvas);
+    check(23, !ime.is_focused_ime_enabled());
+
+    std::printf("[HW-KBD-IME] ok=%s sub_fail=0x%x\n", ok ? "true" : "false", sub_fail);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3395,6 +3675,7 @@ int main() {
     if (!test_fullscreen_windowposchanging_and_framechanged()) fail_mask |= (1u << 16);
     if (!test_nested_enum_child_swp_noredraw_and_rdw_frame()) fail_mask |= (1u << 17);
     if (!test_shell_folder_rename_and_shfileop()) fail_mask |= (1u << 18);
+    if (!test_hardware_keyboard_ime_bridge_contracts()) fail_mask |= (1u << 19);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

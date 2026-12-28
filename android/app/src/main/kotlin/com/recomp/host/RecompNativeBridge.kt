@@ -235,6 +235,31 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeOnKeyEvent(vk: Int, down: Boolean): Boolean
+
+    @JvmStatic
+    external fun nativeOnHardwareKeyEvent(
+        vk: Int,
+        specificVk: Int,
+        scanCode: Int,
+        down: Boolean,
+        extended: Boolean,
+        repeatCount: Int,
+        metaFlags: Int,
+        unicodeChar: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeReleaseAllHardwareKeys(): Boolean
+
+    @JvmStatic
+    external fun nativeIsGuestImeEnabled(): Boolean
+
+    @JvmStatic
+    external fun nativeIsGuestImeComposing(): Boolean
+
+    @JvmStatic
+    external fun nativeGetImeCancelGeneration(): Long
+
     @JvmStatic
     external fun nativeOnMouseWheel(vScroll: Float, hScroll: Float, x: Float, y: Float): Boolean
 

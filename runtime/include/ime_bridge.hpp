@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 namespace recomp::input {
 
@@ -26,6 +27,42 @@ inline constexpr uint32_t kGcsCompStr = 0x0008u;
 inline constexpr uint32_t kGcsCompAttr = 0x0010u;
 inline constexpr uint32_t kGcsCursorPos = 0x0080u;
 inline constexpr uint32_t kGcsResultStr = 0x0800u;
+
+// IMM32 ImmAssociateContextEx flags
+inline constexpr uint32_t kIaceDefault = 0x0010u;
+
+// IMM32 ImmNotifyIME actions & indices
+inline constexpr uint32_t kNiCompositionStr = 0x0015u;
+inline constexpr uint32_t kCpsComplete = 0x0001u;
+inline constexpr uint32_t kCpsCancel = 0x0004u;
+
+// Input source tags for per-VK reference tracking so stylus shortcut chords,
+// two-finger canvas pan (Space), and physical Bluetooth/USB keyboards never
+// clobber each other's held state.
+enum class KeyInputSource : uint8_t {
+    Hardware = 0,
+    Stylus = 1,
+    Gesture = 2,
+    Synthetic = 3,
+};
+
+// Host hardware key event passed from Android Bluetooth/USB keyboards.
+struct HardwareKeyEvent {
+    uint64_t focus_hwnd = 0;
+    uint32_t vk = 0;            // Generic Win32 VK (VK_SHIFT/CONTROL/MENU/A-Z/OEM/...)
+    uint8_t specific_vk = 0;    // Optional VK_LSHIFT/RSHIFT/LCONTROL/RCONTROL/LMENU/RMENU
+    uint8_t xt_scancode = 0;    // 0 -> auto-resolve via ImeBridge::vk_to_xt_scancode
+    bool is_down = false;
+    bool extended_key = false;
+    uint16_t repeat_count = 1;
+    uint32_t unicode_char = 0;  // Host-resolved Unicode scalar for TranslateMessage
+    bool has_meta_sync = false; // Reconcile Hardware Ctrl/Shift/Alt/Caps/Num against meta_*
+    bool meta_shift = false;
+    bool meta_ctrl = false;
+    bool meta_alt = false;
+    bool meta_caps_lock = false;
+    bool meta_num_lock = false;
+};
 
 // Touch interaction mode (B.3.3 dual mode)
 enum class TouchMode : uint8_t {
@@ -59,6 +96,7 @@ struct ImeHostState {
     uint64_t set_caret_pos_calls = 0;
     uint64_t soft_keyboard_generation = 0;
     uint64_t caret_anchor_generation = 0;
+    uint64_t ime_cancel_generation = 0;
     uint64_t imm_get_context_calls = 0;
     uint64_t imm_release_context_calls = 0;
     uint64_t imm_associate_context_calls = 0;
@@ -76,7 +114,8 @@ struct ImeHostState {
     bool caret_visible = false;
 };
 
-// Thread-safe IME shadow composition state machine + 256B keyboard state + mouse/touch router (WP2.4 / B.3).
+// Thread-safe IME shadow composition state machine + per-HWND IMM association +
+// split async/queue-synced 256B keyboard state + mouse/touch router (WP2.4 / B.3).
 class ImeBridge {
 public:
     static ImeBridge& instance() {
@@ -90,10 +129,30 @@ public:
     void on_finish_composing_text(uint64_t focus_hwnd);
     void on_delete_surrounding_text(uint64_t focus_hwnd, int32_t before_len, int32_t after_len);
 
-    // ---- Win32 IMM32 two-phase query protocol (B.3.2) ----
+    // ---- Win32 IMM32 per-HWND association & two-phase query protocol (B.3.2) ----
+    // Per Win32 default, newly created HWNDs have the default HIMC attached until
+    // the app detaches it with ImmAssociateContext(hwnd, 0). SAI2 detaches IME on
+    // canvas/dialogs/keyc/numeric boxes and re-attaches via ImmAssociateContextEx
+    // (IACE_DEFAULT) only on text edits and active canvas Text tool editing.
+    uint64_t imm_get_context(uint64_t hwnd);
+    uint64_t imm_associate_context(uint64_t hwnd, uint64_t himc);
+    bool imm_associate_context_ex(uint64_t hwnd, uint64_t himc, uint32_t flags);
+    bool imm_notify_ime(uint64_t himc, uint32_t action, uint32_t index, uint32_t value);
+    bool is_hwnd_ime_enabled(uint64_t hwnd) const noexcept;
+    // Lock-free snapshots safe to query from Android dispatchKeyEventPreIme().
+    bool is_focused_ime_enabled() const noexcept {
+        return focused_ime_enabled_.load(std::memory_order_acquire);
+    }
+    bool is_composing() const noexcept {
+        return composing_atomic_.load(std::memory_order_acquire);
+    }
+    void on_focus_changed(uint64_t new_focus_hwnd);
+    void forget_window(uint64_t hwnd);
+
     // When buf_len_bytes == 0, returns exact byte count EXCLUDING trailing NUL.
     int32_t imm_get_composition_string_w(uint32_t index, void* out_buf, uint32_t buf_len_bytes) const;
     std::u16string take_result_utf16();
+    void clear_result_utf16();
 
     // ---- Caret anchor -> Android CursorAnchorInfo (B.3.2 #3) ----
     void set_caret_anchor_callback(CaretAnchorCallback cb);
@@ -110,9 +169,39 @@ public:
     CaretRenderState caret_render_state() const;
 
     // ---- 256-byte keyboard state & XT scancode lParam synthesis (B.3.3) ----
+    static uint8_t vk_to_xt_scancode(uint32_t vk, bool& extended) noexcept;
+    static int64_t pack_key_lparam(uint16_t repeat, uint8_t scancode, bool extended, bool is_up,
+                                   bool prev_down, bool alt_context = false) noexcept;
+
+    // Legacy immediate key helper (updates both async and queue state immediately
+    // for standalone tests / IME backspace synthesis).
     void on_key_event(uint64_t focus_hwnd, uint32_t vk, uint8_t xt_scancode, bool is_down,
                       bool extended_key = false, uint16_t repeat_count = 1);
+    // Source-tagged key helper (Stylus side-button chords / two-finger Space pan).
+    // Uses per-source held masks so releasing a stylus/gesture key never clears
+    // a key that the physical keyboard is still holding down.
+    void on_sourced_key_event(KeyInputSource source, uint64_t focus_hwnd, uint32_t vk,
+                              uint8_t xt_scancode, bool is_down, bool extended_key = false,
+                              uint16_t repeat_count = 1);
+    // Physical Bluetooth/USB keyboard entry point:
+    //  - Reconciles held Hardware modifiers against Android metaState.
+    //  - Canonicalizes L/R modifiers while preserving VK_L*/R* state.
+    //  - Emits WM_SYSKEYDOWN/UP (0x104/0x105) + lParam bit 29 for Alt chords / F10.
+    //  - Updates async_key_state_ immediately and advances queue_key_state_ on
+    //    Guest message dequeue (preventing fast-tap GetKeyState races).
+    //  - Carries host unicode_char for deferred Win32 TranslateMessage().
+    bool on_hardware_key_event(const HardwareKeyEvent& ev);
+    // Releases every key still held by KeyInputSource::Hardware (on focus loss / pause).
+    bool release_all_hardware_keys(uint64_t focus_hwnd = 0);
+    // Called on the Guest thread when WindowManager::fetch_message dequeues a
+    // queue-synced key message.
+    void on_key_message_dequeued(uint32_t message, uint32_t vk, uint8_t specific_vk,
+                                 int64_t lparam) noexcept;
+
+    // Queue-synchronized Win32 GetKeyState (updated as Guest dequeues messages).
     int16_t get_key_state(uint32_t vk) const noexcept;
+    // Live physical/host Win32 GetAsyncKeyState.
+    int16_t get_async_key_state(uint32_t vk) const noexcept;
     // Mouse buttons share the GetKeyState high-bit state. Host pointer input
     // must update it so SFL menu/tracker code sees a held button during drags.
     void set_pointer_button_state(uint32_t vk, bool down) noexcept;
@@ -133,16 +222,29 @@ public:
     void reset_for_tests();
 
 private:
-    static int64_t pack_key_lparam(uint16_t repeat, uint8_t scancode, bool extended, bool is_up, bool prev_down) noexcept;
     static int64_t pack_xy_lparam(int32_t x, int32_t y) noexcept;
+    static uint64_t make_himc(uint64_t hwnd) noexcept;
+    static uint32_t canonicalize_modifier_vk(uint32_t vk, uint8_t& specific_vk) noexcept;
+    bool is_generic_vk_held_locked(uint32_t generic_vk) const noexcept;
+    void refresh_focus_ime_state_locked(uint64_t focus_hwnd);
+    void cancel_composition_locked(bool bump_generation);
+    bool dispatch_hardware_single_key(uint64_t target_hwnd, uint32_t vk, uint8_t specific_vk,
+                                      uint8_t xt_scancode, bool is_down, bool extended_key,
+                                      uint16_t repeat_count, uint32_t unicode_char);
 
     mutable std::mutex mu_;
     bool composing_ = false;
+    std::atomic<bool> composing_atomic_{false};
+    std::atomic<bool> focused_ime_enabled_{false};
     std::u16string comp_utf16_;
     std::u16string result_utf16_;
     int32_t cursor_pos_ = 0;
+    uint64_t last_focus_hwnd_ = 0;
+    std::unordered_set<uint64_t> imm_detached_hwnds_;
 
-    std::array<uint8_t, 256> key_state_{};
+    std::array<uint8_t, 256> async_key_state_{};
+    std::array<uint8_t, 256> queue_key_state_{};
+    std::array<uint8_t, 256> source_down_mask_{};
     CaretAnchorCallback caret_cb_;
 
     std::atomic<TouchMode> touch_mode_{TouchMode::DirectTouch};

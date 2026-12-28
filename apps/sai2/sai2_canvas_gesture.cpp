@@ -17,8 +17,7 @@ namespace {
 
 constexpr uint64_t kMkLButton = 0x0001ULL;
 constexpr uint32_t kVkSpace = 0x20u;
-constexpr int64_t kSpaceKeyDownLParam = 0x00390001LL;
-constexpr int64_t kSpaceKeyUpLParam = static_cast<int64_t>(0xC0390001u);
+constexpr uint8_t kSpaceScanCode = 0x39u;
 
 int64_t pack_xy_lparam(int32_t x, int32_t y) noexcept {
     return static_cast<int64_t>(
@@ -105,9 +104,11 @@ public:
         if (pan_hwnd_ == 0) return false;
         auto& wm = recomp::gui::WindowManager::instance();
         if (wm.get_focus() != pan_hwnd_) wm.request_focus_async(pan_hwnd_);
-        // Panning uses SAI's default Space + Left-button drag.
-        recomp::input::ImeBridge::instance().set_pointer_button_state(kVkSpace, true);
-        wm.post_message_hwnd(pan_hwnd_, recomp::gui::kWmKeyDown, kVkSpace, kSpaceKeyDownLParam, 0ULL);
+        // Panning uses SAI's default Space + Left-button drag. Route Space
+        // through KeyInputSource::Gesture so two-finger pan never clobbers a
+        // physical keyboard Spacebar hold.
+        recomp::input::ImeBridge::instance().on_sourced_key_event(
+            recomp::input::KeyInputSource::Gesture, pan_hwnd_, kVkSpace, kSpaceScanCode, true, false);
         wm.set_cursor_pos(gx, gy);
         post_mouse(recomp::gui::kWmMouseMove, 0ULL, gx, gy);
         if (post_mouse(recomp::gui::kWmLButtonDown, kMkLButton, gx, gy)) {
@@ -116,8 +117,8 @@ public:
             pan_y_ = gy;
             return true;
         }
-        recomp::input::ImeBridge::instance().set_pointer_button_state(kVkSpace, false);
-        wm.post_message_hwnd(pan_hwnd_, recomp::gui::kWmKeyUp, kVkSpace, kSpaceKeyUpLParam, 0ULL);
+        recomp::input::ImeBridge::instance().on_sourced_key_event(
+            recomp::input::KeyInputSource::Gesture, pan_hwnd_, kVkSpace, kSpaceScanCode, false, false);
         return false;
     }
 
@@ -135,12 +136,9 @@ public:
 
     void on_gesture_end() override {
         if (!pan_down_) return;
-        auto& wm = recomp::gui::WindowManager::instance();
         post_mouse(recomp::gui::kWmLButtonUp, 0ULL, pan_x_, pan_y_);
-        recomp::input::ImeBridge::instance().set_pointer_button_state(kVkSpace, false);
-        if (pan_hwnd_ != 0) {
-            wm.post_message_hwnd(pan_hwnd_, recomp::gui::kWmKeyUp, kVkSpace, kSpaceKeyUpLParam, 0ULL);
-        }
+        recomp::input::ImeBridge::instance().on_sourced_key_event(
+            recomp::input::KeyInputSource::Gesture, pan_hwnd_, kVkSpace, kSpaceScanCode, false, false);
         pan_down_ = false;
     }
 

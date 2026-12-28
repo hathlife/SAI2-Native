@@ -320,7 +320,9 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
     // Leaving them in hwnd_surfaces_ leaks multi-megapixel DIBs on every
     // Options opening until later allocations/reuse corrupt painted panes.
     GdiManager::instance().forget_window(hwnd);
+    recomp::input::ImeBridge::instance().forget_window(hwnd);
 
+    bool cleared_focus = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = windows_.find(hwnd);
@@ -340,9 +342,12 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
                                      [hwnd](const WindowTimer& t) { return t.hwnd == hwnd; }),
                       timers_.end());
         uint64_t expected = hwnd;
-        focus_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+        cleared_focus = focus_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
         expected = hwnd;
         capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+    }
+    if (cleared_focus) {
+        recomp::input::ImeBridge::instance().on_focus_changed(0ULL);
     }
     return true;
 }
@@ -2173,14 +2178,24 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
     case kWmNcHitTest:
         return 1; // HTCLIENT
     case kWmImeComposition:
-        // B.3.2 Critical loop #1: classic Win32 apps forward WM_IME_COMPOSITION to DefWindowProcW,
-        // expecting DefWindowProcW to emit WM_CHAR for each UTF-16 code unit in GCS_RESULTSTR.
+        // Win32 DefWindowProcW emits WM_IME_CHAR (0x0286) for each UTF-16 code
+        // unit in GCS_RESULTSTR, and DefWindowProcW(WM_IME_CHAR) then converts
+        // it into WM_CHAR. SAI2's canvas (0x1402014c0) and SFL Edit (0x1402cf3b0)
+        // read ImmGetCompositionStringW(GCS_RESULTSTR) themselves and explicitly
+        // return 0 on WM_IME_CHAR to suppress duplicate WM_CHAR insertion, while
+        // classic Win32 windows forward WM_IME_CHAR to DefWindowProcW -> WM_CHAR.
         if ((static_cast<uint32_t>(lp) & recomp::input::kGcsResultStr) != 0) {
             const std::u16string committed = recomp::input::ImeBridge::instance().take_result_utf16();
             for (char16_t ch : committed) {
-                send_message(hwnd, kWmChar, static_cast<uint64_t>(ch), 1LL);
+                send_message(hwnd, kWmImeChar, static_cast<uint64_t>(ch), 1LL);
             }
         }
+        return 0;
+    case kWmImeChar:
+        send_message(hwnd, kWmChar, wp, lp);
+        return 0;
+    case kWmImeEndComposition:
+        recomp::input::ImeBridge::instance().clear_result_utf16();
         return 0;
     default:
         (void)wp;
@@ -2243,6 +2258,177 @@ void WindowManager::sync_pointer_button_key_state(uint32_t msg) noexcept {
     recomp::input::ImeBridge::instance().set_pointer_button_state(vk, down);
 }
 
+namespace {
+
+struct LastDequeuedKeyMeta {
+    uint64_t hwnd = 0;
+    uint32_t message = 0;
+    uint32_t vk = 0;
+    int64_t lparam = 0;
+    uint32_t translated_char = 0;
+    bool valid = false;
+};
+
+thread_local LastDequeuedKeyMeta t_last_key_meta{};
+
+uint32_t fallback_ascii_for_vk(uint32_t vk, bool shift, bool caps) noexcept {
+    if (vk >= kVkA && vk <= kVkZ) {
+        const bool upper = shift ^ caps;
+        return static_cast<uint32_t>(upper ? vk : (vk - kVkA + 'a'));
+    }
+    if (vk >= kVk0 && vk <= kVk9) {
+        static constexpr char kShiftedDigits[10] = {')', '!', '@', '#', '$', '%', '^', '&', '*', '('};
+        return static_cast<uint32_t>(shift ? kShiftedDigits[vk - kVk0] : static_cast<char>(vk));
+    }
+    if (vk >= kVkNumpad0 && vk <= kVkNumpad9) {
+        return static_cast<uint32_t>('0' + (vk - kVkNumpad0));
+    }
+    switch (vk) {
+    case kVkMultiply: return '*';
+    case kVkAdd: return '+';
+    case kVkSubtract: return '-';
+    case kVkDecimal: return '.';
+    case kVkDivide: return '/';
+    case kVkOem1: return shift ? ':' : ';';
+    case kVkOemPlus: return shift ? '+' : '=';
+    case kVkOemComma: return shift ? '<' : ',';
+    case kVkOemMinus: return shift ? '_' : '-';
+    case kVkOemPeriod: return shift ? '>' : '.';
+    case kVkOem2: return shift ? '?' : '/';
+    case kVkOem3: return shift ? '~' : '`';
+    case kVkOem4: return shift ? '{' : '[';
+    case kVkOem5: return shift ? '|' : '\\';
+    case kVkOem6: return shift ? '}' : ']';
+    case kVkOem7: return shift ? '"' : '\'';
+    default: return 0u;
+    }
+}
+
+} // namespace
+
+void WindowManager::sync_dequeued_key_state(uint32_t message, uint32_t vk, uint8_t specific_vk,
+                                            int64_t lparam) noexcept {
+    recomp::input::ImeBridge::instance().on_key_message_dequeued(message, vk, specific_vk, lparam);
+}
+
+void WindowManager::note_dequeued_key_meta(uint64_t hwnd, uint32_t message, uint32_t vk,
+                                           int64_t lparam, uint32_t translated_char) noexcept {
+    if (message == kWmKeyDown || message == kWmSysKeyDown) {
+        t_last_key_meta = LastDequeuedKeyMeta{hwnd, message, vk, lparam, translated_char, true};
+    } else {
+        t_last_key_meta.valid = false;
+    }
+}
+
+bool WindowManager::translate_message(const WinMsg64& msg) {
+    if (msg.message != kWmKeyDown && msg.message != kWmKeyUp &&
+        msg.message != kWmSysKeyDown && msg.message != kWmSysKeyUp) {
+        return false;
+    }
+    // Win32 TranslateMessage returns TRUE for all key messages, but only
+    // generates WM_CHAR / WM_SYSCHAR on key-down transitions.
+    if (msg.message == kWmKeyUp || msg.message == kWmSysKeyUp) {
+        return true;
+    }
+    const uint32_t vk = static_cast<uint32_t>(msg.wParam);
+    if (msg.hwnd == 0 || vk == 0 || vk >= kVkProcessKey) {
+        return true;
+    }
+
+    uint32_t host_char = 0;
+    if (t_last_key_meta.valid && t_last_key_meta.hwnd == msg.hwnd &&
+        t_last_key_meta.message == msg.message && t_last_key_meta.vk == vk &&
+        t_last_key_meta.lparam == msg.lParam) {
+        host_char = t_last_key_meta.translated_char;
+        t_last_key_meta.valid = false;
+    }
+
+    auto& ime = recomp::input::ImeBridge::instance();
+    const bool ctrl = (ime.get_key_state(kVkControl) & static_cast<int16_t>(0x8000)) != 0;
+    const bool alt = (ime.get_key_state(kVkMenu) & static_cast<int16_t>(0x8000)) != 0;
+    const bool shift = (ime.get_key_state(kVkShift) & static_cast<int16_t>(0x8000)) != 0;
+    const bool caps = (ime.get_key_state(kVkCapital) & 0x0001) != 0;
+
+    uint32_t out_msg = (msg.message == kWmSysKeyDown) ? kWmSysChar : kWmChar;
+    uint32_t ch = 0;
+
+    if (msg.message == kWmSysKeyDown) {
+        if (host_char >= 0x20u) {
+            ch = host_char;
+        } else if (vk == kVkSpace) {
+            ch = 0x20u;
+        } else {
+            ch = fallback_ascii_for_vk(vk, shift, caps);
+        }
+    } else if (ctrl && alt) {
+        // AltGr printable character on international keyboard layouts.
+        if (host_char >= 0x20u) {
+            ch = host_char;
+        }
+    } else if (ctrl) {
+        // Standard Win32 Ctrl+<letter> ASCII control characters (0x01..0x1A).
+        // SFL Edit (0x1402cf3b0) handles Ctrl+A/C/V/X/Z/H via WM_CHAR 0x01..0x1A.
+        if (vk >= kVkA && vk <= kVkZ) {
+            ch = (vk - kVkA) + 1u;
+        } else if (vk == kVkOem4) {
+            ch = 0x1Bu;
+        } else if (vk == kVkOem5) {
+            ch = 0x1Cu;
+        } else if (vk == kVkOem6) {
+            ch = 0x1Du;
+        } else if (vk == kVkReturn) {
+            ch = 0x0Au;
+        }
+    } else {
+        switch (vk) {
+        case kVkBack: ch = 0x08u; break;
+        case kVkTab: ch = 0x09u; break;
+        case kVkReturn: ch = 0x0Du; break;
+        case kVkEscape: ch = 0x1Bu; break;
+        case kVkSpace: ch = 0x20u; break;
+        default:
+            if (host_char >= 0x20u) {
+                ch = host_char;
+            } else {
+                ch = fallback_ascii_for_vk(vk, shift, caps);
+            }
+            break;
+        }
+    }
+
+    if (ch == 0 || ch > 0x10FFFFu) {
+        return true;
+    }
+
+    const uint32_t tid = get_window_owner_tid(msg.hwnd);
+    if (tid == 0) return true;
+
+    // Push to queue front so WM_CHAR arrives before any already-buffered WM_KEYUP,
+    // matching Win32 TranslateMessage ordering.
+    if (ch <= 0xFFFFu) {
+        WinMsg64 cm{};
+        cm.hwnd = msg.hwnd;
+        cm.message = out_msg;
+        cm.wParam = static_cast<uint64_t>(ch);
+        cm.lParam = msg.lParam;
+        post_message_front(tid, cm, 0ULL);
+    } else {
+        const uint32_t cp = ch - 0x10000u;
+        const char16_t hi = static_cast<char16_t>(0xD800u + (cp >> 10));
+        const char16_t lo = static_cast<char16_t>(0xDC00u + (cp & 0x3FFu));
+        WinMsg64 cm_lo{};
+        cm_lo.hwnd = msg.hwnd;
+        cm_lo.message = out_msg;
+        cm_lo.wParam = static_cast<uint64_t>(lo);
+        cm_lo.lParam = msg.lParam;
+        WinMsg64 cm_hi = cm_lo;
+        cm_hi.wParam = static_cast<uint64_t>(hi);
+        post_message_front(tid, cm_lo, 0ULL);
+        post_message_front(tid, cm_hi, 0ULL);
+    }
+    return true;
+}
+
 uint64_t WindowManager::set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elapse_ms, uint64_t timer_proc_rip) {
     const uint32_t tid = current_guest_tid();
     const uint32_t clamped_ms = elapse_ms < 1u ? 1u : elapse_ms;
@@ -2275,6 +2461,7 @@ bool WindowManager::kill_timer(uint64_t hwnd, uint64_t timer_id) {
 
 uint64_t WindowManager::set_focus(uint64_t hwnd) {
     const uint64_t prev = focus_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
+    recomp::input::ImeBridge::instance().on_focus_changed(hwnd);
     if (prev != hwnd) {
         if (prev != 0) send_message(prev, kWmKillFocus, hwnd, 0);
         if (hwnd != 0) send_message(hwnd, kWmSetFocus, prev, 0);
@@ -2284,6 +2471,7 @@ uint64_t WindowManager::set_focus(uint64_t hwnd) {
 
 uint64_t WindowManager::request_focus_async(uint64_t hwnd) {
     const uint64_t prev = focus_hwnd_.exchange(hwnd, std::memory_order_acq_rel);
+    recomp::input::ImeBridge::instance().on_focus_changed(hwnd);
     if (prev != hwnd) {
         // Never use send_message here: Android UI/input threads may hold locks
         // that the Guest thread needs while it waits for a host action (SAF).
@@ -2537,6 +2725,8 @@ void WindowManager::reset_for_tests() {
     t_present_batch_depth = 0;
     t_paint_batch_active = false;
     t_present_batch_dirty = false;
+    t_last_key_meta = LastDequeuedKeyMeta{};
+    recomp::input::ImeBridge::instance().on_focus_changed(0ULL);
 }
 
 } // namespace recomp::gui

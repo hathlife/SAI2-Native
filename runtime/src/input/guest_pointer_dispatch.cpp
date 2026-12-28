@@ -17,49 +17,6 @@ using namespace recomp::win32;
 using namespace recomp::wintab;
 
 namespace {
-uint8_t keyboard_scancode(uint8_t vk, bool& extended) noexcept {
-    extended = false;
-    static constexpr uint8_t kLetterScancodes[26] = {
-        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
-        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
-    };
-    if (vk >= 'A' && vk <= 'Z') return kLetterScancodes[vk - 'A'];
-    if (vk == kVk0) return 0x0B;
-    if (vk >= kVk1 && vk <= kVk9) return static_cast<uint8_t>(vk - kVk1 + 0x02);
-    if (vk >= kVkF1 && vk <= kVkF10) return static_cast<uint8_t>(vk - kVkF1 + 0x3B);
-    switch (vk) {
-    case kVkBack: return 0x0E;
-    case kVkTab: return 0x0F;
-    case kVkReturn: return 0x1C;
-    case kVkShift: return 0x2A;
-    case kVkControl: return 0x1D;
-    case kVkMenu: return 0x38;
-    case kVkEscape: return 0x01;
-    case kVkSpace: return 0x39;
-    case kVkLeft: extended = true; return 0x4B;
-    case kVkUp: extended = true; return 0x48;
-    case kVkRight: extended = true; return 0x4D;
-    case kVkDown: extended = true; return 0x50;
-    case kVkInsert: extended = true; return 0x52;
-    case kVkDelete: extended = true; return 0x53;
-    case kVkLWin: extended = true; return 0x5B;
-    case kVkOem1: return 0x27;
-    case kVkOemPlus: return 0x0D;
-    case kVkOemComma: return 0x33;
-    case kVkOemMinus: return 0x0C;
-    case kVkOemPeriod: return 0x34;
-    case kVkOem2: return 0x35;
-    case kVkOem3: return 0x29;
-    case kVkOem4: return 0x1A;
-    case kVkOem5: return 0x2B;
-    case kVkOem6: return 0x1B;
-    case kVkOem7: return 0x28;
-    case kVkF11: return 0x57;
-    case kVkF12: return 0x58;
-    default: return 0;
-    }
-}
-
 int64_t pack_xy_lparam(int32_t x, int32_t y) noexcept {
     return static_cast<int64_t>((static_cast<uint32_t>(y & 0xFFFF) << 16) |
                                 static_cast<uint32_t>(x & 0xFFFF));
@@ -219,8 +176,9 @@ void GuestPointerDispatcher::dispatch_mapped_keyboard(
             if (refs == 0 || --refs != 0) return;
         }
         bool extended = false;
-        const uint8_t scan = keyboard_scancode(vk, extended);
-        recomp::input::ImeBridge::instance().on_key_event(target, vk, scan, down, extended);
+        const uint8_t scan = recomp::input::ImeBridge::vk_to_xt_scancode(vk, extended);
+        recomp::input::ImeBridge::instance().on_sourced_key_event(
+            recomp::input::KeyInputSource::Stylus, target, vk, scan, down, extended);
     };
     auto apply_chord = [&](uint16_t chord, bool down) {
         const uint8_t vk = static_cast<uint8_t>(chord & 0xFFu);
