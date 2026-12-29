@@ -21,7 +21,7 @@ private/sai2/sai2.exe  (пользовательский x64 PE32+)
 ```
 
 - Общий runtime: `runtime/include/`, `runtime/src/`.
-- Специфичные SAI2 HLE, адаптер profile/LPK, политика окон/ввода и `apps/sai2/profiles/*.json`: `apps/sai2/`. Runtime обращается к приложению через `runtime/include/application_runtime.hpp`.
+- Специфичные SAI2 HLE, адаптер profile/LPK, политики окон/курсоров/ввода, `apps/sai2/profiles/*.json` и исходники Android Kotlin приложения (`apps/sai2/android/kotlin/`, подключаемые через `apps/sai2/manifest.json`): `apps/sai2/`. Runtime обращается к приложению через `runtime/include/application_runtime.hpp`, а оболочка Android — через `RecompTargetHostAdapter`.
 - Lifter — `tools/lifter_x64.py`, помощник — `tools/reg_promote_pass.py`. Старые RA3 C++ `tools/analyze.cpp` / `lift_pe.cpp` в SAI2 не используются.
 - CMake вызывает lifter на этапе configure через `cmake/RecompModule.cmake`; заранее запускать его обычно не нужно.
 
@@ -50,7 +50,12 @@ private/sai2/
   init/          по желанию: пресеты кистей/текстур SAI
 ```
 
-Профиль `apps/sai2/profiles/sai2_6b1540f5.json` предназначен для PE timestamp `0x6b1540f5`, SizeOfImage `0x00534000`, SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491` и проверяется по PE. Другая сборка SAI2 может скомпилироваться, но совместимость адресов не гарантируется. Обновляйте профиль только после повторной проверки адресов и layout. Для неизвестной сборки дополнительные функции вроде stylus-slot POC будут недоступны, без отката к устаревшим адресам.
+Отслеживаемые профили в `apps/sai2/profiles/` проверяются по загруженному PE (`TimeDateStamp`, `SizeOfImage` и SHA-256):
+
+- **Alpha 2026-12-21 (текущая базовая линия):** `apps/sai2/profiles/sai2_6b28887b.json` (timestamp `0x6b28887b`, SizeOfImage `0x00536000`, SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`).
+- **Alpha 2026-12-06 (предыдущая базовая линия):** `apps/sai2/profiles/sai2_6b1540f5.json` (timestamp `0x6b1540f5`, SizeOfImage `0x00534000`, SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`).
+
+Другая сборка SAI2 может скомпилироваться, но совместимость адресов не гарантируется. Обновляйте профиль только после повторной проверки адресов и layout. Для неизвестной сборки привязанные к профилю функции (stylus-slot POC, встраивание меню SFL, семантическое определение инструментов текста/курсора кисти и наблюдение полноэкранного режима WININFO) безопасно отключаются (fail closed), без отката к устаревшим адресам.
 
 ## 4. Windows: штатный локальный workflow
 
@@ -66,7 +71,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Act
 
 `build-debug-apk`:
 
-1. `tools/pe_version.py` определяет ProductVersion PE и метаданные manifest.
+1. `tools/pe_version.py` определяет ProductVersion PE, добавляет к `versionName` суффикс из 7 строчных hex-символов короткого Git-коммита (например `2026.12.21-<7hex>`, оставляя `versionCode` вычисляемым из базовой версии PE) и метаданные manifest.
 2. CMake конфигурирует `build/apk-arm64` с NDK toolchain и `RECOMP_EXTRA_PE_MODULES=sai2|<абсолютный PE>`.
 3. `RecompModule` запускает Python lifter; Ninja собирает `recomp_runtime_core` и `recomp_sai2`.
 4. Runtime, module `.so` и NDK `libc++_shared.so` копируются в `build/apk-jniLibs/arm64-v8a/`, а PE, дополнительные INI/`init/` и `apps/sai2/profiles/` — в `build/apk-assets/sai2/`.
@@ -148,7 +153,7 @@ gradle --no-daemon -p android :app:assembleDebug \
   -PprebuiltAssetsDir="$PWD/build/local-assets"
 ```
 
-Результат: `android/app/build/outputs/apk/debug/app-debug.apk`. При `-PpeFile` без явных version-свойств Gradle выводит `versionName`/`versionCode` из PE. На macOS при другом host-каталоге NDK замените `linux-x86_64` в `PREBUILT` на `darwin-x86_64` и т. п.
+Результат: `android/app/build/outputs/apk/debug/app-debug.apk`. При `-PpeFile` без явных version-свойств Gradle выводит `versionName`/`versionCode` из PE и добавляет суффикс `-<7hex>` к `versionName` из `-PgitCommit` / `-PbuildId` / `GITHUB_SHA` / `git rev-parse --short=7 HEAD` (`versionCode` зависит только от базовой версии PE). На macOS при другом host-каталоге NDK замените `linux-x86_64` в `PREBUILT` на `darwin-x86_64` и т. п.
 
 ### Вызов lifter и инкрементность
 
@@ -195,7 +200,7 @@ adb -s <device> push build/local-runtime-arm64/p2b_wintab_tests /data/local/tmp/
 adb -s <device> shell 'cd /data/local/tmp && chmod 755 p2b_wintab_tests && LD_LIBRARY_PATH=. ./p2b_wintab_tests'
 ```
 
-Наборы: `p0_constraints_probe`, `eh_tests`, `gui_p2a_tests`, `p2b_wintab_tests`, `p3_multimod_saf_tests`, `p4_gfx_diag_tests`, `tier1_on_arm64`, `bench_on_fast_arm64`; рядом нужны `librecomp_runtime_core.so` и assets (`p3_assets`, `p4_assets`, `p4_work`). Успешная сборка не заменяет проверку на устройстве: проверьте `SAI2 Profile: ... slot=matched` для нужного PE в logcat и ручную работу пером/ластиком после изменений ввода или настроек.
+9 наборов: `p0_constraints_probe`, `recomp_cli`, `eh_tests`, `gui_p2a_tests`, `p2b_wintab_tests`, `p3_multimod_saf_tests`, `p4_gfx_diag_tests`, `tier1_on_arm64`, `bench_on_fast_arm64`; рядом нужны `librecomp_runtime_core.so` и assets (`p3_assets`, `p4_assets`, `p4_work`). Успешная сборка не заменяет проверку на устройстве: проверьте `SAI2 Profile: matched(... text=semantic+vma slot=matched sfl=matched+fs menu=matched(...))` для нужного PE в logcat и ручную работу пером/графическим планшетом/клавиатурой после изменений ввода, курсоров или настроек.
 
 ## 9. Устранение проблем и воспроизводимость
 

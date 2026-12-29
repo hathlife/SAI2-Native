@@ -10,7 +10,7 @@ To maximize drawing area on Android tablets and phones without sacrificing host-
 
 1. **Dual-mode host chrome (Injected SFL "Other" menu + Kotlin top/bottom bar fallback):** When a SHA-verified SAI2 profile supplies `sfl_other_menu_id`, the user can hide the Android Kotlin top toolbar and bottom telemetry strip and access every host action directly inside SAI2's own **Other (`其他(O)`)** menu. Unsupported builds, uninitialized machine identity, and abnormal exits automatically fail closed to the Kotlin top/bottom chrome.
 2. **Four-corner rounded-corner and cutout safe area (`DisplaySafeAreaPolicy`):** The host surface is framed away from display cutouts (API 29+) and hardware rounded screen corners (API 31+) using `ceil(R × 0.42)` clearance, keeping all four corner controls unobstructed in every SAI2 window state.
-3. **Full support for SAI2's native `Window → Full Screen` (`0 → 1 → 2 → 0`):** Native fullscreen stage 1 hides the redundant Win32 title bar and red `[×]` button while keeping the SFL menu bar (`File ... Other`) accessible at the top; stage 2 hides both bars for pure canvas focus, paired with an Android Back-key escape hatch (`Exit Full Screen` / `Show Top Toolbar`).
+3. **Full support for SAI2's native `Window → Full Screen` (`0 → 1 → 2 → 0`):** Native fullscreen stage 1 hides the redundant Win32 title bar and red `[×]` button while keeping the SFL menu bar (`File ... Other`) accessible at the top; stage 2 hides both bars for pure canvas focus, shows a localized exit-hint Toast on entry, and pairs with an Android Back-key escape hatch (`Exit Full Screen` / `Show Top Toolbar`).
 4. **Clean-exit handoff to Launcher:** In chrome-hidden injected mode, closing SAI2 cleanly (`File → Exit` or red `[×]`) flushes SAF leases and exits cleanly back to the Android Launcher, while abnormal exits automatically reveal the Kotlin toolbar for recovery and diagnostics.
 
 ## 2. SFL "Other" Menu Injection & Runtime Boundary
@@ -19,15 +19,15 @@ To maximize drawing area on Android tablets and phones without sacrificing host-
 
 Host menu injection is strictly opt-in per validated PE build and never guesses menu IDs:
 
-- Each matched profile under `apps/sai2/profiles/` declares `sfl_other_menu_id` (validated alongside PE `TimeDateStamp`, `SizeOfImage`, and SHA-256):
+- Each matched profile under `apps/sai2/profiles/` declares `sfl_other_menu_id` and read-only `SYSTEMAX-WININFO` fullscreen observation fields (`sfl_wininfo_flags_offset=0xdc`, `sfl_wininfo_fullscreen_flag_mask=0x02`, `sfl_wininfo_fullscreen_offset=0xe2`), all validated alongside PE `TimeDateStamp`, `SizeOfImage`, and SHA-256:
   - Alpha **2026-12-06** (`apps/sai2/profiles/sai2_6b1540f5.json`): `0x200a8`
   - Alpha **2026-12-21** (`apps/sai2/profiles/sai2_6b28887b.json`): `0x200aa`
-- `apps/sai2/overrides.cpp` validates `sfl_other_menu_id` within `0x20000..=0x27FFF` and logs `menu=matched(0x...)` in the profile summary.
+- `apps/sai2/overrides.cpp` validates `sfl_other_menu_id` within `0x20000..=0x27FFF` and logs `sfl=matched+fs menu=matched(0x...)` in the profile summary.
 - When no profile matches (or `sfl_other_menu_id` is absent/invalid), `recomp::apps::is_application_host_menu_supported()` returns `false`, hiding the **Hide Bar** toggle and keeping the Kotlin dual-bar UI active.
 
 ### 2.2 Generic Boundary vs. SAI2 SFL Adapter
 
-- **Generic runtime boundary (`runtime/include/application_runtime.hpp`):** Exposes only target-neutral structs and functions (`recomp::host::HostMenuEntry`, `HostMenuActionCallback`, `is_application_host_menu_supported`, `configure_application_host_menu`, `set_application_host_menu_action_callback`, `notify_application_desktop_metrics_changed`), with zero SFL or SAI2 internals leaking into `runtime/`.
+- **Generic runtime boundary (`runtime/include/application_runtime.hpp`):** Exposes only target-neutral structs and functions (`recomp::host::HostMenuEntry`, `HostMenuActionCallback`, `is_application_host_menu_supported`, `configure_application_host_menu`, `set_application_host_menu_action_callback`, `notify_application_desktop_metrics_changed`, `is_application_fullscreen_chrome_hidden`, `get_application_fullscreen_chrome_hidden_enter_generation`), with zero SFL or SAI2 internals leaking into `runtime/`. On the Android Kotlin side, the mirrored `RecompTargetHostAdapter` boundary keeps `android/app/src/main/kotlin/com/recomp/host/` target-neutral while SAI2-specific menu/certificate/stylus-slot adapters live in `apps/sai2/android/kotlin/com/recomp/host/sai2/` (`Sai2TargetHostAdapter`).
 - **App-owned SFL adapter (`apps/sai2/sai2_sfl_layout.hpp`, `apps/sai2/sai2_win32_iat_hle.cpp`):**
   - Reserves a disjoint Win32 menu command band (`0x28100..=0x281EF` for actions, `0x281F0..=0x281FD` for depth-2 submenus, `0x281FE` for separators), avoiding collisions with SAI2 built-ins (`0x20000..0x20FFF`) and `sai2-plugin-framework` command ranges (`0x28000..0x280FF`, `0x29001`).
   - Identifies the **Other** popup `HMENU` via SFL's `SetMenuInfo(MIM_MENUDATA)` category tag and injects/refreshes entries lazily on `WM_INITMENUPOPUP (0x0117)` (capturing `wParam` before `WindowManager::send_message` because `call_guest_from_host` shares `t_current_ctx` and guest `WndProc` may clobber volatile Win64 `R8/R9`).
@@ -89,17 +89,18 @@ Four chained HLE behaviors were aligned with Windows/SFL expectations:
 3. **Emit `WM_SIZE` / `WM_MOVE` on `SWP_FRAMECHANGED` client-rect deltas (`runtime/src/gui/user32_wm.cpp`):** When `refresh_nonclient_metrics` (`WM_NCCALCSIZE`) changes `client_rect` even though outer window dimensions are unchanged (such as `mode 1 → mode 2`), `set_window_pos` clears `SWP_NOSIZE` / `SWP_NOMOVE` in `WM_WINDOWPOSCHANGED` so `DefWindowProcW` notifies SAI2 to re-layout its workspace children.
 4. **Startup-persisted fullscreen origin snap (`runtime/src/gui/user32_wm.cpp`):** In `move_window`, if a maximized top-level window reports borderless `client_rect.left == 0` after `WM_NCCALCSIZE` while positioned at `x < 0`, it snaps cleanly to `(0, 0, desk_w, desk_h)`.
 
-### 4.3 Touch-Only Escape Hatch for Stage 2
+### 4.3 Touch-Only Escape Hatch & Entry Hint Toast for Stage 2
 
-Because Stage `2` hides SFL's menu bar (`File ... Other`), touch-only tablets without a hardware `F11` key need a guaranteed exit path:
+Because Stage `2` hides SFL's menu bar (`File ... Other`), touch-only tablets without a hardware `F11` key need both an entry cue and a guaranteed exit path:
 
-- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` checks pure Win32 geometry (`client_rect.left == 0 && client_rect.top == 0` on the non-empty primary HWND), requiring zero app-private offsets.
+- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` observes Stage `2` using the profile-validated read-only `SYSTEMAX-WININFO` fields (`+0xdc` fullscreen-capable flag and `+0xe2` low-nibble stage, requiring zero lifter hooks) and fails closed to pure Win32 geometry (`client_rect.left == 0 && client_rect.top == 0` on the non-empty primary HWND) on unprofiled builds.
+- `RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()` exposes a lock-free rising-edge counter covering runtime `1 → 2` toggles, Classic theme, `SC_RESTORE` resets, and cold-start persisted Stage `2`; on each rising edge, `RecompGameActivity` shows a localized exit-hint Toast (`recomp_toast_fullscreen_mode2_hint` in `en`, `ja`, `zh-rCN`, and `zh-rTW`).
 - Pressing Android **Back** whenever the Kotlin top toolbar is hidden **or** `nativeIsPrimaryMenuBarHidden()` is true opens a localized recovery dialog offering **Exit Full Screen** (sends `VK_F11`, cycling out of Stage `2`) and/or **Show Top Toolbar**.
 - Physical keyboards also forward `KEYCODE_F11 → VK_F11 (0x7A)`.
 
 ## 5. Exit Lifecycle & Recovery Contract
 
-Evaluated by `HostChromeSettings.kt`:
+Evaluated by `HostChromeSettings.kt` (coordinated with `Sai2TargetHostAdapter.kt`):
 
 - **Injected mode + clean exit (`File → Exit` or red `[×]`, lifecycle state `2`, no locale restart in progress):** Flushes SAF leases, calls `finishAndRemoveTask()`, and retires the process cleanly to the Android Launcher (preventing single-shot recompiled PE `.data/.bss` global reuse).
 - **Dual-bar fallback + clean exit:** Stays in `RecompGameActivity` with **Boot SAI2** available for clean-process relaunch.
@@ -119,6 +120,7 @@ Keeping four-corner `DisplaySafeAreaPolicy` framing together with full native `W
 - **C++ runtime & HLE unit tests (`tests/gui_p2a_tests.cpp`):**
   - `test_sfl_host_menu_injection_and_desktop_resize`: verifies `WM_INITMENUPOPUP` injection, volatile `R8/R9` clobber resilience, `&` escaping, depth-2 `Language` submenu handle stability, `WM_COMMAND` interception vs. native pass-through, live `WinTabManager::set_logical_desktop` rescaling, and safe-point desktop resize.
   - `test_fullscreen_windowposchanging_and_framechanged`: verifies `WM_WINDOWPOSCHANGING` rect override, `mode 0 → 1 → 2 → 0` transitions via `SetWindowPos(..., 0x3f)`, `WM_SIZE` emission on `SWP_FRAMECHANGED` client-rect changes, and `WS_MAXIMIZE` preservation under `apply_sai2_sfl_virtual_style_policy`.
-- **Profile schema tests (`tests/test_sai2_profiles.py`):** validates `sfl_other_menu_id` in both maintained profiles and fail-closed rejection on malformed entries.
+  - `test_fullscreen_stage2_enter_generation_and_profile_fallback` (`[FULLSCREEN-STAGE2-HINT]`): verifies read-only `WININFO+0xdc/+0xe2` Stage `2` rising-edge tracking, cold-start persisted mode `2`, `SC_RESTORE` reset, and unprofiled Win32 `client.top: >0 → 0` fallback.
+- **Profile & boundary tests (`tests/test_sai2_profiles.py`):** validates `sfl_other_menu_id`, `WININFO` fullscreen fields in both maintained profiles, fail-closed rejection on malformed entries, and zero SAI2 coupling in the generic Kotlin host layer.
 - **Kotlin pure-policy checks:** validates `DisplaySafeAreaPolicy` (API 29–36 cutout + rounded-corner clearance) and `HostChromeSettings` chrome/exit truth tables.
 - **On-device ARM64 verification:** 9/9 ARM64 regression suites (`fail_mask = 0x0`, `BENCH_OK` pixel hash `0x3C979C9DB88FA157`) plus live verification on the reference Android 16 tablet (`OPD2413`).

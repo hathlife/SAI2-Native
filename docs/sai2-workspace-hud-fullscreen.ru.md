@@ -10,7 +10,7 @@
 
 1. **Двухрежимная оболочка (встраивание в SFL-меню «Other» + резервные верхняя/нижняя панели Kotlin):** если подтверждённый по SHA-256 профиль SAI2 задаёт `sfl_other_menu_id`, пользователь может скрыть верхнюю панель инструментов и нижнюю строку телеметрии Kotlin и вызывать все команды хоста прямо из собственного меню SAI2 **Other**. Для неподдерживаемых сборок, при неготовом идентификаторе устройства или после аварийного завершения оболочка автоматически fail closed возвращается к панелям Kotlin.
 2. **Безопасная зона для вырезов и скруглённых углов (`DisplaySafeAreaPolicy`):** поверхность холста отступает от вырезов экрана (API 29+) и аппаратных скруглённых углов (API 31+) с запасом `ceil(R × 0.42)`, благодаря чему угловые элементы управления остаются полностью доступными во всех режимах окна SAI2.
-3. **Полная поддержка нативного `Window → Full Screen` (`0 → 1 → 2 → 0`):** на 1-й ступени скрываются лишний заголовок Win32 и красная кнопка `[×]`, при этом строка меню SFL (`File ... Other`) остаётся сверху; на 2-й ступени скрываются обе панели ради максимального холста, а для сенсорных устройств без клавиши `F11` предусмотрен выход через системную кнопку «Назад» (**Exit Full Screen** / **Show Top Toolbar**).
+3. **Полная поддержка нативного `Window → Full Screen` (`0 → 1 → 2 → 0`):** на 1-й ступени скрываются лишний заголовок Win32 и красная кнопка `[×]`, при этом строка меню SFL (`File ... Other`) остаётся сверху; на 2-й ступени скрываются обе панели ради максимального холста, при входе показывается локализованный Toast с подсказкой выхода, а для сенсорных устройств без клавиши `F11` предусмотрен выход через системную кнопку «Назад» (**Exit Full Screen** / **Show Top Toolbar**).
 4. **Чистый выход на главный экран и восстановление:** в режиме со скрытой панелью Kotlin штатное закрытие SAI2 (`File → Exit` или `[×]`) сбрасывает SAF-аренды и аккуратно завершает процесс с возвратом в лаунчер Android, а при аварийном завершении автоматически возвращает панели Kotlin.
 
 ## 2. Встраивание в SFL-меню «Other» и граница runtime
@@ -19,15 +19,15 @@
 
 Встраивание меню строго зависит от совпадения отпечатка PE и никогда не угадывает идентификаторы меню:
 
-- Проверенные профили в `apps/sai2/profiles/` (сопоставляемые по PE `TimeDateStamp`, `SizeOfImage` и SHA-256) объявляют `sfl_other_menu_id`:
+- Проверенные профили в `apps/sai2/profiles/` (сопоставляемые по PE `TimeDateStamp`, `SizeOfImage` и SHA-256) объявляют `sfl_other_menu_id` и поля только для чтения для наблюдения полноэкранного режима в `SYSTEMAX-WININFO` (`sfl_wininfo_flags_offset=0xdc`, `sfl_wininfo_fullscreen_flag_mask=0x02`, `sfl_wininfo_fullscreen_offset=0xe2`):
   - Alpha **2026-12-06** (`apps/sai2/profiles/sai2_6b1540f5.json`): `0x200a8`
   - Alpha **2026-12-21** (`apps/sai2/profiles/sai2_6b28887b.json`): `0x200aa`
-- `apps/sai2/overrides.cpp` проверяет диапазон `0x20000..=0x27FFF` и пишет `menu=matched(0x...)` в сводку профиля.
+- `apps/sai2/overrides.cpp` проверяет диапазон `0x20000..=0x27FFF` и пишет `sfl=matched+fs menu=matched(0x...)` в сводку профиля.
 - Если профиль не совпал или поле некорректно, `recomp::apps::is_application_host_menu_supported()` возвращает `false`, кнопка **Hide Bar** скрывается, а верхняя и нижняя панели Kotlin остаются видимыми.
 
 ### 2.2 Обобщённая граница runtime и адаптер SFL
 
-- **Обобщённая граница (`runtime/include/application_runtime.hpp`):** содержит только независимые от приложения типы и функции (`HostMenuEntry`, `HostMenuActionCallback`, `is_application_host_menu_supported`, `configure_application_host_menu`, `set_application_host_menu_action_callback`, `notify_application_desktop_metrics_changed`); детали SFL/SAI2 не проникают в `runtime/`.
+- **Обобщённая граница (`runtime/include/application_runtime.hpp`):** содержит только независимые от приложения типы и функции (`HostMenuEntry`, `HostMenuActionCallback`, `is_application_host_menu_supported`, `configure_application_host_menu`, `set_application_host_menu_action_callback`, `notify_application_desktop_metrics_changed`, `is_application_fullscreen_chrome_hidden`, `get_application_fullscreen_chrome_hidden_enter_generation`); детали SFL/SAI2 не проникают в `runtime/`. На стороне Android Kotlin симметричная граница `RecompTargetHostAdapter` удерживает `android/app/src/main/kotlin/com/recomp/host/` независимым от приложения, а адаптеры SAI2 (меню, сертификат, слот стилуса) вынесены в `apps/sai2/android/kotlin/com/recomp/host/sai2/` (`Sai2TargetHostAdapter`).
 - **Адаптер приложения SAI2 (`apps/sai2/sai2_sfl_layout.hpp`, `apps/sai2/sai2_win32_iat_hle.cpp`):**
   - Выделяет непересекающийся диапазон команд Win32 (`0x28100..=0x281EF` для действий, `0x281F0..=0x281FD` для подменю 2-го уровня, `0x281FE` для разделителей), не конфликтующий ни со встроенными командами SAI2 (`0x20000..0x20FFF`), ни с `sai2-plugin-framework` (`0x28000..0x280FF`, `0x29001`).
   - Опознаёт всплывающее `HMENU` меню **Other** по тегу `SetMenuInfo(MIM_MENUDATA)` и идемпотентно синхронизирует пункты на `WM_INITMENUPOPUP (0x0117)` (предварительно сохраняя `wParam` до `WindowManager::send_message`, так как `call_guest_from_host` разделяет `t_current_ctx` и гостевая `WndProc` может перезаписать волатильные регистры Win64 `R8/R9`).
@@ -87,17 +87,18 @@
 3. **Отправка `WM_SIZE` / `WM_MOVE` при изменении `client_rect` по `SWP_FRAMECHANGED` (`runtime/src/gui/user32_wm.cpp`):** если `WM_NCCALCSIZE` изменил клиентскую область при неизменных внешних размерах (переход `mode 1 → mode 2`), флаги `SWP_NOSIZE` / `SWP_NOMOVE` снимаются в `WM_WINDOWPOSCHANGED`, чтобы `DefWindowProcW` отправил `WM_SIZE` для перестроения дочерних панелей.
 4. **Выравнивание при старте в сохранённом полноэкранном режиме (`runtime/src/gui/user32_wm.cpp`):** если в `move_window` развёрнутое окно верхнего уровня после `WM_NCCALCSIZE` имеет безрамочный `client_rect.left == 0` при `x < 0`, его геометрия выравнивается к `(0, 0, desk_w, desk_h)`.
 
-### 4.3 Выход со ступени 2 на сенсорных устройствах
+### 4.3 Подсказка входа и выход со ступени 2 на сенсорных устройствах
 
 Поскольку на 2-й ступени скрывается и строка меню SFL:
 
-- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` определяет скрытие меню по чистой геометрии Win32 (`client_rect.left == 0 && client_rect.top == 0` для непустого главного `HWND`) без частных смещений.
+- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` определяет ступень `2` по проверенным профилем полям `SYSTEMAX-WININFO` только для чтения (`+0xdc` и младший ниббл `+0xe2`, без каких-либо lifter-хуков), а на сборках без совпавшего профиля fail-closed откатывается к чистой геометрии Win32 (`client_rect.left == 0 && client_rect.top == 0` для непустого главного `HWND`).
+- `RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()` предоставляет lock-free счётчик переднего фронта входа в ступень `2` (включая переходы `1 → 2`, классическую тему, сброс по `SC_RESTORE` и старт в сохранённом `mode 2`); на каждом новом фронте `RecompGameActivity` показывает локализованный Toast с подсказкой выхода (`recomp_toast_fullscreen_mode2_hint` для `en`, `ja`, `zh-rCN`, `zh-rTW`).
 - Нажатие системной кнопки **Назад** при скрытой панели Kotlin **или** при `nativeIsPrimaryMenuBarHidden() == true` открывает локализованный диалог с кнопками **Exit Full Screen** (отправляет `VK_F11`) и/или **Show Top Toolbar**.
 - Внешние клавиатуры дополнительно пробрасывают `KEYCODE_F11 → VK_F11 (0x7A)`.
 
 ## 5. Контракт выхода и восстановления
 
-Логика сосредоточена в `HostChromeSettings.kt`:
+Логика сосредоточена в `HostChromeSettings.kt` (во взаимодействии с `Sai2TargetHostAdapter.kt`):
 
 - **Режим скрытой панели + штатный выход (`File → Exit` или `[×]`, состояние `2`, не переключение языка):** сбрасываются SAF-аренды, вызывается `finishAndRemoveTask()` и процесс завершается с возвратом в лаунчер (одноразовые глобальные секции `.data/.bss` рекомпилированного PE не переиспользуются).
 - **Резервные панели Kotlin + штатный выход:** Activity остаётся открытой с кнопкой **Boot SAI2** для запуска в новом процессе.
@@ -114,7 +115,7 @@
 
 ## 7. Покрытие тестами и проверками
 
-- **Юнит-тесты C++ runtime/HLE (`tests/gui_p2a_tests.cpp`):** `test_sfl_host_menu_injection_and_desktop_resize` и `test_fullscreen_windowposchanging_and_framechanged`.
-- **Проверка профилей (`tests/test_sai2_profiles.py`):** валидация `sfl_other_menu_id` и fail-closed при некорректных значениях.
+- **Юнит-тесты C++ runtime/HLE (`tests/gui_p2a_tests.cpp`):** `test_sfl_host_menu_injection_and_desktop_resize`, `test_fullscreen_windowposchanging_and_framechanged` и `test_fullscreen_stage2_enter_generation_and_profile_fallback` (`[FULLSCREEN-STAGE2-HINT]`).
+- **Проверка профилей и границ (`tests/test_sai2_profiles.py`):** валидация `sfl_other_menu_id` и полноэкранных полей `WININFO`, fail-closed при некорректных значениях и проверка отсутствия привязок SAI2 в обобщённом слое Kotlin.
 - **Проверки чистых политик Kotlin:** `DisplaySafeAreaPolicy` (API 29–36) и таблицы состояний `HostChromeSettings`.
 - **Регрессия ARM64 на устройстве:** 9/9 наборов (`fail_mask = 0x0`, хеш `BENCH_OK` `0x3C979C9DB88FA157`) и проверка работы на эталонном планшете Android 16 (`OPD2413`).

@@ -66,8 +66,8 @@ The reusable framework pieces and the current SAI2 reference target are separate
 |---|---|
 | x64 lifter and ARM64 build | `tools/lifter_x64.py` emits C++ chunks, a dispatch table, manifest and unwind metadata; CMake/NDK builds `librecomp_sai2.so` and `librecomp_runtime_core.so`. The current Alpha lifter run reports 10,662 emitted functions, 78 chunks and zero unsupported instructions. |
 | Android application | A custom Kotlin/JNI Activity (`jp.systemax.painttool.sai2`) hosts the SAI window on a SurfaceView. Debug APKs have been installed and launched on the development device. This is a single-device development baseline, not a compatibility matrix. |
-| Win32/platform runtime | Clean-room C++ runtime with Win32/GDI/User32/IME/WinTab/SAF HLE, persistent low-39-bit guest memory, and profile-bound SAI2 app policies. The inherited legacy RA3 runtime and GPU code remain in the tree but are not the SAI2 primary path. |
-| Input and UI shell | Pen/touch routing, WinTab pressure path, on-screen IME bridge, stylus button mappings and an experimental alternate-tool-slot POC are under active development and device testing. |
+| Win32/platform runtime | Clean-room C++ runtime with Win32/GDI/User32/IME/WinTab/SAF/Shell HLE (including FileViewer rename/delete with native delete confirmation and PE `RT_CURSOR` decoding), persistent low-39-bit guest memory, and profile-bound SAI2 app policies. The inherited legacy RA3 runtime and GPU code remain in the tree but are not the SAI2 primary path. |
+| Input and UI shell | Target-neutral Kotlin/JNI host shell (`RecompTargetHostAdapter`) with SAI2-specific adapters isolated under `apps/sai2/android/kotlin/`, pen/touch routing, WinTab pressure path, hardware-keyboard Pre-IME hotkey routing + on-screen IME bridge, canvas hardware `PointerIcon` tool cursors for USB drawing tablets, stylus button mappings, and an experimental alternate-tool-slot POC under active device testing. |
 | Build-time assets | PE fingerprints, SFL titlebar capabilities, profiles, LPK localization rebinding, and ICO→Android launcher icon generation are build inputs. LPK/ICO material is private and intentionally not committed. |
 | CI | The Android workflow compiles a source-only ARM64 runtime/test pass first, then fetches the pinned official vendor alpha ZIP (ZIP + PE SHA-256 checked), lifts it and assembles a debug APK artifact. LPK and icon assets are optional private inputs. |
 
@@ -116,11 +116,12 @@ Generated code stays under `build/`; the private executable is never committed. 
 The current shell is tailored around SAI2 and an Android tablet/phone with stylus and touch input:
 
 - **Stylus and pressure:** routed through the guest WinTab/WM_POINTER bridge; actual pressure and pen behavior depend on the device and are still under device-level validation.
+- **External USB pen-tablet tool cursors:** on the canvas, SAI2's PE `.rsrc` tool cursors (marquee, lasso, magic wand, move, text, zoom, hand, eyedropper, bucket, gradient, etc.) are presented via Android's hardware `PointerIcon` layer while brush-circle tools stay hidden (`TYPE_NULL`, relying on SAI2's canvas-drawn brush outline); toolbars/panels keep Android's native system pointer and built-in active stylus behavior remains unchanged.
 - **Touch gestures:** the HUD/runtime includes canvas gesture recognition and routing for touch input; keep device-specific findings explicit in issues.
-- **On-screen IME:** text input is bridged to the guest IME/text state, while the host HUD has an input-method button for showing or hiding the Android keyboard.
+- **On-screen IME & hardware keyboard hotkeys:** text input is bridged through per-HWND IMM32 tracking and semantic PE-table Text-tool detection, while external Bluetooth/USB keyboard shortcuts bypass Android IME in `dispatchKeyEventPreIme` (with queue-synchronized key state and automatic soft-keyboard suppression when a hardware keyboard is attached); the HUD also provides an input-method button for showing or hiding the Android keyboard.
 - **Stylus button mapping:** the HUD exposes primary button, secondary button and physical eraser-end mapping choices.
 - **Alternate tool slot POC:** a checkbox in that mapping dialog temporarily redirects SAI's primary tool slot to `Eraser`. It is in-memory only and restores the saved slot when disabled/closed. It requires the matching SAI profile and supports only validated builds. It is a proof of concept, not a promised general remapping system.
-- **HUD controls & workspace full-screen:** the SAI2-Native strip provides language switching/restart, IME, stylus mapping, live diagnostics and the existing certificate-replacement research path. On profile-matched builds, host entries can optionally be injected into SAI2's SFL **Other** menu (hiding the Kotlin top/bottom chrome with four-corner cutout/rounded-corner safe padding, clean exit to Launcher, native `Window → Full Screen` `0/1/2` support, and Back-key recovery). See [Workspace HUD, rounded-corner safe area & native Full Screen](docs/sai2-workspace-hud-fullscreen.en.md).
+- **HUD controls & workspace full-screen:** the SAI2-Native strip provides language switching/restart, IME, stylus mapping, live diagnostics and the existing certificate-replacement research path. On profile-matched builds, host entries can optionally be injected into SAI2's SFL **Other** menu (hiding the Kotlin top/bottom chrome with four-corner cutout/rounded-corner safe padding, clean exit to Launcher, native `Window → Full Screen` `0/1/2` support with an entry exit-hint Toast on stage 2, and Back-key recovery). See [Workspace HUD, rounded-corner safe area & native Full Screen](docs/sai2-workspace-hud-fullscreen.en.md).
 
 Do not assume undocumented gestures or shortcuts from other SAI Android projects. The shell and guest consume different input paths, and unsupported combinations remain experimental.
 
@@ -179,11 +180,11 @@ See the [runtime concept map](docs/x64-runtime-concept-map.en.md) for the detail
 | Path | Purpose |
 |---|---|
 | `runtime/include/`, `runtime/src/` | Generic C++ runtime: loader, JNI bridge, Win32/GDI/IME/WinTab HLE, memory/threading, input routing |
-| `apps/sai2/` | SAI2 manifest, overrides, window policies, PE-fingerprinted profiles and app-specific sources |
+| `apps/sai2/` | SAI2 manifest, overrides, SFL/window/cursor/gesture policies, PE-fingerprinted profiles, and SAI2-specific Kotlin host adapters (`apps/sai2/android/kotlin/`) |
 | `apps/7za_cli/`, `apps/sqlite3_cli/` | `cli_only` verification carriers for the loader/runtime; not Android GUI/APK targets |
 | `tools/` | Python x64 lifter/PE metadata, LPK extraction/rebind and optional Wine PE build helpers |
 | `cmake/` | RecompModule integration, generated-source build and SDK stripping helpers |
-| `android/`, `apps/sai2/res` via manifest | Kotlin/JNI shell, Gradle project, resources and build-time launcher icon generation |
+| `android/`, `apps/sai2/{res,android/kotlin}` via manifest | Target-neutral Kotlin/JNI shell (`RecompTargetHostAdapter`), Gradle project, resources and build-time launcher icon generation |
 | `scripts/` | Windows `p0-workflow.ps1`, toolchain discovery and local configuration example |
 | `tests/` | Host/device independent probes and ARM64 on-device regression suites |
 | `docs/` | Architecture maps, ADRs, SBOM, four-language local manuals and asset-pipeline notes |

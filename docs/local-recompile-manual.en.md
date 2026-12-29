@@ -37,7 +37,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 Important ownership details:
 
 - Generic runtime code lives in `runtime/include/` and `runtime/src/`.
-- SAI2-specific HLE, profile/LPK adapter, window policy, and `apps/sai2/profiles/*.json` live in `apps/sai2/`; the runtime calls the application layer through `runtime/include/application_runtime.hpp`.
+- SAI2-specific HLE, profile/LPK adapter, window/cursor/gesture policies, `apps/sai2/profiles/*.json`, and SAI2-specific Android Kotlin host sources (`apps/sai2/android/kotlin/`, wired via `apps/sai2/manifest.json`) live in `apps/sai2/`; the runtime calls the application layer through `runtime/include/application_runtime.hpp` and the Android shell calls it through `RecompTargetHostAdapter`.
 - The lifter code is `tools/lifter_x64.py`; its helper is `tools/reg_promote_pass.py`. The old RA3 C++ `tools/analyze.cpp` / `lift_pe.cpp` programs are not used by the SAI2 pipeline.
 - CMake calls the lifter during configure through `cmake/RecompModule.cmake`. You normally do not run the lifter manually before configuring.
 
@@ -70,7 +70,12 @@ private/sai2/
   init/             optional SAI brush/texture presets
 ```
 
-The tracked profile `apps/sai2/profiles/sai2_6b1540f5.json` is for PE timestamp `0x6b1540f5` / SizeOfImage `0x00534000` / SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`. It is checked against the PE. A different SAI2 build may still compile but is not assumed compatible with the runtime addresses; update a profile only after re-validating those addresses and layout fields. Unknown builds leave optional runtime features such as the stylus-slot POC unavailable rather than falling back to stale addresses.
+The tracked profiles under `apps/sai2/profiles/` are verified against the loaded PE (`TimeDateStamp`, `SizeOfImage`, and SHA-256):
+
+- **Alpha 2026-12-21 (current baseline):** `apps/sai2/profiles/sai2_6b28887b.json` (timestamp `0x6b28887b` / SizeOfImage `0x00536000` / SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`).
+- **Alpha 2026-12-06 (previous baseline):** `apps/sai2/profiles/sai2_6b1540f5.json` (timestamp `0x6b1540f5` / SizeOfImage `0x00534000` / SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`).
+
+A different SAI2 build may still compile but is not assumed compatible with the runtime addresses; update a profile only after re-validating those addresses and layout fields. Unknown builds fail closed on profile-gated features (such as the stylus-slot POC, SFL menu injection, semantic Text/brush-cursor tool probing, and WININFO fullscreen tracking) rather than falling back to stale addresses.
 
 ## 4. Windows: canonical local workflow
 
@@ -86,7 +91,7 @@ Add `-Offline` to the build command when Gradle dependencies are already cached.
 
 What `-Action build-debug-apk` does:
 
-1. `tools/pe_version.py` resolves the target PE product version and app manifest metadata.
+1. `tools/pe_version.py` resolves the target PE product version, appends the 7-char lowercase Git commit SHA suffix to `versionName` (e.g. `2026.12.21-<7hex>`, keeping `versionCode` derived from the base PE version), and resolves app manifest metadata.
 2. CMake configures `build/apk-arm64` with the NDK toolchain and `RECOMP_EXTRA_PE_MODULES=sai2|<absolute-pe-path>`.
 3. CMake's `RecompModule` runs the Python lifter, then Ninja builds `recomp_runtime_core` and `recomp_sai2`.
 4. It stages `librecomp_runtime_core.so`, `librecomp_sai2.so`, and NDK `libc++_shared.so` under `build/apk-jniLibs/arm64-v8a/`, and stages the PE plus optional INI/`init/` and `apps/sai2/profiles/` under `build/apk-assets/sai2/`.
@@ -176,7 +181,7 @@ gradle --no-daemon -p android :app:assembleDebug \
   -PprebuiltAssetsDir="$PWD/build/local-assets"
 ```
 
-Result: `android/app/build/outputs/apk/debug/app-debug.apk`. Gradle derives `versionName`/`versionCode` from the PE when `-PpeFile` is supplied and no explicit version properties override it. On Linux, substitute `darwin-x86_64` in `PREBUILT` on macOS if the NDK package uses that host directory.
+Result: `android/app/build/outputs/apk/debug/app-debug.apk`. Gradle derives `versionName`/`versionCode` from the PE when `-PpeFile` is supplied and no explicit version properties override it, appending `-<7hex>` to `versionName` from `-PgitCommit` / `-PbuildId` / `GITHUB_SHA` / `git rev-parse --short=7 HEAD` (while keeping `versionCode` based on the PE version alone). On macOS, substitute `darwin-x86_64` in `PREBUILT` if the NDK package uses that host directory.
 
 ### Lifter invocation and incremental behavior
 
@@ -232,9 +237,9 @@ adb -s <device> push build/local-runtime-arm64/p2b_wintab_tests /data/local/tmp/
 adb -s <device> shell 'cd /data/local/tmp && chmod 755 p2b_wintab_tests && LD_LIBRARY_PATH=. ./p2b_wintab_tests'
 ```
 
-On a normal development device the suites used by this repository are `p0_constraints_probe`, `eh_tests`, `gui_p2a_tests`, `p2b_wintab_tests`, `p3_multimod_saf_tests`, `p4_gfx_diag_tests`, `tier1_on_arm64`, and `bench_on_fast_arm64`; push `librecomp_runtime_core.so` and the matching test assets alongside them. `p4_gfx_diag_tests` needs its `p4_assets` and `p4_work` directories; `p3_multimod_saf_tests` needs `p3_assets`.
+On a normal development device the 9 suites used by this repository are `p0_constraints_probe`, `recomp_cli`, `eh_tests`, `gui_p2a_tests`, `p2b_wintab_tests`, `p3_multimod_saf_tests`, `p4_gfx_diag_tests`, `tier1_on_arm64`, and `bench_on_fast_arm64`; push `librecomp_runtime_core.so` and the matching test assets alongside them. `p4_gfx_diag_tests` needs its `p4_assets` and `p4_work` directories; `p3_multimod_saf_tests` needs `p3_assets`.
 
-A successful build is not a hardware verification by itself. Check `SAI2 Profile: ... slot=matched` in logcat for the expected PE build, and keep manual stylus/erase verification for changes that touch input or settings.
+A successful build is not a hardware verification by itself. Check `SAI2 Profile: matched(... text=semantic+vma slot=matched sfl=matched+fs menu=matched(...))` in logcat for the expected PE build, and keep manual stylus/eraser/cursor/keyboard verification for changes that touch input or settings.
 
 ## 9. Troubleshooting and reproducibility rules
 

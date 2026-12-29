@@ -66,8 +66,8 @@ Profile 依据目标 manifest 中的 PE `TimeDateStamp`、`SizeOfImage` 和 SHA-
 |---|---|
 | x64 lifter 与 ARM64 构建 | `tools/lifter_x64.py` 生成 C++ 分块、dispatch 表、manifest 与 unwind 元数据；CMake/NDK 编译 `librecomp_sai2.so` 和 `librecomp_runtime_core.so`。当前 Alpha 的 lifter 运行报告 10,662 个函数、78 个 chunk、0 条不支持的指令。 |
 | Android 应用 | 自定义 Kotlin/JNI Activity（`jp.systemax.painttool.sai2`）在 SurfaceView 上承载 SAI 窗口。debug APK 已在开发设备上安装和启动。这是单设备开发基线，不是兼容性矩阵。 |
-| Win32/平台 runtime | clean-room C++ runtime 提供 Win32/GDI/User32/IME/WinTab/SAF HLE、持久化的 low-39-bit guest memory，以及绑定 profile 的 SAI2 应用策略。继承的旧 RA3 runtime 和 GPU 代码仍留在树中，但不是 SAI2 主路径。 |
-| 输入与 UI 壳 | 手写笔/触控路由、WinTab 压力路径、屏幕 IME bridge、手写笔按键映射和实验性的备用工具槽 POC 正在持续开发并在设备上测试。 |
+| Win32/平台 runtime | clean-room C++ runtime 提供 Win32/GDI/User32/IME/WinTab/SAF/Shell HLE（含 FileViewer 重命名/删除与原生删除确认弹窗、PE `RT_CURSOR` 解码）、持久化的 low-39-bit guest memory，以及绑定 profile 的 SAI2 应用策略。继承的旧 RA3 runtime 和 GPU 代码仍留在树中，但不是 SAI2 主路径。 |
+| 输入与 UI 壳 | 目标中立的 Kotlin/JNI 宿主壳（`RecompTargetHostAdapter`），SAI2 专属适配隔离在 `apps/sai2/android/kotlin/`；包含手写笔/触控路由、WinTab 压力路径、外接物理键盘 Pre-IME 热键放行与屏幕 IME bridge、外接 USB 数位板画布硬件 `PointerIcon` 专有工具光标、手写笔按键映射及实验性备用工具槽 POC，持续在设备上验证。 |
 | 构建期资产 | PE 指纹、SFL 标题栏能力、profile、LPK 本地化重绑定和 ICO→Android launcher icon 生成都是构建输入。LPK/ICO 素材属于私有输入，刻意不提交。 |
 | CI | Android workflow 先做不依赖厂商二进制的 ARM64 runtime/tests 编译，再下载固定版本的官方 Alpha ZIP（校验 ZIP 与 PE 的 SHA-256），执行 lifter 并组装 debug APK artifact。LPK 和图标是可选私有输入。 |
 
@@ -116,11 +116,12 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 当前壳围绕 SAI2 以及带手写笔、触控输入的 Android 平板/手机设计：
 
 - **手写笔与压力：** 通过 guest WinTab/WM_POINTER bridge 路由；实际压力与笔行为取决于设备，仍在设备级验证中。
+- **外接 USB 数位板专有工具光标：** 在画布区通过 Android 硬件 `PointerIcon` 还原 SAI2 的 PE `.rsrc` 专有工具光标（框选/套索/魔棒/移动/文字/缩放/抓手/吸管/油漆桶/渐变等），笔刷圆工具保持隐藏（`TYPE_NULL`，沿用 SAI2 画布自绘笔刷圆）；工具栏与面板维持 Android 系统指针，内置主动手写笔维持原状。
 - **触控手势：** HUD/runtime 包含画布手势识别与触控路由；设备相关的发现应在 issue 中明确说明。
-- **屏幕 IME：** 文本输入桥接到 guest IME/text 状态；宿主 HUD 提供显示或隐藏 Android 键盘的输入法按钮。
+- **屏幕 IME 与外接物理键盘热键：** 文本输入基于按窗口 IMM32 状态与语义化 PE 工具表文字工具检测桥接；外接蓝牙/USB 物理键盘快捷键在 `dispatchKeyEventPreIme` 放行并配合队列同步键态，且在连接物理键盘时自动抑制软键盘误弹；宿主 HUD 同时保留手动显示/隐藏 Android 键盘的输入法按钮。
 - **手写笔按键映射：** HUD 提供主侧键、副侧键和物理橡皮擦端的映射选择。
 - **备用工具槽 POC：** 映射对话框中的 checkbox 会临时把 SAI 主工具槽改成 `Eraser`。它只在内存中覆盖，禁用/关闭后会恢复保存的原槽值。它要求匹配的 SAI profile，并且只支持已验证的构建。这是 proof of concept，不是承诺通用重映射系统。
-- **HUD 控件与工作区全屏：** SAI2-Native 顶栏提供语言切换/重启、IME、手写笔映射、实时诊断以及现有的证书替换研究路径。在匹配 profile 的构建中，可将宿主菜单项可选注入 SAI2 原生 SFL **其他** 菜单（隐藏 Kotlin 顶/底栏并启用四角挖孔/圆角安全区、正常退出回桌面、原生 `窗口 → 全屏模式` `0/1/2` 及返回键逃生）。详见 [工作区顶栏注入、圆角安全区与原生全屏模式设计说明](docs/sai2-workspace-hud-fullscreen.zh-cn.md)。
+- **HUD 控件与工作区全屏：** SAI2-Native 顶栏提供语言切换/重启、IME、手写笔映射、实时诊断以及现有的证书替换研究路径。在匹配 profile 的构建中，可将宿主菜单项可选注入 SAI2 原生 SFL **其他** 菜单（隐藏 Kotlin 顶/底栏并启用四角挖孔/圆角安全区、正常退出回桌面、原生 `窗口 → 全屏模式` `0/1/2`、进入二阶全屏弹出本地化退出提示 Toast 及返回键逃生）。详见 [工作区顶栏注入、圆角安全区与原生全屏模式设计说明](docs/sai2-workspace-hud-fullscreen.zh-cn.md)。
 
 不要假设其它 SAI Android 项目的未记录手势或快捷键。壳和 guest 使用不同的输入路径，未经确认的组合仍是实验性的。
 
@@ -179,11 +180,11 @@ android/app/build/outputs/apk/debug/app-debug.apk
 | 路径 | 用途 |
 |---|---|
 | `runtime/include/`、`runtime/src/` | 通用 C++ runtime：loader、JNI bridge、Win32/GDI/IME/WinTab HLE、内存/线程、输入路由 |
-| `apps/sai2/` | SAI2 manifest、overrides、窗口策略、PE 指纹绑定 profile 与应用专用源码 |
+| `apps/sai2/` | SAI2 manifest、overrides、SFL/窗口/光标/手势策略、PE 指纹绑定 profile 与 SAI2 专属 Kotlin 宿主适配器（`apps/sai2/android/kotlin/`） |
 | `apps/7za_cli/`、`apps/sqlite3_cli/` | loader/runtime 的 `cli_only` 验证载体，不是 Android GUI/APK 目标 |
 | `tools/` | Python x64 lifter/PE 元数据、LPK 提取/重绑定以及可选 Wine PE 构建辅助工具 |
 | `cmake/` | RecompModule 集成、生成源构建及 SDK strip 辅助 |
-| `android/`、通过 manifest 引用的 `apps/sai2/res` | Kotlin/JNI 壳、Gradle 工程、资源与构建期 launcher icon 生成 |
+| `android/`、通过 manifest 引用的 `apps/sai2/{res,android/kotlin}` | 目标中立的 Kotlin/JNI 壳（`RecompTargetHostAdapter`）、Gradle 工程、资源与构建期 launcher icon 生成 |
 | `scripts/` | Windows `p0-workflow.ps1`、工具链发现与本地配置示例 |
 | `tests/` | 主机/设备独立的探针以及 ARM64 设备端回归套件 |
 | `docs/` | 架构映射、ADR、SBOM、四语言本地手册与资产流水线说明 |

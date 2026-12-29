@@ -10,7 +10,7 @@
 
 1. **双模式宿主顶栏（SFL「其他」菜单注入 + Kotlin 双栏回退）：** 当通过 SHA-256 校验的 SAI2 profile 提供 `sfl_other_menu_id` 时，用户可隐藏 Android Kotlin 顶部工具栏与底部状态条，直接在 SAI2 原生 **其他** 菜单中调用全部宿主功能；未匹配 profile、设备身份未就绪或异常退出时自动 fail closed 回退到 Kotlin 顶/底栏。
 2. **四角圆角与挖孔安全区（`DisplaySafeAreaPolicy`）：** 兼容 API 29+ 挖孔与 API 31+ 硬件圆角半径，采用 `ceil(R × 0.42)` 安全内缩，确保 SAI2 在所有窗口状态下四角控件均完整可见且不压系统边缘手势区。
-3. **完整支持 SAI2 原生 `窗口 → 全屏模式`（`0 → 1 → 2 → 0`）：** 一阶全屏隐藏冗余 Win32 标题栏与右上红 `×`，同时保留顶部的 SFL 菜单栏（`文件 ... 其他`）直接可点；二阶全屏进一步隐藏菜单栏实现纯画布，并配套 Android 返回键逃生弹窗（**「退出全屏模式」** / **「显示顶部工具栏」**）。
+3. **完整支持 SAI2 原生 `窗口 → 全屏模式`（`0 → 1 → 2 → 0`）：** 一阶全屏隐藏冗余 Win32 标题栏与右上红 `×`，同时保留顶部的 SFL 菜单栏（`文件 ... 其他`）直接可点；二阶全屏进一步隐藏菜单栏实现纯画布，进入时弹出本地化退出提示 Toast，并配套 Android 返回键逃生弹窗（**「退出全屏模式」** / **「显示顶部工具栏」**）。
 4. **正常退出回桌面与异常恢复：** 顶栏注入模式下，通过 `文件 → 退出` 或右上红 `×` 正常关闭 SAI2 时自动刷盘 SAF 租约并干净退出回系统桌面；异常退出时自动恢复 Kotlin 顶/底栏便于重启和查看诊断。
 
 ## 2. SFL「其他」菜单注入与运行层边界
@@ -19,15 +19,15 @@
 
 宿主菜单注入严格按 PE 指纹门控，绝不对未知版本猜测菜单 ID：
 
-- `apps/sai2/profiles/` 下经 `TimeDateStamp`、`SizeOfImage` 与 SHA-256 校验的 profile 显式声明 `sfl_other_menu_id`：
+- `apps/sai2/profiles/` 下经 `TimeDateStamp`、`SizeOfImage` 与 SHA-256 校验的 profile 显式声明 `sfl_other_menu_id` 以及只读 `SYSTEMAX-WININFO` 全屏观察字段（`sfl_wininfo_flags_offset=0xdc`、`sfl_wininfo_fullscreen_flag_mask=0x02`、`sfl_wininfo_fullscreen_offset=0xe2`）：
   - Alpha **2026-12-06**（`apps/sai2/profiles/sai2_6b1540f5.json`）：`0x200a8`
   - Alpha **2026-12-21**（`apps/sai2/profiles/sai2_6b28887b.json`）：`0x200aa`
-- `apps/sai2/overrides.cpp` 校验 `sfl_other_menu_id` 位于 `0x20000..=0x27FFF`，并在 profile 摘要日志中输出 `menu=matched(0x...)`。
+- `apps/sai2/overrides.cpp` 校验 `sfl_other_menu_id` 位于 `0x20000..=0x27FFF`，并在 profile 摘要日志中输出 `sfl=matched+fs menu=matched(0x...)`。
 - 若无匹配 profile 或字段缺失/非法，`recomp::apps::is_application_host_menu_supported()` 返回 `false`，自动隐藏 **「隐藏顶栏」** 按钮并保持 Kotlin 顶/底栏显示。
 
 ### 2.2 通用运行层边界与 SAI2 适配实现
 
-- **通用运行层边界（`runtime/include/application_runtime.hpp`）：** 仅暴露与应用无关的数据结构与接口（`recomp::host::HostMenuEntry`、`HostMenuActionCallback`、`is_application_host_menu_supported`、`configure_application_host_menu`、`set_application_host_menu_action_callback`、`notify_application_desktop_metrics_changed`），不向 `runtime/` 泄漏任何 SFL 或 SAI2 私有细节。
+- **通用运行层边界（`runtime/include/application_runtime.hpp`）：** 仅暴露与应用无关的数据结构与接口（`recomp::host::HostMenuEntry`、`HostMenuActionCallback`、`is_application_host_menu_supported`、`configure_application_host_menu`、`set_application_host_menu_action_callback`、`notify_application_desktop_metrics_changed`、`is_application_fullscreen_chrome_hidden`、`get_application_fullscreen_chrome_hidden_enter_generation`），不向 `runtime/` 泄漏任何 SFL 或 SAI2 私有细节。Android Kotlin 侧同样通过镜像的 `RecompTargetHostAdapter` 边界保持 `android/app/src/main/kotlin/com/recomp/host/` 目标中立，SAI2 专属菜单/证书/工具槽适配逻辑隔离在 `apps/sai2/android/kotlin/com/recomp/host/sai2/`（`Sai2TargetHostAdapter`）。
 - **SAI2 应用侧 SFL 适配（`apps/sai2/sai2_sfl_layout.hpp`、`apps/sai2/sai2_win32_iat_hle.cpp`）：**
   - 划定独立命令 ID 区间：`0x28100..=0x281EF`（动作项）、`0x281F0..=0x281FD`（二级子菜单）、`0x281FE`（分隔线），与 SAI2 内建命令（`0x20000..0x20FFF`）及 `sai2-plugin-framework` 命令段（`0x28000..0x280FF`、`0x29001`）完全不重叠。
   - 通过 SFL 的 `SetMenuInfo(MIM_MENUDATA)` 类别标记精准识别 **其他** 菜单，在 `WM_INITMENUPOPUP (0x0117)` 时幂等重建宿主区块；在调用 `WindowManager::send_message` 前预先捕获 `wParam`（避免 `call_guest_from_host` 共用 `t_current_ctx` 时被 Guest `WndProc` 覆盖易失寄存器 `R8/R9`）。
@@ -89,17 +89,18 @@ SAI2 的 **窗口 → 全屏模式**（命令 ID `0x201aa`，默认快捷键 `F1
 3. **`SWP_FRAMECHANGED` 客户区变更时触发 `WM_SIZE` / `WM_MOVE`（`runtime/src/gui/user32_wm.cpp`）：** 当外框尺寸不变但 `WM_NCCALCSIZE` 改变了 `client_rect`（如 `mode 1 → mode 2` 菜单栏高度归零）时，在 `WM_WINDOWPOSCHANGED` 中清除 `SWP_NOSIZE` / `SWP_NOMOVE`，确保 `DefWindowProcW` 正常派发 `WM_SIZE` 通知子面板重排。
 4. **启动持久化全屏坐标对齐（`runtime/src/gui/user32_wm.cpp`）：** `move_window` 在 `WM_NCCALCSIZE` 返回无边框 `client_rect.left == 0` 且窗口仍处于 `x < 0` 时，自动吸附回 `(0, 0, desk_w, desk_h)`。
 
-### 4.3 二阶全屏（`mode 2`）触屏逃生入口
+### 4.3 二阶全屏（`mode 2`）进入提示与触屏逃生入口
 
-在无物理键盘的平板上进入 `mode 2` 后，SFL 顶部菜单栏也会隐藏：
+在无物理键盘的平板上进入 `mode 2` 后，SFL 顶部菜单栏也会隐藏，因此同时提供进入提示与保底退出入口：
 
-- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` 通过纯 Win32 客户区几何判断（主窗口非空且 `client_rect.left == 0 && client_rect.top == 0`），不依赖任何私有内存偏移。
+- `RecompNativeBridge.nativeIsPrimaryMenuBarHidden()` 优先基于 profile 校验后的只读 `SYSTEMAX-WININFO` 字段（`+0xdc` 全屏能力位与 `+0xe2` 低四位状态，无需任何 lifter hook）判断二阶全屏，未匹配 profile 时 fail-closed 回退到纯 Win32 客户区几何（主窗口非空且 `client_rect.left == 0 && client_rect.top == 0`）。
+- `RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()` 暴露无锁上升沿代际计数（覆盖运行中 `1 → 2` 切换、经典主题、`SC_RESTORE` 复位与冷启动持久化二阶全屏）；每次上升沿触发时，`RecompGameActivity` 弹出四语言退出提示 Toast（`recomp_toast_fullscreen_mode2_hint`，覆盖 `en`、`ja`、`zh-rCN`、`zh-rTW`）。
 - 只要 Kotlin 顶栏已隐藏 **或** 处于菜单栏隐藏的二阶全屏，按 Android **返回键** 都会弹出多语言恢复对话框，按需提供 **「退出全屏模式」**（发送 `VK_F11`）与 **「显示顶部工具栏」** 按钮。
 - 外接键盘同时转发 `KEYCODE_F11 → VK_F11 (0x7A)`。
 
 ## 5. 退出生命周期与异常恢复契约
 
-由 `HostChromeSettings.kt` 统一判定：
+由 `HostChromeSettings.kt`（配合 `Sai2TargetHostAdapter.kt`）统一判定：
 
 - **顶栏注入模式 + 用户正常退出（`文件 → 退出` 或红 `×`，生命周期状态 `2` 且非语言切换中）：** 自动刷盘 SAF 租约、调用 `finishAndRemoveTask()` 并干净结束进程返回桌面（避免单次生效的重编译 PE `.data/.bss` 全局状态被复用）。
 - **Kotlin 双栏回退模式 + 用户正常退出：** 留在宿主 Activity 并恢复 **「启动 SAI2」** 按钮，点击时于新进程重新启动。
@@ -119,6 +120,7 @@ SAI2 的 **窗口 → 全屏模式**（命令 ID `0x201aa`，默认快捷键 `F1
 - **C++ 运行时与 HLE 单测（`tests/gui_p2a_tests.cpp`）：**
   - `test_sfl_host_menu_injection_and_desktop_resize`：覆盖 `WM_INITMENUPOPUP` 注入、Guest 破坏 `R8/R9` 回归、`&` 转义、二级 `Language` 子菜单句柄稳定性、`WM_COMMAND` 拦截/放行、`WinTabManager::set_logical_desktop` 实时重缩放与安全点桌面调整。
   - `test_fullscreen_windowposchanging_and_framechanged`：覆盖 `WM_WINDOWPOSCHANGING` 矩形改写、`SetWindowPos(..., 0x3f)` 驱动的 `mode 0 → 1 → 2 → 0` 循环、`SWP_FRAMECHANGED` 客户区变化触发 `WM_SIZE`，以及 `apply_sai2_sfl_virtual_style_policy` 保留 `WS_MAXIMIZE`。
-- **Profile 校验测试（`tests/test_sai2_profiles.py`）：** 校验已维护 profile 的 `sfl_other_menu_id` 及非法字段 fail-closed 行为。
+  - `test_fullscreen_stage2_enter_generation_and_profile_fallback`（`[FULLSCREEN-STAGE2-HINT]`）：覆盖只读 `WININFO+0xdc/+0xe2` 二阶全屏上升沿计数、冷启动持久化 `mode 2`、`SC_RESTORE` 复位及未匹配 profile 时的 Win32 `client.top: >0 → 0` 回退。
+- **Profile 与边界校验测试（`tests/test_sai2_profiles.py`）：** 校验已维护 profile 的 `sfl_other_menu_id` 与 `WININFO` 全屏字段、非法字段 fail-closed 行为，以及通用 Kotlin 宿主层零 SAI2 耦合守卫。
 - **Kotlin 纯策略测试：** 校验 `DisplaySafeAreaPolicy`（API 29–36 挖孔与圆角内缩）及 `HostChromeSettings` 显隐/退出真值表。
 - **真机 ARM64 回归：** 9/9 ARM64 套件全绿（`fail_mask = 0x0`，`BENCH_OK` 像素哈希 `0x3C979C9DB88FA157`），并在参考 Android 16 平板（`OPD2413`）实测通过。

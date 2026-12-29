@@ -21,7 +21,7 @@ private/sai2/sai2.exe（ユーザー提供・x64 PE32+）
 ```
 
 - 汎用 runtime：`runtime/include/`, `runtime/src/`
-- SAI2 専用 HLE、profile/LPK アダプター、ウィンドウ・入力方針、`apps/sai2/profiles/*.json`：`apps/sai2/`。runtime は `runtime/include/application_runtime.hpp` の境界を通じてアプリ層を呼びます。
+- SAI2 専用 HLE、profile/LPK アダプター、ウィンドウ／カーソル／入力方針、`apps/sai2/profiles/*.json`、および SAI2 専用 Android Kotlin ホストソース（`apps/sai2/android/kotlin/`、`apps/sai2/manifest.json` 経由で組込み）：`apps/sai2/`。runtime は `runtime/include/application_runtime.hpp`、Android シェルは `RecompTargetHostAdapter` の境界を通じてアプリ層を呼びます。
 - lifter は `tools/lifter_x64.py`、補助は `tools/reg_promote_pass.py`。旧 RA3 の `tools/analyze.cpp` / `lift_pe.cpp` は SAI2 パイプラインでは使いません。
 - CMake configure が `cmake/RecompModule.cmake` 経由で lifter を実行します。通常は事前の手動 lift は不要です。
 
@@ -49,7 +49,12 @@ private/sai2/
   init/         任意のブラシ／テクスチャ初期データ
 ```
 
-追跡されるプロファイル `apps/sai2/profiles/sai2_6b1540f5.json` は PE timestamp `0x6b1540f5`、SizeOfImage `0x00534000`、SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491` 用です。読み込み時に PE と照合されます。別ビルドはコンパイルできても runtime アドレス互換とは限りません。プロファイルを更新する前にアドレスとレイアウトを再検証してください。未知ビルドでは stylus-slot POC などの任意機能が無効になり、古いアドレスへフォールバックしません。
+`apps/sai2/profiles/` で追跡しているプロファイルは読み込み時に PE（`TimeDateStamp`、`SizeOfImage`、SHA-256）と厳密に照合されます：
+
+- **Alpha 2026-12-21（現行ベースライン）：** `apps/sai2/profiles/sai2_6b28887b.json`（timestamp `0x6b28887b`、SizeOfImage `0x00536000`、SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`）。
+- **Alpha 2026-12-06（旧ベースライン）：** `apps/sai2/profiles/sai2_6b1540f5.json`（timestamp `0x6b1540f5`、SizeOfImage `0x00534000`、SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`）。
+
+別ビルドはコンパイルできても runtime アドレス互換とは限りません。プロファイルを更新する前にアドレスとレイアウトを再検証してください。未知ビルドでは stylus-slot POC、SFL メニュー統合、セマンティック文字／ブラシカーソル判定、WININFO 全画面監視などの profile 依存機能が安全に fail closed され、古いアドレスへフォールバックしません。
 
 ## 4. Windows：標準ローカルワークフロー
 
@@ -63,7 +68,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Act
 
 Gradle キャッシュが既にある場合は `-Offline` を追加します。ツール自動検出に失敗する場合は `scripts/toolchain.local.psd1.example` を無視対象の `scripts/toolchain.local.psd1` にコピーし、Python、Android SDK/NDK、CMake、Ninja、Java/Gradle、任意の LLVM-MinGW のパスを設定します。
 
-この Action は PE バージョン／manifest を解決し、`build/apk-arm64` を NDK で構成して `RECOMP_EXTRA_PE_MODULES=sai2|<絶対パス>` を渡します。CMake が Python lifter を呼び、Ninja が `recomp_runtime_core` と `recomp_sai2` をビルドし、JNI/asset を `build/apk-jniLibs`・`build/apk-assets` に配置して Gradle `:app:assembleDebug` を実行します。出力は `android/app/build/outputs/apk/debug/app-debug.apk` です。
+この Action は PE バージョン／manifest を解決して `versionName` へ 7 桁小文字の Git コミット短縮ハッシュ（例：`2026.12.21-<7hex>`、`versionCode` は基礎 PE バージョン由来を維持）を付与し、`build/apk-arm64` を NDK で構成して `RECOMP_EXTRA_PE_MODULES=sai2|<絶対パス>` を渡します。CMake が Python lifter を呼び、Ninja が `recomp_runtime_core` と `recomp_sai2` をビルドし、JNI/asset を `build/apk-jniLibs`・`build/apk-assets` に配置して Gradle `:app:assembleDebug` を実行します。出力は `android/app/build/outputs/apk/debug/app-debug.apk` です。
 
 ## 5. Python + CMake + Gradle を直接使う（Linux/macOS/Git Bash）
 
@@ -139,7 +144,7 @@ gradle --no-daemon -p android :app:assembleDebug \
   -PprebuiltAssetsDir="$PWD/build/local-assets"
 ```
 
-出力は `android/app/build/outputs/apk/debug/app-debug.apk`。`-PpeFile` を指定し明示的な version 指定をしない場合、Gradle が PE から `versionName`/`versionCode` を求めます。macOS の NDK host ディレクトリが異なる場合は `PREBUILT` の `linux-x86_64` を `darwin-x86_64` 等の実際の値に変えます。
+出力は `android/app/build/outputs/apk/debug/app-debug.apk`。`-PpeFile` を指定し明示的な version 指定をしない場合、Gradle が PE から `versionName`/`versionCode` を求め、`-PgitCommit`／`-PbuildId`／`GITHUB_SHA`／`git rev-parse --short=7 HEAD` の順で `versionName` 末尾に `-<7hex>` を付与します（`versionCode` は PE バージョンのみから算出）。macOS の NDK host ディレクトリが異なる場合は `PREBUILT` の `linux-x86_64` を `darwin-x86_64` 等の実際の値に変えます。
 
 ### Lifter 呼出しと増分ビルド
 
@@ -186,7 +191,7 @@ adb -s <device> push build/local-runtime-arm64/p2b_wintab_tests /data/local/tmp/
 adb -s <device> shell 'cd /data/local/tmp && chmod 755 p2b_wintab_tests && LD_LIBRARY_PATH=. ./p2b_wintab_tests'
 ```
 
-テストは `p0_constraints_probe`、`eh_tests`、`gui_p2a_tests`、`p2b_wintab_tests`、`p3_multimod_saf_tests`、`p4_gfx_diag_tests`、`tier1_on_arm64`、`bench_on_fast_arm64`。`librecomp_runtime_core.so` と各 asset（p3/p4）を一緒に push します。ビルド成功だけでなく、logcat の期待 PE に対する `SAI2 Profile: ... slot=matched` と、入力・設定変更時の実機ペン／消しゴム確認を行ってください。
+9 つのテストスイートは `p0_constraints_probe`、`recomp_cli`、`eh_tests`、`gui_p2a_tests`、`p2b_wintab_tests`、`p3_multimod_saf_tests`、`p4_gfx_diag_tests`、`tier1_on_arm64`、`bench_on_fast_arm64`。`librecomp_runtime_core.so` と各 asset（p3/p4）を一緒に push します。ビルド成功だけでなく、logcat の期待 PE に対する `SAI2 Profile: matched(... text=semantic+vma slot=matched sfl=matched+fs menu=matched(...))` と、入力・カーソル・設定変更時の実機ペン／液タブ・板タブ／物理キーボード確認を行ってください。
 
 ## 9. トラブルシューティング
 

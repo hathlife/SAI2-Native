@@ -37,7 +37,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
 归属边界：
 
 - 通用 runtime 位于 `runtime/include/`、`runtime/src/`。
-- SAI2 专用 HLE、profile/LPK 适配、窗口策略与 `apps/sai2/profiles/*.json` 位于 `apps/sai2/`；runtime 通过 `runtime/include/application_runtime.hpp` 调用应用层。
+- SAI2 专用 HLE、profile/LPK 适配、窗口/光标/手势策略、`apps/sai2/profiles/*.json` 及 SAI2 专属 Android Kotlin 源码（`apps/sai2/android/kotlin/`，通过 `apps/sai2/manifest.json` 接入）位于 `apps/sai2/`；runtime 通过 `runtime/include/application_runtime.hpp` 调用应用层，Android 宿主壳通过 `RecompTargetHostAdapter` 调用应用适配层。
 - lifter 入口是 `tools/lifter_x64.py`，辅助分析是 `tools/reg_promote_pass.py`。旧 RA3 的 C++ `tools/analyze.cpp` / `lift_pe.cpp` 不参与 SAI2 流水线。
 - CMake configure 通过 `cmake/RecompModule.cmake` 调用 lifter；正常构建无需预先手工运行 lifter。
 
@@ -70,7 +70,12 @@ private/sai2/
   init/             可选 SAI 笔刷/纹理预设
 ```
 
-受版本控制的 profile `apps/sai2/profiles/sai2_6b1540f5.json` 对应 PE timestamp `0x6b1540f5` / SizeOfImage `0x00534000` / SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`，加载时会与 PE 校验。其它 SAI2 构建可以尝试编译，但不保证 runtime 地址兼容；更新 profile 必须先重新验证地址与布局字段。未知构建会让 stylus-slot POC 等可选功能显示不可用，而不是回退到旧地址。
+`apps/sai2/profiles/` 下受版本控制的 profile 会在加载时与 PE（`TimeDateStamp`、`SizeOfImage` 与 SHA-256）严格校验：
+
+- **Alpha 2026-12-21（当前主力基线）：** `apps/sai2/profiles/sai2_6b28887b.json`（timestamp `0x6b28887b` / SizeOfImage `0x00536000` / SHA-256 `41cbbaa6bc0bbf593031ae5cd1787d520a58e52ae6989de4100bd111dc027109`）。
+- **Alpha 2026-12-06（上一版基线）：** `apps/sai2/profiles/sai2_6b1540f5.json`（timestamp `0x6b1540f5` / SizeOfImage `0x00534000` / SHA-256 `d99005f5c28366b6576eecf2deee714e420a8df54a7e8fd0ef8102d2bb46c491`）。
+
+其它 SAI2 构建可以尝试编译，但不保证 runtime 地址兼容；更新 profile 必须先重新验证地址与布局字段。未知构建会对 profile 门控功能（手写笔工具槽 POC、SFL 菜单注入、语义文字/笔刷光标工具探测及 WININFO 全屏状态追踪）安全 fail closed，而不是回退到旧地址。
 
 ## 4. Windows：标准本地流程
 
@@ -86,7 +91,7 @@ Gradle 依赖已有缓存时可给构建命令加 `-Offline`。若工具自动�
 
 `-Action build-debug-apk` 的步骤：
 
-1. `tools/pe_version.py` 解析 PE ProductVersion 与应用 manifest。
+1. `tools/pe_version.py` 解析 PE ProductVersion 与应用 manifest，并自动为 `versionName` 追加 7 位小写 Git 短哈希后缀（如 `2026.12.21-<7hex>`，`versionCode` 仍仅基于基础 PE 版本推导）。
 2. CMake 以 NDK toolchain、`RECOMP_EXTRA_PE_MODULES=sai2|<绝对PE路径>` 配置 `build/apk-arm64`。
 3. `RecompModule` 调 Python lifter，然后 Ninja 编译 `recomp_runtime_core` 与 `recomp_sai2`。
 4. 将 `librecomp_runtime_core.so`、`librecomp_sai2.so`、NDK `libc++_shared.so` 放到 `build/apk-jniLibs/arm64-v8a/`；将 PE、可选 INI/`init/`、`apps/sai2/profiles/` 放到 `build/apk-assets/sai2/`。
@@ -176,7 +181,7 @@ gradle --no-daemon -p android :app:assembleDebug \
   -PprebuiltAssetsDir="$PWD/build/local-assets"
 ```
 
-结果：`android/app/build/outputs/apk/debug/app-debug.apk`。传入 `-PpeFile` 且没有显式覆盖版本属性时，Gradle 会从 PE 推导 `versionName`/`versionCode`。macOS 上若 NDK 使用其它 host 目录，把 `PREBUILT` 中的 `linux-x86_64` 换成实际目录（常见为 `darwin-x86_64`）。
+结果：`android/app/build/outputs/apk/debug/app-debug.apk`。传入 `-PpeFile` 且没有显式覆盖版本属性时，Gradle 会从 PE 推导 `versionName`/`versionCode`，并按 `-PgitCommit` / `-PbuildId` / `GITHUB_SHA` / `git rev-parse --short=7 HEAD` 顺序向 `versionName` 追加 `-<7hex>` 后缀（`versionCode` 保持纯 PE 版本推导）。macOS 上若 NDK 使用其它 host 目录，把 `PREBUILT` 中的 `linux-x86_64` 换成实际目录（常见为 `darwin-x86_64`）。
 
 ### Lifter 调用与增量行为
 
@@ -232,9 +237,9 @@ adb -s <device> push build/local-runtime-arm64/p2b_wintab_tests /data/local/tmp/
 adb -s <device> shell 'cd /data/local/tmp && chmod 755 p2b_wintab_tests && LD_LIBRARY_PATH=. ./p2b_wintab_tests'
 ```
 
-仓库使用的测试包括 `p0_constraints_probe`、`eh_tests`、`gui_p2a_tests`、`p2b_wintab_tests`、`p3_multimod_saf_tests`、`p4_gfx_diag_tests`、`tier1_on_arm64`、`bench_on_fast_arm64`；需同时推送 `librecomp_runtime_core.so` 与相应测试资源。`p4_gfx_diag_tests` 需要 `p4_assets`、`p4_work`；`p3_multimod_saf_tests` 需要 `p3_assets`。
+仓库使用的 9 个 ARM64 回归套件包括 `p0_constraints_probe`、`recomp_cli`、`eh_tests`、`gui_p2a_tests`、`p2b_wintab_tests`、`p3_multimod_saf_tests`、`p4_gfx_diag_tests`、`tier1_on_arm64`、`bench_on_fast_arm64`；需同时推送 `librecomp_runtime_core.so` 与相应测试资源。`p4_gfx_diag_tests` 需要 `p4_assets`、`p4_work`；`p3_multimod_saf_tests` 需要 `p3_assets`。
 
-构建成功不等于设备验证通过。请检查 logcat 中是否符合预期 PE 的 `SAI2 Profile: ... slot=matched`，并对触及输入/设置的改动保留真实手写笔/橡皮擦人工验证。
+构建成功不等于设备验证通过。请检查 logcat 中是否符合预期 PE 的 `SAI2 Profile: matched(... text=semantic+vma slot=matched sfl=matched+fs menu=matched(...))`，并对触及输入/光标/设置的改动保留真实手写笔、数位板与物理键盘人工验证。
 
 ## 9. 排错与可复现规则
 

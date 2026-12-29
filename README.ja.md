@@ -66,8 +66,8 @@ Profile は対象 manifest に記録した PE の `TimeDateStamp`、`SizeOfImage
 |---|---|
 | x64 lifter と ARM64 ビルド | `tools/lifter_x64.py` が C++ チャンク、dispatch テーブル、manifest、unwind メタデータを生成し、CMake/NDK が `librecomp_sai2.so` と `librecomp_runtime_core.so` をビルド。現在の Alpha では 10,662 関数、78 チャンク、未対応命令 0。 |
 | Android アプリ | 独自 Kotlin/JNI Activity（`jp.systemax.painttool.sai2`）が SurfaceView 上で SAI ウィンドウをホスト。debug APK は開発端末にインストールして起動確認済み。単一端末の開発ベースラインであり互換性マトリックスではありません。 |
-| Win32/プラットフォーム runtime | clean-room C++ runtime が Win32/GDI/User32/IME/WinTab/SAF HLE、持続的 low-39-bit guest memory、profile バインド SAI2 ポリシーを提供。継承 RA3 runtime と GPU コードは残っていますが SAI2 の主経路ではありません。 |
-| 入力と UI シェル | ペン/タッチ経路、WinTab 筆圧経路、画面上 IME bridge、スタイラスボタン設定、実験的代替工具スロット POC は開発・端末検証中です。 |
+| Win32/プラットフォーム runtime | clean-room C++ runtime が Win32/GDI/User32/IME/WinTab/SAF/Shell HLE（FileViewer 改名／削除とネイティブ削除確認、PE `RT_CURSOR` デコードを含む）、持続的 low-39-bit guest memory、profile バインド SAI2 ポリシーを提供。継承 RA3 runtime と GPU コードは残っていますが SAI2 の主経路ではありません。 |
+| 入力と UI シェル | ターゲット中立の Kotlin/JNI シェル（`RecompTargetHostAdapter`）と `apps/sai2/android/kotlin/` へ分離された SAI2 アダプタ。ペン／タッチ経路、WinTab 筆圧経路、物理キーボード Pre-IME ショートカット通過＋画面上 IME bridge、外付け USB ペンタブ向けキャンバス専用 `PointerIcon` ツールカーソル、スタイラスボタン設定、実験的代替工具スロット POC を実機検証中です。 |
 | ビルド時アセット | PE フィンガープリント、SFL タイトルバー機能、profile、LPK 再バインド、ICO→Android launcher icon 生成はビルド入力です。LPK/ICO 素材はプライベートでコミットしません。 |
 | CI | Android workflow はベンダーバイナリ不要の ARM64 runtime/tests を先にコンパイルし、固定された公式 SYSTEMAX Alpha ZIP（ZIP と PE の SHA-256 照合）を取得して lifter を実行し debug APK artifact を作成します。LPK とアイコンは任意のプライベート入力です。 |
 
@@ -116,11 +116,12 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 現在のシェルは SAI2 とスタイラス・タッチ入力を使う Android タブレット/スマートフォン向けです：
 
 - **スタイラスと筆圧：** guest WinTab/WM_POINTER bridge 経由。実際の筆圧とペン動作は端末依存で、まだ実機検証中です。
+- **外付け USB ペンタブ向け専用ツールカーソル：** キャンバス上では Android ハードウェア `PointerIcon` を通じて SAI2 の PE `.rsrc` ツールカーソル（選択枠・投げ縄・自動選択・移動・文字・ズーム・手のひら・スポイト・バケツ・グラデーション等）を表示し、ブラシ円ツールは非表示（`TYPE_NULL`、SAI2 自前のブラシ円描画を維持）にします。ツールバー／パネルは Android 標準ポインタ、内蔵アクティブペンは従来挙動を維持します。
 - **タッチジェスチャー：** HUD/runtime にキャンバスジェスチャー認識とタッチ経路があります。端末固有の結果は issue に明記してください。
-- **画面上 IME：** テキスト入力を guest IME/text 状態へ橋渡しし、HUD に Android キーボードを表示/非表示するボタンがあります。
+- **画面上 IME と物理キーボードショートカット：** ウィンドウ単位の IMM32 追跡とセマンティック PE ツール表による文字ツール判定でテキスト入力を橋渡しし、外付け Bluetooth/USB キーボードのショートカットは `dispatchKeyEventPreIme` で IME を通過させます（キュー同期キー状態および物理キーボード接続時のソフトキーボード自動抑止に対応）。HUD の入力方式ボタンからも手動切替できます。
 - **スタイラスボタン設定：** HUD で主ボタン、副ボタン、物理消しゴム端の動作を設定できます。
 - **代替工具スロット POC：** そのダイアログの checkbox が SAI の主工具スロットを一時的に `Eraser` に変更します。メモリ内のみで、無効化/終了で保存済み値に戻ります。対応 SAI profile が必要で、検証済みビルドだけが対象です。一般的な再マップ機能を約束するものではありません。
-- **HUD ボタンとワークスペース全画面：** 言語切替/再起動、IME、スタイラス設定、ライブ診断、既存の証明書置換研究経路を提供します。profile 一致ビルドではホスト項目を SAI2 の SFL **その他** メニューへ統合し、Kotlin 上下バーを非表示にできます（四隅カットアウト／角丸セーフエリア、ランチャーへの正常終了、ネイティブ `ウィンドウ → 全画面モード` `0/1/2`、戻るキー脱出に対応）。詳細は [ワークスペース上部バー統合・角丸セーフエリア・ネイティブ全画面モード設計](docs/sai2-workspace-hud-fullscreen.ja.md) を参照してください。
+- **HUD ボタンとワークスペース全画面：** 言語切替/再起動、IME、スタイラス設定、ライブ診断、既存の証明書置換研究経路を提供します。profile 一致ビルドではホスト項目を SAI2 の SFL **その他** メニューへ統合し、Kotlin 上下バーを非表示にできます（四隅カットアウト／角丸セーフエリア、ランチャーへの正常終了、ネイティブ `ウィンドウ → 全画面モード` `0/1/2`、第 2 段階遷移時の終了ヒント Toast、戻るキー脱出に対応）。詳細は [ワークスペース上部バー統合・角丸セーフエリア・ネイティブ全画面モード設計](docs/sai2-workspace-hud-fullscreen.ja.md) を参照してください。
 
 別の SAI Android プロジェクトの未記載ジェスチャーやショートカットを前提にしないでください。シェルと guest は異なる入力経路を使い、未確認の組み合わせは実験的です。
 
@@ -179,11 +180,11 @@ android/app/build/outputs/apk/debug/app-debug.apk
 | パス | 目的 |
 |---|---|
 | `runtime/include/`、`runtime/src/` | 汎用 C++ runtime：loader、JNI bridge、Win32/GDI/IME/WinTab HLE、メモリ/スレッド、入力経路 |
-| `apps/sai2/` | SAI2 manifest、override、ウィンドウ方針、PE フィンガープリント profile、アプリ固有ソース |
+| `apps/sai2/` | SAI2 manifest、override、SFL／ウィンドウ／カーソル／ジェスチャ方針、PE フィンガープリント profile、および SAI2 専用 Kotlin ホストアダプタ（`apps/sai2/android/kotlin/`） |
 | `apps/7za_cli/`、`apps/sqlite3_cli/` | loader/runtime の `cli_only` 検証キャリア。Android GUI/APK ターゲットではありません |
 | `tools/` | Python x64 lifter/PE メタデータ、LPK 抽出/再バインド、任意の Wine PE ビルド補助 |
 | `cmake/` | RecompModule 統合、生成ソースビルド、SDK strip 補助 |
-| `android/`、manifest 経由の `apps/sai2/res` | Kotlin/JNI シェル、Gradle プロジェクト、リソース、ビルド時 launcher icon 生成 |
+| `android/`、manifest 経由の `apps/sai2/{res,android/kotlin}` | ターゲット中立の Kotlin/JNI シェル（`RecompTargetHostAdapter`）、Gradle プロジェクト、リソース、ビルド時 launcher icon 生成 |
 | `scripts/` | Windows `p0-workflow.ps1`、toolchain 検出、ローカル設定例 |
 | `tests/` | ホスト/端末独立の検証、ARM64 実機回帰スイート |
 | `docs/` | アーキテクチャ対応、ADR、SBOM、4言語手順書、アセット経路の文書 |
