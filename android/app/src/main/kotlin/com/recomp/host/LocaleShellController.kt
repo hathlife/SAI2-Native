@@ -12,10 +12,14 @@ import java.util.Locale
  *  1. Engine-synced `hudContext` built via `createConfigurationContext` so all host HUD/shell
  *     strings reflect the active locale without mutating Activity's window-bound context.
  *  2. Controlled restart state machine (`IDLE -> CLOSING_GUEST -> FLUSHING_SAF -> RESTARTING`)
- *     because SAI 2 caches `.rdata` UI text pointers and `HFONT` handles at boot and requires a
- *     graceful `WM_CLOSE` -> unsaved-canvas prompt -> `ExitProcess` + SAF flush before restarting.
+ *     because recompiled Win32 desktop targets cache `.rdata` UI text pointers and `HFONT` handles
+ *     at boot and require a graceful `WM_CLOSE` -> `ExitProcess` + SAF flush before restarting.
  */
-class LocaleShellController(private val activity: Activity) {
+class LocaleShellController(
+    private val activity: Activity,
+    private val packagedLocalesProvider: () -> Set<LocaleChoice> = { ALL_SUPPORTED_LOCALES },
+    private val missingTranslationFallback: (LocaleChoice) -> LocaleChoice = { it },
+) {
 
     enum class LocaleChoice(val tag: String) {
         SYSTEM("system"),
@@ -46,6 +50,13 @@ class LocaleShellController(private val activity: Activity) {
     companion object {
         private const val PREFS_NAME = "recomp_shell_prefs"
         private const val KEY_LOCALE = "ui_locale"
+
+        val ALL_SUPPORTED_LOCALES: Set<LocaleChoice> = setOf(
+            LocaleChoice.EN,
+            LocaleChoice.JA,
+            LocaleChoice.ZH_CN,
+            LocaleChoice.ZH_TW,
+        )
     }
 
     var lifecycleHook: GuestLifecycleHook? = null
@@ -63,21 +74,12 @@ class LocaleShellController(private val activity: Activity) {
         }
 
     /**
-     * The host must not advertise a locale that the bundled LPK set cannot
-     * provide: the guest only has native en/ja tables and deliberately skips
-     * missing or SHA-mismatched SLPK files. Without this guard a zh-CN HUD
-     * would run beside English/Japanese SAI menus.
+     * The host must not advertise a locale that the target application's
+     * bundled translation set cannot provide, preventing a mismatched HUD
+     * locale beside untranslated guest menus.
      */
     private val packagedTranslationLocales: Set<LocaleChoice> by lazy {
-        val locales = mutableSetOf(LocaleChoice.EN, LocaleChoice.JA)
-        val assetNames = try {
-            activity.assets.list("sai2/i18n")?.toSet().orEmpty()
-        } catch (_: Exception) {
-            emptySet()
-        }
-        if ("sai2_zh_cn.lpk" in assetNames) locales += LocaleChoice.ZH_CN
-        if ("sai2_zh_tw.lpk" in assetNames) locales += LocaleChoice.ZH_TW
-        locales
+        packagedLocalesProvider()
     }
 
     /** Packaged locales exposed to UI selectors (toolbar cycler & injected menu). */
@@ -115,11 +117,9 @@ class LocaleShellController(private val activity: Activity) {
                 else -> LocaleChoice.EN
             }
         }
-        // Official Alpha builds ship native Japanese; use that coherent
-        // fallback until a fingerprint-matched Chinese LPK is bundled.
-        if (requested in setOf(LocaleChoice.ZH_CN, LocaleChoice.ZH_TW) &&
-            requested !in packagedTranslationLocales
-        ) return LocaleChoice.JA
+        if (requested !in packagedTranslationLocales) {
+            return missingTranslationFallback(requested)
+        }
         return requested
     }
 

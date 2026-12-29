@@ -111,6 +111,65 @@ class SflProfileTests(unittest.TestCase):
                 with self.subTest(line=line.strip()):
                     self.assertEqual(prev, "@JvmStatic")
 
+    def test_android_kotlin_host_layer_has_no_sai2_coupling(self) -> None:
+        host_dir = REPO / "android" / "app" / "src" / "main" / "kotlin" / "com" / "recomp" / "host"
+        sai2_kotlin_dir = REPO / "apps" / "sai2" / "android" / "kotlin" / "com" / "recomp" / "host" / "sai2"
+        manifest = json.loads((REPO / "apps" / "sai2" / "manifest.json").read_text(encoding="utf8"))
+
+        self.assertEqual(manifest["android"]["kotlinSrcDir"], "android/kotlin")
+        self.assertEqual(
+            manifest["android"]["hostAdapterClass"],
+            "com.recomp.host.sai2.Sai2TargetHostAdapter",
+        )
+        self.assertFalse(
+            (host_dir / "StylusSlotOverrideSettings.kt").exists(),
+            "StylusSlotOverrideSettings.kt must live under apps/sai2/android/kotlin/",
+        )
+        for expected_file in (
+            "Sai2TargetHostAdapter.kt",
+            "Sai2CertificateManager.kt",
+            "Sai2StylusSlotOverrideUi.kt",
+            "StylusSlotOverrideSettings.kt",
+        ):
+            self.assertTrue(
+                (sai2_kotlin_dir / expected_file).is_file(),
+                f"Missing isolated SAI2 Kotlin file: {expected_file}",
+            )
+
+        forbidden_tokens = (
+            "sai2.exe",
+            "librecomp_sai2.so",
+            "PaintTool SAI",
+            ".slc",
+            "StylusSlotOverride",
+            "sai2/i18n",
+            "sai2_zh_cn.lpk",
+            "sai2_zh_tw.lpk",
+            "nativeLoadRealSai2",
+            "nativeLaunchRealSai2Entry",
+            "nativeGetSai2LifecycleState",
+            "nativeIsSai2TextToolActive",
+            "nativeSetStylusSlotOverride",
+            "nativeGetStylusSlotOverrideState",
+            "com.recomp.host.sai2",
+            "Sai2TargetHostAdapter",
+            "ACTION_CERTIFICATE",
+            "ACTION_RESTART_SAI2",
+            "REQ_IMPORT_CERTIFICATE",
+        )
+        generic_host_files = (
+            "RecompGameActivity.kt",
+            "RecompTargetHostAdapter.kt",
+            "SafDialogBridge.kt",
+            "LocaleShellController.kt",
+            "HostChromeSettings.kt",
+        )
+        for filename in generic_host_files:
+            content = (host_dir / filename).read_text(encoding="utf8")
+            for token in forbidden_tokens:
+                with self.subTest(file=filename, token=token):
+                    self.assertNotIn(token, content)
+
 
 if __name__ == "__main__":
     unittest.main()

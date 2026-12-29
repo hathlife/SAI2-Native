@@ -33,7 +33,6 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -46,7 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * WP2.5 / P4 End-to-End Interactive Route-B desktop host Activity shell (`jp.systemax.painttool.sai2`).
+ * WP2.5 / P4 End-to-End Interactive Route-B Win32 desktop host Activity shell.
  *
  * Key desktop behaviors wired directly to `librecomp_runtime_core.so`:
  *  1. Event-driven `ANativeWindow` presentation from low-39-bit GDI top-down DIB (0% idle CPU spin).
@@ -55,13 +54,60 @@ import java.util.concurrent.atomic.AtomicLong
  *  4. Mouse right-click / stylus secondary button suppression against Android `KEYCODE_BACK`.
  *  5. Batched historical `MotionEvent` forwarding -> native `StylusInputRouter` + WinTab 1.4 SPSC ring.
  *  6. Live `hudContext` (`createConfigurationContext`) localized toolbar (`en`/`ja`/`zh-cn`/`zh-tw`)
- *     + real SAF Open/Save `.sai2` round-trip + live on-device hardware diagnostics dialog.
+ *     + real SAF Open/Save round-trip + live on-device hardware diagnostics dialog.
+ *
+ * Target-application specifics (sandbox layout, PE load/boot, licensing, menu
+ * extensions, and app-specific workspace heuristics) are isolated behind
+ * `RecompTargetHostAdapter` under `apps/<targetApp>/android/kotlin/`.
  */
 open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
-    companion object {
-        private const val TAG = "SAI2Native"
-    }
+    private val targetAdapter: RecompTargetHostAdapter = RecompTargetHostAdapters.create()
+
+    private val logTag: String
+        get() = targetAdapter.logTag
+
+    private val targetHostContext: RecompTargetHostAdapter.HostContext =
+        object : RecompTargetHostAdapter.HostContext {
+            override val activity: Activity
+                get() = this@RecompGameActivity
+            override val hudContext: Context
+                get() = this@RecompGameActivity.hudContext
+            override val safDialogBridge: SafDialogBridge
+                get() = this@RecompGameActivity.safDialogBridge
+            override val targetInstallDir: File
+                get() = this@RecompGameActivity.targetInstallDir
+            override val isLifecycleStopping: Boolean
+                get() = lifecycleStopping
+            override val isTargetBooted: Boolean
+                get() = targetBooted
+            override val isMachineIdentityReady: Boolean
+                get() = machineIdentityReady
+            override val isTopToolbarVisible: Boolean
+                get() = topToolbarView?.visibility == View.VISIBLE
+
+            override fun dp(v: Int): Int = this@RecompGameActivity.dp(v)
+
+            override fun makeHudButton(label: String, bgHex: String, onClick: () -> Unit): Button =
+                this@RecompGameActivity.makeHudButton(label, bgHex, onClick)
+
+            override fun requestPresentFrame() = this@RecompGameActivity.requestPresentFrame()
+
+            override fun refreshStatusStrip() = this@RecompGameActivity.refreshStatusStrip()
+
+            override fun syncNativeHostMenu() = this@RecompGameActivity.syncNativeHostMenu()
+
+            override fun applyChromeAndSafeAreaInsets() =
+                this@RecompGameActivity.applyChromeAndSafeAreaInsets()
+
+            override fun triggerTargetBoot() = this@RecompGameActivity.triggerTargetBoot()
+
+            override fun relaunchInFreshProcess(message: String) =
+                this@RecompGameActivity.relaunchInFreshProcess(message)
+
+            override fun requestAutoShowSoftKeyboard(reason: String) =
+                this@RecompGameActivity.requestAutoShowSoftKeyboard(reason)
+        }
 
     lateinit var safDialogBridge: SafDialogBridge
         private set
@@ -102,7 +148,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     @Volatile
     private var renderSurface: Surface? = null
     private val renderThread = android.os.HandlerThread(
-        "sai2-render-present",
+        "recomp-render-present",
         android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY,
     ).apply { start() }
     private val renderHandler = android.os.Handler(renderThread.looper)
@@ -113,14 +159,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var lastSoftKeyboardRequestGeneration: Long = 0L
     private var lastCaretAnchorGeneration: Long = 0L
     private var lastImeCancelGeneration: Long = 0L
-    private var lastFullscreenStage2EnterGeneration: Long = 0L
-    private var fullscreenHintToast: Toast? = null
     private var lastImeHostDiagnostics: String = ""
     private var lastImeVisible: Boolean = false
     private val caretAnchorPx = FloatArray(3)
     private val preImeBypassedKeyCodes = HashSet<Int>()
-    private var textToolGestureStarted: Boolean = false
-    private var pendingTextCanvasRequest: Boolean = false
     private var stylusPointerHidden: Boolean = false
     private var stylusStrokeOnCanvas: Boolean = false
     private class DeferredPointerEvent {
@@ -155,7 +197,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private val deferredPointerEvents = ArrayDeque<DeferredPointerEvent>()
     private val deferredPointerPool = ArrayDeque<DeferredPointerEvent>()
     private val deferredPointerThread = android.os.HandlerThread(
-        "sai2-stylus-input",
+        "recomp-stylus-input",
         android.os.Process.THREAD_PRIORITY_DEFAULT,
     ).apply { start() }
     private val deferredPointerHandler = android.os.Handler(deferredPointerThread.looper)
@@ -267,13 +309,10 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         pointerStatusRefreshLastUptime = android.os.SystemClock.uptimeMillis()
         refreshStatusStrip()
     }
-    private var sai2LoadedSummary: String = ""
-    private var sai2Booted: Boolean = false
+    private var targetBooted: Boolean = false
     @Volatile
     private var machineIdentityReady: Boolean = false
-    private var bootSai2Btn: Button? = null
-    private var certificateButton: Button? = null
-    private lateinit var sai2InstallDir: File
+    private lateinit var targetInstallDir: File
     private val pendingHostDialogRequestId = AtomicLong(0L)
     private val pendingDeleteConfirmRequestId = AtomicLong(0L)
 
@@ -291,7 +330,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         if (!valid) {
             // Never log the identifier itself, and never fall back to build
             // fingerprint props (a security patch would change the System ID).
-            Log.e(TAG, "Machine identity v2: ANDROID_ID missing or not 16 hex digits")
+            Log.e(logTag, "Machine identity v2: ANDROID_ID missing or not 16 hex digits")
             return null
         }
         return raw!!.lowercase(java.util.Locale.ROOT)
@@ -321,7 +360,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         useInjectedMenuMode = HostChromeSettings.load(this).useInjectedMenuMode
-        safDialogBridge = SafDialogBridge(this)
+        safDialogBridge = SafDialogBridge(this).apply {
+            externalDialogBusyCheck = { targetAdapter.isTargetDialogBusy() }
+        }
         RecompNativeBridge.safFlushHandler = { uri, bytes ->
             safDialogBridge.writeBytesToUri(uri, bytes)
         }
@@ -359,20 +400,37 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }
-        localeController = LocaleShellController(this)
+        localeController = LocaleShellController(
+            activity = this,
+            packagedLocalesProvider = { targetAdapter.packagedTranslationLocales(this) },
+            missingTranslationFallback = { targetAdapter.fallbackLocaleForUnpackaged(it) },
+        )
         hudContext = localeController.createHudContext()
 
         val effLocale = localeController.resolveEffectiveLocale().tag
-        val sandboxRoot = File(filesDir, "sandbox_c").apply { mkdirs() }.absolutePath
+        val sandboxRootFile = File(filesDir, "sandbox_c").apply { mkdirs() }
+        val sandboxRoot = sandboxRootFile.absolutePath
         val safRoot = File(filesDir, "saf_shadow").apply { mkdirs() }.absolutePath
-        ensureWindowsSandboxDirs(File(sandboxRoot))
-        sai2InstallDir = File(sandboxRoot, "Program Files/PaintTool SAI Ver.2").apply { mkdirs() }
-        extractBundledAssetsIfPresent("sai2", sai2InstallDir)
+        ensureWindowsSandboxDirs(sandboxRootFile)
+        val installSubdir = targetAdapter.installSubdirectory
+        targetInstallDir = if (!installSubdir.isNullOrEmpty()) {
+            File(sandboxRootFile, installSubdir).apply { mkdirs() }
+        } else {
+            sandboxRootFile
+        }
+        val bundledRoot = targetAdapter.bundledAssetRoot
+        if (!bundledRoot.isNullOrEmpty()) {
+            extractBundledAssetsIfPresent(bundledRoot, targetInstallDir)
+        }
 
-        val machineSeed = if (RecompNativeBridge.loaded) readMachineIdentityAndroidId() else null
+        val machineSeed = if (RecompNativeBridge.loaded) {
+            readMachineIdentityAndroidId() ?: if (targetAdapter.requiresMachineIdentity) null else ""
+        } else {
+            null
+        }
         if (RecompNativeBridge.loaded && machineSeed != null) {
             val initSummary = RecompNativeBridge.nativeInitRuntime(sandboxRoot, safRoot, effLocale, machineSeed)
-            Log.i(TAG, "Init: $initSummary")
+            Log.i(logTag, "Init: $initSummary")
             machineIdentityReady = initSummary.startsWith("runtime=ok")
             if (machineIdentityReady) {
                 val stylusMapping = StylusMappingSettings.load(this)
@@ -384,37 +442,25 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                         stylusMapping.secondaryChord,
                     )
                 ) {
-                    Log.w(TAG, "Could not install saved stylus mapping")
+                    Log.w(logTag, "Could not install saved stylus mapping")
                 }
-                val slotOverride = StylusSlotOverrideSettings.load(this)
-                RecompNativeBridge.nativeSetStylusSlotOverride(
-                    slotOverride.enabled,
-                    slotOverride.backup,
-                )
+                targetAdapter.onRuntimeInitialized(targetHostContext)
                 configureDisplayColorProfile()
-                val sai2Pe = File(sai2InstallDir, "sai2.exe")
-                if (sai2Pe.isFile) {
-                    // Use bare soname so Android linker64 resolves librecomp_sai2.so directly from APK
-                    // even when extractNativeLibs=false (default on AGP/API 29+).
-                    sai2LoadedSummary = RecompNativeBridge.nativeLoadRealSai2(sai2Pe.absolutePath, "librecomp_sai2.so")
-                    Log.i(TAG, "Real SAI2 Load: $sai2LoadedSummary")
-                    hostMenuSupported = RecompNativeBridge.nativeIsHostMenuSupported()
-                    startupPending = sai2LoadedSummary.startsWith("sai2=LOADED") ||
-                        sai2LoadedSummary.startsWith("sai2=ALREADY_LOADED")
+                val loadResult = targetAdapter.loadTargetBinary(targetInstallDir)
+                if (loadResult != null) {
+                    hostMenuSupported = loadResult.hostMenuSupported
+                    startupPending = loadResult.startupPending
                     lastSoftKeyboardRequestGeneration =
                         RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
                     lastImeCancelGeneration =
                         RecompNativeBridge.nativeGetImeCancelGeneration()
-                    lastFullscreenStage2EnterGeneration =
-                        RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()
-                } else {
-                    Log.i(TAG, "Real SAI2 bundle not present (pe=false); interactive canvas ready")
+                    targetAdapter.syncInitialGenerations()
                 }
             } else {
-                Log.e(TAG, "Machine identity v2 setup failed; SAI2 load skipped to avoid an unstable System ID")
+                Log.e(logTag, "Machine identity v2 setup failed; target load skipped to avoid an unstable System ID")
             }
         } else if (RecompNativeBridge.loaded) {
-            Log.e(TAG, "Machine identity v2 unavailable; SAI2 load skipped")
+            Log.e(logTag, "Machine identity v2 unavailable; target load skipped")
         }
 
         localeController.lifecycleHook = object : LocaleShellController.GuestLifecycleHook {
@@ -430,10 +476,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 if (RecompNativeBridge.loaded) {
                     RecompNativeBridge.nativeSetLocale(localeController.resolveEffectiveLocale(nextChoice).tag)
                 }
-                if (sai2Booted) {
-                    relaunchSai2InFreshProcess(
-                        hudContext.getString(R.string.recomp_hud_restart_sai2),
-                    )
+                if (targetBooted) {
+                    relaunchInFreshProcess(targetAdapter.restartStatusLabel(hudContext))
                 } else {
                     recreate()
                 }
@@ -449,7 +493,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             override fun onCheckIsTextEditor(): Boolean = true
 
             override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
-                if (sai2Booted && RecompNativeBridge.loaded &&
+                if (targetBooted && RecompNativeBridge.loaded &&
                     (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
                 ) {
                     if (event.action == KeyEvent.ACTION_UP &&
@@ -599,13 +643,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         sv.requestFocus()
         refreshStatusStrip()
 
-        updateBootSai2Button()
+        targetAdapter.updateToolbarButtons(targetHostContext)
         scheduleBootTelemetryPoll()
         scheduleImeUiPoll()
-        // The recompiled SAI2 desktop is the application's only canvas. Enter
-        // it immediately after the presentation surface has been attached;
-        // no intent extra is required to reach the real application.
-        root.postDelayed({ triggerRealSai2Boot() }, 100L)
+        // Enter the recompiled desktop target immediately after the presentation
+        // surface has been attached; no intent extra is required.
+        root.postDelayed({ triggerTargetBoot() }, 100L)
     }
 
     private fun currentDisplay(): android.view.Display? =
@@ -637,7 +680,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun releaseHeldHardwareKeys() {
         preImeBypassedKeyCodes.clear()
-        if (sai2Booted && RecompNativeBridge.loaded) {
+        if (targetBooted && RecompNativeBridge.loaded) {
             if (RecompNativeBridge.nativeReleaseAllHardwareKeys()) {
                 requestPresentFrame()
             }
@@ -691,14 +734,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun ensureWindowsSandboxDirs(cRoot: File) {
-        listOf(
-            "Program Files/PaintTool SAI Ver.2",
-            "Users/sai2/Documents",
-            "Users/sai2/AppData/Roaming",
-            "Users/sai2/AppData/Local",
-            "Temp",
-            "Windows/System32/spool/drivers/color",
-        ).forEach { File(cRoot, it).mkdirs() }
+        targetAdapter.sandboxSubdirectories().forEach { File(cRoot, it).mkdirs() }
     }
 
     /**
@@ -745,7 +781,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             transfer = rgb.transferParameters
         }
         if (transfer == null) {
-            Log.w(TAG, "Display color profile: no ICC parametric transfer parameters available")
+            Log.w(logTag, "Display color profile: no ICC parametric transfer parameters available")
             return
         }
         val params = doubleArrayOf(transfer.g, transfer.a, transfer.b, transfer.c, transfer.d, transfer.e, transfer.f)
@@ -756,7 +792,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             params,
         )
         if (installed.isEmpty() && useWide) {
-            Log.w(TAG, "Display color profile: P3 install failed, falling back to sRGB")
+            Log.w(logTag, "Display color profile: P3 install failed, falling back to sRGB")
             useWide = false
             rgb = ColorSpace.get(ColorSpace.Named.SRGB) as ColorSpace.Rgb
             transfer = rgb.transferParameters ?: return
@@ -775,7 +811,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         Log.i(
-            TAG,
+            logTag,
             "Display color profile: requestedWide=$requestedWide detectedWide=$detectedWide " +
                 "activeWide=$useWide space=${rgb.name} windowColorMode=${window.colorMode} path=$installed",
         )
@@ -800,103 +836,67 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 extractBundledAssetsIfPresent(childAsset, File(destDir, name))
             } else {
                 val outFile = File(destDir, name)
-                // Profiles, locale packages and the bundled target PE are
-                // read-only build inputs. Refresh them on every launch so a
-                // corrected profile/LPK or a new bundled Alpha build actually
-                // updates an existing sandbox;
-                // user-editable init assets keep the create-if-missing policy.
-                val refreshBundledInput =
-                    childAsset.contains("/profiles/") ||
-                    childAsset.contains("/i18n/") ||
-                    name.endsWith(".exe", ignoreCase = true)
+                val refreshBundledInput = targetAdapter.shouldRefreshBundledAsset(childAsset, name)
                 if (!outFile.isFile || outFile.length() == 0L || refreshBundledInput) {
                     try {
                         assets.open(childAsset).use { inp ->
                             outFile.outputStream().use { out -> inp.copyTo(out) }
                         }
                     } catch (e: Exception) {
-                        Log.w(TAG, "Skip asset $childAsset: ${e.message}")
+                        Log.w(logTag, "Skip asset $childAsset: ${e.message}")
                     }
                 }
             }
         }
     }
 
-    private fun triggerRealSai2Boot() {
+    private fun triggerTargetBoot() {
         if (!RecompNativeBridge.loaded || !machineIdentityReady) {
             startupPending = false
             applyChromeAndSafeAreaInsets()
             return
         }
-        val crashLog = File(filesDir, "sai2_boot_crash.log").absolutePath
-        val res = RecompNativeBridge.nativeLaunchRealSai2Entry(crashLog)
-        Log.i(TAG, "Real SAI2 Boot: $res")
-        if (res == "sai2=NOT_LOADED") {
+        val result = targetAdapter.launchTargetEntry(filesDir)
+        if (result == null) {
             startupPending = false
             applyChromeAndSafeAreaInsets()
             return
         }
-        if (res.startsWith("sai2=EXITED") || res.startsWith("sai2=RETURNED") ||
-            res.startsWith("sai2=UNCAUGHT") || res.startsWith("sai2=STD_EX") || res.startsWith("sai2=UNKNOWN")
-        ) {
-            // PE .data/.bss globals are single-shot per process; restart into a clean process and auto-boot!
-            relaunchSai2InFreshProcess("Restarting SAI2 ($res)...")
+        if (result.requiresFreshProcessRestart) {
+            relaunchInFreshProcess(result.restartMessage)
             return
         }
-        sai2Booted = true
+        if (!result.booted) {
+            startupPending = false
+            applyChromeAndSafeAreaInsets()
+            return
+        }
+        targetBooted = true
         startupPending = false
-        updateBootSai2Button()
+        targetAdapter.updateToolbarButtons(targetHostContext)
         syncNativeHostMenu()
         applyChromeAndSafeAreaInsets()
         if (topToolbarView?.visibility == View.VISIBLE) {
-            Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, result.statusMessage, Toast.LENGTH_SHORT).show()
             refreshStatusStrip()
         }
     }
 
-    private fun relaunchSai2InFreshProcess(message: String) {
+    private fun relaunchInFreshProcess(message: String) {
         if (RecompNativeBridge.loaded) {
             RecompNativeBridge.nativeFlushSafLeases()
         }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        // Compressed guest globals and the native SAI boot state are single-shot
-        // per process. Start a fresh Activity before retiring this process so
-        // the replacement process automatically enters SAI2's main window.
-        val relaunch = Intent(this, RecompGameActivity::class.java).apply {
-            putExtra("auto_boot_sai2", true)
+        // Static guest globals and native boot state are single-shot per
+        // process. Start a fresh Activity before retiring this process so the
+        // replacement process automatically enters the target's main window.
+        val relaunch = Intent(this, this::class.java).apply {
+            putExtra(targetAdapter.autoBootIntentExtraKey, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         }
         startActivity(relaunch)
         finish()
         Runtime.getRuntime().exit(0)
-    }
-
-    private fun onBootSai2Button() {
-        if (!RecompNativeBridge.loaded || !machineIdentityReady) return
-        if (RecompNativeBridge.nativeGetSai2LifecycleState() == 0) {
-            triggerRealSai2Boot()
-        } else {
-            relaunchSai2InFreshProcess("Restarting SAI2...")
-        }
-    }
-
-    private fun updateBootSai2Button() {
-        val button = bootSai2Btn ?: return
-        if (!RecompNativeBridge.loaded || !machineIdentityReady) {
-            button.text = hudContext.getString(R.string.recomp_hud_boot_sai2)
-            button.isEnabled = false
-            return
-        }
-        val state = RecompNativeBridge.nativeGetSai2LifecycleState()
-        // 0 = loaded/not started, 1 = running, 2 = clean user exit
-        // (native SFL red close button or File -> Exit), 3 = failed/abnormal.
-        // Both running and abnormal sessions use a clean-process restart;
-        // only the native user-exit path returns to the initial Start label.
-        val restart = state == 1 || state == 3
-        button.text = hudContext.getString(
-            if (restart) R.string.recomp_hud_restart_sai2 else R.string.recomp_hud_boot_sai2,
-        )
-        button.isEnabled = true
     }
 
     private fun scheduleBootTelemetryPoll() {
@@ -905,9 +905,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             if (!isFinishing && !isDestroyed) {
                 var state = 0
                 if (RecompNativeBridge.loaded) {
-                    state = RecompNativeBridge.nativeGetSai2LifecycleState()
+                    state = targetAdapter.getGuestLifecycleState()
                     if (state != 0) startupPending = false
-                    sai2Booted = state == 1 || state == 3
+                    targetBooted = state == 1 || state == 3
                 }
                 if (HostChromeSettings.shouldExitToLauncherOnCleanExit(
                         useInjectedMenuMode = useInjectedMenuMode,
@@ -922,7 +922,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                     return@postDelayed
                 }
                 applyChromeAndSafeAreaInsets()
-                updateBootSai2Button()
+                targetAdapter.updateToolbarButtons(targetHostContext)
                 requestPresentFrame()
                 if (statusTextView?.visibility == View.VISIBLE) {
                     refreshStatusStrip()
@@ -935,7 +935,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private fun handleInjectedModeCleanExit() {
         cleanExitHandled = true
         lifecycleStopping = true
-        Log.i(TAG, "CleanExitToLauncher: flushing SAF leases and closing (isTaskRoot=$isTaskRoot)")
+        Log.i(logTag, "CleanExitToLauncher: flushing SAF leases and closing (isTaskRoot=$isTaskRoot)")
         if (RecompNativeBridge.loaded) {
             RecompNativeBridge.nativeFlushSafLeases()
         }
@@ -991,14 +991,18 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         imm.restartInput(sv)
     }
 
+    private fun requestAutoShowSoftKeyboard(reason: String) {
+        Log.i(logTag, "AutoShowIme $reason")
+        showSoftwareKeyboard()
+    }
+
     private fun toggleSoftwareKeyboard() {
-        if (!RecompNativeBridge.loaded || RecompNativeBridge.nativeGetSai2LifecycleState() != 1) return
+        if (!RecompNativeBridge.loaded || targetAdapter.getGuestLifecycleState() != 1) return
         if (isSoftwareKeyboardVisible()) hideSoftwareKeyboard() else showSoftwareKeyboard()
     }
 
     /**
-     * Win32 caret activation is generated by SAI's own text-editing code, so
-     * it identifies the Text tool without guessing SAI's private tool state.
+     * Win32 caret activation is generated by the guest's text-editing controls.
      * All native queries are lock-light reads; Android IME calls stay on UI.
      */
     private fun refreshImeUi() {
@@ -1006,30 +1010,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val diagnostics = RecompNativeBridge.nativeGetImeHostDiagnostics()
         if (diagnostics != lastImeHostDiagnostics) {
             lastImeHostDiagnostics = diagnostics
-            Log.i(TAG, "ImeHost: $diagnostics")
+            Log.i(logTag, "ImeHost: $diagnostics")
         }
 
-        val lifecycle = RecompNativeBridge.nativeGetSai2LifecycleState()
-        val textToolActive = lifecycle == 1 && RecompNativeBridge.nativeIsSai2TextToolActive()
-        if (!textToolActive) {
-            pendingTextCanvasRequest = false
-            textToolGestureStarted = false
-        }
+        val lifecycle = targetAdapter.getGuestLifecycleState()
         val cancelGen = RecompNativeBridge.nativeGetImeCancelGeneration()
         if (cancelGen != lastImeCancelGeneration) {
             val prevCancel = lastImeCancelGeneration
             lastImeCancelGeneration = cancelGen
             if (cancelGen > prevCancel && lifecycle == 1) {
-                Log.i(TAG, "RestartInput on Guest IME cancel generation=$cancelGen")
+                Log.i(logTag, "RestartInput on Guest IME cancel generation=$cancelGen")
                 restartInputConnection()
-            }
-        }
-        val fsStage2Gen = RecompNativeBridge.nativeGetFullscreenStage2EnterGeneration()
-        if (fsStage2Gen != lastFullscreenStage2EnterGeneration) {
-            val prevFsGen = lastFullscreenStage2EnterGeneration
-            lastFullscreenStage2EnterGeneration = fsStage2Gen
-            if (fsStage2Gen > prevFsGen && lifecycle == 1) {
-                showFullscreenMode2ExitHintToast()
             }
         }
         val gen = RecompNativeBridge.nativeGetSoftKeyboardRequestGeneration()
@@ -1039,29 +1030,22 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             lastSoftKeyboardRequestGeneration = gen
             val cfg = resources.configuration
             Log.i(
-                TAG,
+                logTag,
                 "SoftKeyboard request gen=$gen lifecycle=$lifecycle visible=$imeVisible " +
                     "externalKeyboard=$externalKeyboard " +
                     "cfgKeyboard=${cfg.keyboard} hardKeyboardHidden=${cfg.hardKeyboardHidden}",
             )
             // When an external Bluetooth/USB keyboard is attached, avoid forcing
             // the virtual keyboard open or restarting InputConnection on every
-            // caret creation (e.g. shortcut capture `keyc` or numeric fields).
+            // caret creation (e.g. shortcut capture or numeric fields).
             // Users can still toggle the soft keyboard manually via the toolbar.
             if (lifecycle == 1 && !imeVisible && !externalKeyboard) {
-                Log.i(TAG, "AutoShowIme generation=$gen")
-                showSoftwareKeyboard()
+                requestAutoShowSoftKeyboard("generation=$gen")
             }
         } else if (gen < lastSoftKeyboardRequestGeneration) {
             lastSoftKeyboardRequestGeneration = gen
         }
-        if (pendingTextCanvasRequest) {
-            pendingTextCanvasRequest = false
-            if (textToolActive && !imeVisible && !externalKeyboard) {
-                Log.i(TAG, "AutoShowIme text-canvas-tap")
-                showSoftwareKeyboard()
-            }
-        }
+        targetAdapter.onUiPollTick(targetHostContext, lifecycle, imeVisible, externalKeyboard)
         if (lifecycle != 1 && imeVisible) {
             hideSoftwareKeyboard()
         }
@@ -1115,22 +1099,6 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun hasInstalledCertificate(): Boolean =
-        sai2InstallDir.listFiles()?.any {
-            it.isFile && it.name.endsWith(".slc", ignoreCase = true)
-        } == true
-
-    private fun updateCertificateButtonLabel() {
-        val button = certificateButton ?: return
-        button.text = hudContext.getString(
-            if (hasInstalledCertificate()) {
-                R.string.recomp_hud_replace_cert
-            } else {
-                R.string.recomp_hud_add_cert
-            },
-        )
-    }
-
     private fun buildTopToolbar(): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1175,18 +1143,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             },
         )
 
-        val bootBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_boot_sai2), "#B45309") {
-            onBootSai2Button()
-        }
-        bootSai2Btn = bootBtn
-        row.addView(bootBtn)
-
-        val certBtn = makeHudButton("", "#0E7490") {
-            launchCertificateImport()
-        }
-        certificateButton = certBtn
-        updateCertificateButtonLabel()
-        row.addView(certBtn)
+        targetAdapter.addToolbarButtons(targetHostContext, row)
 
         val hideBtn = makeHudButton(hudContext.getString(R.string.recomp_hud_hide_bar), "#374151") {
             setInjectedMenuMode(true)
@@ -1204,37 +1161,6 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
-        }
-    }
-
-    private fun launchCertificateImport() {
-        // SAI scans <SAI install dir>\*.slc. This is the app's private
-        // sandbox backing C:\Program Files\PaintTool SAI Ver.2 for the
-        // recompiled librecomp_sai2.so Guest image.
-        val replacing = hasInstalledCertificate()
-        safDialogBridge.launchCertificateImportDialog(sai2InstallDir) { certFile, error ->
-            val message = if (certFile != null) {
-                updateCertificateButtonLabel()
-                syncNativeHostMenu()
-                hudContext.getString(
-                    if (replacing) R.string.recomp_toast_cert_replaced else R.string.recomp_toast_cert_added,
-                    certFile.name,
-                )
-            } else {
-                val reason = when (error) {
-                    SafDialogBridge.CERT_ERROR_CANCELLED -> R.string.recomp_cert_err_cancelled
-                    SafDialogBridge.CERT_ERROR_INVALID_FILE -> R.string.recomp_cert_err_invalid
-                    SafDialogBridge.CERT_ERROR_UNREADABLE -> R.string.recomp_cert_err_read
-                    SafDialogBridge.CERT_ERROR_TOO_LARGE -> R.string.recomp_cert_err_too_large
-                    SafDialogBridge.CERT_ERROR_EMPTY -> R.string.recomp_cert_err_empty
-                    else -> R.string.recomp_cert_err_storage
-                }
-                hudContext.getString(
-                    if (replacing) R.string.recomp_toast_cert_replace_failed else R.string.recomp_toast_cert_failed,
-                    hudContext.getString(reason),
-                )
-            }
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1273,25 +1199,15 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             return
         }
 
-        data class MenuSpec(
-            val actionId: Int,
-            val label: String,
-            val submenuLabel: String = "",
-            val checkable: Boolean = false,
-            val checked: Boolean = false,
-            val enabled: Boolean = true,
-            val separatorBefore: Boolean = false,
-        )
-
-        val entries = ArrayList<MenuSpec>()
+        val entries = ArrayList<RecompTargetHostAdapter.HostMenuSpec>()
         entries.add(
-            MenuSpec(
+            RecompTargetHostAdapter.HostMenuSpec(
                 actionId = HostChromeSettings.ACTION_TOGGLE_IME,
                 label = hudContext.getString(R.string.recomp_menu_ime),
             ),
         )
         entries.add(
-            MenuSpec(
+            RecompTargetHostAdapter.HostMenuSpec(
                 actionId = HostChromeSettings.ACTION_STYLUS_MAPPING,
                 label = hudContext.getString(R.string.recomp_stylus_title),
             ),
@@ -1300,7 +1216,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val activeLocale = localeController.resolveEffectiveLocale()
         for (choice in localeController.availableLocales()) {
             entries.add(
-                MenuSpec(
+                RecompTargetHostAdapter.HostMenuSpec(
                     actionId = localeActionIdFor(choice),
                     label = localeController.nativeDisplayName(choice),
                     submenuLabel = langSubmenu,
@@ -1310,31 +1226,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             )
         }
         entries.add(
-            MenuSpec(
+            RecompTargetHostAdapter.HostMenuSpec(
                 actionId = HostChromeSettings.ACTION_DIAGNOSTICS,
                 label = hudContext.getString(R.string.recomp_menu_diag),
             ),
         )
+        entries.addAll(targetAdapter.buildTargetHostMenuEntries(targetHostContext))
         entries.add(
-            MenuSpec(
-                actionId = HostChromeSettings.ACTION_CERTIFICATE,
-                label = hudContext.getString(
-                    if (hasInstalledCertificate()) {
-                        R.string.recomp_hud_replace_cert
-                    } else {
-                        R.string.recomp_hud_add_cert
-                    },
-                ),
-            ),
-        )
-        entries.add(
-            MenuSpec(
-                actionId = HostChromeSettings.ACTION_RESTART_SAI2,
-                label = hudContext.getString(R.string.recomp_hud_restart_sai2),
-            ),
-        )
-        entries.add(
-            MenuSpec(
+            RecompTargetHostAdapter.HostMenuSpec(
                 actionId = HostChromeSettings.ACTION_TOGGLE_TOP_TOOLBAR,
                 label = hudContext.getString(R.string.recomp_menu_show_top_toolbar),
                 checkable = true,
@@ -1358,7 +1257,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun applyChromeAndSafeAreaInsets() {
         val lifecycle = if (RecompNativeBridge.loaded) {
-            RecompNativeBridge.nativeGetSai2LifecycleState()
+            targetAdapter.getGuestLifecycleState()
         } else {
             0
         }
@@ -1404,7 +1303,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 v.paddingRight != pad.surfaceRight || v.paddingBottom != pad.surfaceBottom
             ) {
                 Log.i(
-                    TAG,
+                    logTag,
                     "SafeAreaInsets: showChrome=$showChrome raw=$latestRawInsets " +
                         "surfacePad=(${pad.surfaceLeft},${pad.surfaceTop},${pad.surfaceRight},${pad.surfaceBottom})",
                 )
@@ -1423,10 +1322,8 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             HostChromeSettings.ACTION_LOCALE_ZH_CN -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.ZH_CN)
             HostChromeSettings.ACTION_LOCALE_ZH_TW -> switchLocaleIfChanged(LocaleShellController.LocaleChoice.ZH_TW)
             HostChromeSettings.ACTION_DIAGNOSTICS -> showLiveDiagnosticsDialog()
-            HostChromeSettings.ACTION_CERTIFICATE -> launchCertificateImport()
-            HostChromeSettings.ACTION_RESTART_SAI2 ->
-                relaunchSai2InFreshProcess(hudContext.getString(R.string.recomp_hud_restart_sai2))
             HostChromeSettings.ACTION_TOGGLE_TOP_TOOLBAR -> setInjectedMenuMode(!useInjectedMenuMode)
+            else -> targetAdapter.handleTargetMenuAction(targetHostContext, actionId)
         }
     }
 
@@ -1435,30 +1332,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         localeController.requestLocaleSwitch(choice)
     }
 
-    private fun isPrimaryMenuBarHidden(): Boolean {
-        return RecompNativeBridge.loaded && sai2Booted &&
-            RecompNativeBridge.nativeIsPrimaryMenuBarHidden()
-    }
-
-    private fun showFullscreenMode2ExitHintToast() {
-        if (isFinishing || isDestroyed || lifecycleStopping) return
-        fullscreenHintToast?.cancel()
-        val toast = Toast.makeText(
-            this,
-            hudContext.getString(R.string.recomp_toast_fullscreen_mode2_hint),
-            Toast.LENGTH_LONG,
-        )
-        fullscreenHintToast = toast
-        toast.show()
-    }
+    private fun isPrimaryMenuBarHidden(): Boolean =
+        targetAdapter.isPrimaryMenuBarHidden(targetBooted)
 
     private fun triggerExitFullscreenKey() {
-        if (!RecompNativeBridge.loaded || !sai2Booted) return
-        // VK_F11 toggles SAI2's native Window -> FullScreen mode (0 -> 1 -> 2 -> 0),
-        // letting touch-only tablets escape mode 2 where SFL's menu bar is hidden.
-        RecompNativeBridge.nativeOnKeyEvent(Win32VirtualKey.F11, true)
-        RecompNativeBridge.nativeOnKeyEvent(Win32VirtualKey.F11, false)
-        requestPresentFrame()
+        targetAdapter.triggerExitFullscreen(targetHostContext)
     }
 
     private fun showHostDeleteConfirmDialog(
@@ -1535,7 +1413,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 }
                 .show()
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to present delete confirmation dialog", t)
+            Log.w(logTag, "Failed to present delete confirmation dialog", t)
             deleteConfirmDialog = null
             finishConfirm(false)
         }
@@ -1627,10 +1505,6 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     private fun showStylusMappingDialog() {
         val current = StylusMappingSettings.load(this)
-        if (RecompNativeBridge.loaded) {
-            val state = RecompNativeBridge.nativeGetStylusSlotOverrideState()
-            Log.i(TAG, "StylusSlotOverride state=${state.joinToString(",")}")
-        }
         data class Choice(val action: Int, val chord: Int, val label: String)
 
         val actionLabels = listOf(
@@ -1731,60 +1605,12 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             selectors.add(spinner)
             content.addView(spinner)
         }
-        val overrideState = StylusSlotOverrideSettings.load(this)
-        val slotState = if (RecompNativeBridge.loaded) {
-            RecompNativeBridge.nativeGetStylusSlotOverrideState()
-        } else {
-            IntArray(0)
-        }
-        val slotSupported = slotState.size >= 19 && slotState[18] != 0
-        val overrideLabelText = hudContext.getString(R.string.recomp_stylus_slot_override)
-        val overrideEnabled = slotSupported || overrideState.enabled
-        val overrideBox = CheckBox(this).apply {
-            contentDescription = overrideLabelText
-            text = null
-            isChecked = overrideState.enabled
-            isEnabled = overrideEnabled
-            minimumWidth = 0
-            minimumHeight = 0
-            setPadding(0, 0, 0, 0)
-            buttonDrawable = resources.getDrawable(R.drawable.ic_stylus_slot_checkbox, theme)
-            buttonTintList = null
-            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
-        }
-        val overrideLabel = TextView(this).apply {
-            text = overrideLabelText
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), 0, 0, 0)
-            isEnabled = overrideEnabled
-            alpha = if (overrideEnabled) 1f else 0.5f
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-            )
-        }
-        val overrideRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(2))
-            addView(overrideBox)
-            addView(overrideLabel)
-            setOnClickListener {
-                if (overrideBox.isEnabled) overrideBox.toggle()
-            }
-        }
-        content.addView(overrideRow)
-        content.addView(TextView(this).apply {
-            text = hudContext.getString(R.string.recomp_stylus_slot_override_note)
-            textSize = 12f
-            setPadding(0, dp(2), 0, dp(4))
-        })
+        val saveTargetSection = targetAdapter.attachStylusDialogSection(targetHostContext, content)
         AlertDialog.Builder(this)
-            .setTitle(R.string.recomp_stylus_title)
+            .setTitle(hudContext.getString(R.string.recomp_stylus_title))
             .setView(content)
-            .setNegativeButton(R.string.recomp_dialog_cancel, null)
-            .setPositiveButton(R.string.recomp_dialog_ok) { _, _ ->
+            .setNegativeButton(hudContext.getString(R.string.recomp_dialog_cancel), null)
+            .setPositiveButton(hudContext.getString(R.string.recomp_dialog_ok)) { _, _ ->
                 val primaryChoice = primaryChoices[selectors[0].selectedItemPosition]
                 val secondaryChoice = primaryChoices[selectors[1].selectedItemPosition]
                 val eraserChoice = eraserChoices[selectors[2].selectedItemPosition]
@@ -1801,35 +1627,17 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                         config.primaryChord, config.secondaryChord,
                     )
                 val mappingSaved = applied && StylusMappingSettings.save(this, config)
-                val overrideSaved = if (mappingSaved) {
-                    val previousOverride = StylusSlotOverrideSettings.load(this)
-                    val wantOverride = overrideBox.isChecked
-                    val returned = RecompNativeBridge.nativeSetStylusSlotOverride(
-                        wantOverride,
-                        previousOverride.backup,
-                    )
-                    var backup = previousOverride.backup
-                    if (returned.size >= 12 && returned[2] != 0) {
-                        backup = IntArray(6) { returned[6 + it] }
-                    }
-                    if (!wantOverride && returned.size >= 4 && returned[0] == 0 && returned[3] == 0) {
-                        backup = null
-                    }
-                    if (wantOverride && backup == null) {
-                        false
-                    } else {
-                        StylusSlotOverrideSettings.save(
-                            this,
-                            StylusSlotOverrideSettings.State(wantOverride, backup),
-                        )
-                    }
+                val targetSaved = if (mappingSaved) {
+                    saveTargetSection?.invoke() ?: true
                 } else {
                     false
                 }
-                val saved = mappingSaved && overrideSaved
+                val saved = mappingSaved && targetSaved
                 Toast.makeText(
                     this,
-                    if (saved) R.string.recomp_stylus_saved else R.string.recomp_stylus_failed,
+                    hudContext.getString(
+                        if (saved) R.string.recomp_stylus_saved else R.string.recomp_stylus_failed,
+                    ),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -1923,35 +1731,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 stylusStrokeOnCanvas = false
             }
         }
-        // SAI paints its custom text cursor without Win32 caret/IMM32 calls.
-        // Its active tool pointer is therefore the additional signal: only a
-        // tap that starts and ends in the document workspace while the Text
-        // tool is active asks the host to show the virtual keyboard.
-        when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                val w = hostSurfaceView?.width ?: 0
-                val h = hostSurfaceView?.height ?: 0
-                val px = ev.getX(idx)
-                val py = ev.getY(idx)
-                val inDocumentWorkspace =
-                    w > 0 && h > 0 && px > w * 0.14f && px < w * 0.84f && py > h * 0.10f
-                // Do not lock the native runtime on every pen-down to inspect
-                // the Guest's active tool. refreshImeUi() validates the live
-                // text-tool state before consuming pendingTextCanvasRequest.
-                textToolGestureStarted = inDocumentWorkspace && ev.pointerCount == 1
-            }
-            MotionEvent.ACTION_UP -> {
-                if (textToolGestureStarted) pendingTextCanvasRequest = true
-                textToolGestureStarted = false
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                textToolGestureStarted = false
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                textToolGestureStarted = false
-                pendingTextCanvasRequest = false
-            }
-        }
+        targetAdapter.onCanvasMotionEvent(
+            actionMasked = ev.actionMasked,
+            x = ev.getX(idx),
+            y = ev.getY(idx),
+            viewWidth = hostSurfaceView?.width ?: 0,
+            viewHeight = hostSurfaceView?.height ?: 0,
+            pointerCount = ev.pointerCount,
+        )
         // FLAG_CANCELED marks a gesture that Android aborted even when the
         // action itself is still reported as MOVE/UP. Route it through the
         // same terminal path for both touch frames and stylus events.
@@ -2192,11 +1979,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         ) {
             return true
         }
-        // Escape hatch when the Kotlin top toolbar is hidden OR SAI2's native
-        // FullScreen stage 2 hid SFL's menu bar (touch-only tablets have no F11).
+        // Escape hatch when the Kotlin top toolbar is hidden OR the guest's
+        // fullscreen mode hid its primary menu bar (touch-only tablets have no F11).
         if (event.keyCode == KeyEvent.KEYCODE_BACK &&
             (topToolbarView?.visibility != View.VISIBLE || isPrimaryMenuBarHidden()) &&
-            sai2Booted &&
+            targetBooted &&
             !isFinishing
         ) {
             if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
@@ -2204,7 +1991,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
             return true
         }
-        if (sai2Booted && RecompNativeBridge.loaded) {
+        if (targetBooted && RecompNativeBridge.loaded) {
             @Suppress("DEPRECATION")
             if (event.action == KeyEvent.ACTION_MULTIPLE &&
                 event.keyCode == KeyEvent.KEYCODE_UNKNOWN &&
@@ -2288,6 +2075,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         if (safDialogBridge.handleActivityResult(requestCode, resultCode, data)) {
             return
         }
+        if (targetAdapter.handleActivityResult(this, requestCode, resultCode, data)) {
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -2314,8 +2104,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         restoreToolbarDialog = null
         deleteConfirmDialog?.dismiss()
         deleteConfirmDialog = null
-        fullscreenHintToast?.cancel()
-        fullscreenHintToast = null
+        targetAdapter.onDestroy()
         val pending = pendingHostDialogRequestId.getAndSet(0L)
         if (pending != 0L) {
             RecompNativeBridge.nativeCompleteHostDialogRequest(pending, "")

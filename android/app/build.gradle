@@ -189,6 +189,8 @@ def resolvedVersionName = providers.gradleProperty('versionName').orNull ?: 'dev
 def resolvedVersionCode = (providers.gradleProperty('versionCode').orNull ?: '1') as Integer
 def targetAppResDir = null
 def targetAppAssetsDir = null
+def targetAppKotlinDir = null
+def resolvedHostAdapterClass = ''
 
 if (targetAppProp) {
     def manifestFile = layout.projectDirectory.file("../../apps/${targetAppProp}/manifest.json")
@@ -226,6 +228,8 @@ if (targetAppProp) {
 
     if (acfg.resDir) targetAppResDir = "../../apps/${targetAppProp}/${acfg.resDir}"
     if (acfg.assetsDir) targetAppAssetsDir = "../../apps/${targetAppProp}/${acfg.assetsDir}"
+    if (acfg.kotlinSrcDir) targetAppKotlinDir = "../../apps/${targetAppProp}/${acfg.kotlinSrcDir}"
+    if (acfg.hostAdapterClass) resolvedHostAdapterClass = acfg.hostAdapterClass as String
     if (acfg.launcherIconIco) {
         // Manifest paths are repository-root relative. The private ICO is not
         // checked in; override it with -PlauncherIconIco=<absolute-or-project-path>.
@@ -263,6 +267,7 @@ android {
         manifestPlaceholders = [appLabel: resolvedAppLabel, appIcon: resolvedAppIcon]
         buildConfigField "String", "BUILD_ID", "\"${resolvedBuildId}\""
         buildConfigField "String", "TARGET_APP", "\"${targetAppProp ?: 'ra3_legacy'}\""
+        buildConfigField "String", "TARGET_HOST_ADAPTER_CLASS", "\"${resolvedHostAdapterClass}\""
         buildConfigField "boolean", "STEAM", "false"
         if (!prebuiltJniLibsProp) {
             externalNativeBuild {
@@ -297,6 +302,7 @@ android {
             }
             if (targetAppResDir) res.srcDirs += [targetAppResDir]
             if (targetAppAssetsDir) assets.srcDirs += [targetAppAssetsDir]
+            if (targetAppKotlinDir) kotlin.srcDirs += [targetAppKotlinDir]
             if (generatedLauncherResDir) res.srcDirs += [generatedLauncherResDir.get().asFile]
         }
     }

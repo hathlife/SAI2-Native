@@ -15,6 +15,8 @@
     "versionCodeFallback": 20261206,
     "resDir": "",
     "assetsDir": "",
+    "kotlinSrcDir": "android/kotlin",
+    "hostAdapterClass": "com.recomp.host.sai2.Sai2TargetHostAdapter",
     "launcherIconIco": "private/sai2-alpha-20261221/sai-icon.ico",
     "launcherIconName": "ic_launcher_sai2"
   },
