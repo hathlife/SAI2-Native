@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.Rect
@@ -163,8 +164,26 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
     private var lastImeVisible: Boolean = false
     private val caretAnchorPx = FloatArray(3)
     private val preImeBypassedKeyCodes = HashSet<Int>()
-    private var stylusPointerHidden: Boolean = false
+    private var stylusOverCanvas: Boolean = false
     private var stylusStrokeOnCanvas: Boolean = false
+    private var lastResolvedCursorState: Long = Long.MIN_VALUE
+    private var activeCanvasPointerIcon: PointerIcon? = null
+    private var appliedSurfacePointerIcon: PointerIcon? = null
+    private val customPointerIconCache = HashMap<Long, PointerIcon>()
+    private val systemPointerIconCache = HashMap<Int, PointerIcon>()
+    private val cursorExportMeta = IntArray(4)
+    private val canvasPointerRefreshPending = AtomicBoolean(false)
+    private val refreshCanvasPointerIconRunnable = Runnable {
+        canvasPointerRefreshPending.set(false)
+        if (lifecycleStopping) return@Runnable
+        syncActiveCanvasPointerIcon()
+        applySurfacePointerIcon(if (stylusOverCanvas) activeCanvasPointerIcon else null)
+    }
+    private val delayedCanvasPointerRefreshRunnable = Runnable {
+        if (lifecycleStopping || !stylusOverCanvas) return@Runnable
+        syncActiveCanvasPointerIcon()
+        applySurfacePointerIcon(activeCanvasPointerIcon)
+    }
     private class DeferredPointerEvent {
         var deviceId: Int = 0
         var pointerId: Int = 0
@@ -368,6 +387,11 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         }
         RecompNativeBridge.hostMenuActionHandler = { actionId ->
             runOnUiThread { handleHostMenuAction(actionId) }
+        }
+        RecompNativeBridge.hostCursorChangedHandler = {
+            if (!lifecycleStopping && canvasPointerRefreshPending.compareAndSet(false, true)) {
+                mainUiHandler.post(refreshCanvasPointerIconRunnable)
+            }
         }
         RecompNativeBridge.hostDialogHandler = { requestId, isSave, defaultName, defaultExt ->
             if (!RecompNativeBridge.loaded) {
@@ -581,14 +605,15 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             }
 
             override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
-                // handleCanvasMotionEvent has already resolved the hide state
-                // before ViewRootImpl asks for the icon. Keep this hot path
-                // free of native hit-testing and allocation: a drawing-tablet
-                // HOVER_EXIT resets the native icon just before DOWN, so any
-                // delay here can expose the default arrow for a frame.
-                if (stylusPointerHidden) {
+                // handleCanvasMotionEvent has already resolved canvas membership
+                // and cached the PointerIcon before ViewRootImpl asks for it.
+                // Keep this hot path free of native hit-testing and allocation:
+                // a drawing-tablet HOVER_EXIT resets the native icon right before
+                // DOWN, so any delay here can expose the default arrow for a frame.
+                if (stylusOverCanvas) {
+                    val icon = activeCanvasPointerIcon ?: nullPointerIcon
                     scheduleDeferredPointerDrain()
-                    return nullPointerIcon
+                    return icon
                 }
                 val resolved = super.onResolvePointerIcon(event, pointerIndex)
                 scheduleDeferredPointerDrain()
@@ -702,7 +727,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             0
         }
         val repeat = (event.repeatCount + 1).coerceIn(1, 65535)
-        return RecompNativeBridge.nativeOnHardwareKeyEvent(
+        val handled = RecompNativeBridge.nativeOnHardwareKeyEvent(
             mapped.vk,
             mapped.specificVk,
             0,
@@ -712,6 +737,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
             metaFlags,
             unicodeChar,
         )
+        if (handled && stylusOverCanvas && !lifecycleStopping) {
+            // Re-check canvas cursor policy after the guest processes a hotkey
+            // (covers tool switches that reuse the same Win32 cursor ID while
+            // the stylus hovers stationary over the canvas).
+            mainUiHandler.removeCallbacks(delayedCanvasPointerRefreshRunnable)
+            mainUiHandler.postDelayed(delayedCanvasPointerRefreshRunnable, 40L)
+        }
+        return handled
     }
 
     private fun applyImmersiveSystemBars() {
@@ -1675,7 +1708,63 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         else -> 1
     }
 
-    private fun shouldHideStylusPointer(
+    private fun resolveSystemPointerIcon(androidIconType: Int): PointerIcon {
+        return systemPointerIconCache.getOrPut(androidIconType) {
+            PointerIcon.getSystemIcon(this, androidIconType)
+        }
+    }
+
+    private fun resolveCustomPointerIcon(cursorId: Int): PointerIcon? {
+        if (!RecompNativeBridge.loaded || cursorId <= 0) return null
+        val targetPx = kotlin.math.round(32f * resources.displayMetrics.density).toInt().coerceIn(32, 64)
+        val cacheKey = (targetPx.toLong() shl 16) or (cursorId and 0xFFFF).toLong()
+        customPointerIconCache[cacheKey]?.let { return it }
+        val pixels = RecompNativeBridge.nativeExportCursorBitmap(cursorId, targetPx, cursorExportMeta)
+            ?: return null
+        val w = cursorExportMeta[0]
+        val h = cursorExportMeta[1]
+        if (w <= 0 || h <= 0 || pixels.size < w * h) return null
+        val hotX = cursorExportMeta[2].coerceIn(0, w - 1).toFloat()
+        val hotY = cursorExportMeta[3].coerceIn(0, h - 1).toFloat()
+        val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        val icon = PointerIcon.create(bmp, hotX, hotY)
+        customPointerIconCache[cacheKey] = icon
+        return icon
+    }
+
+    private fun syncActiveCanvasPointerIcon(): PointerIcon {
+        if (!RecompNativeBridge.loaded) {
+            activeCanvasPointerIcon = nullPointerIcon
+            return nullPointerIcon
+        }
+        val packed = RecompNativeBridge.nativeGetCanvasCursorState()
+        val existing = activeCanvasPointerIcon
+        if (packed == lastResolvedCursorState && existing != null) {
+            return existing
+        }
+        lastResolvedCursorState = packed
+        val cursorId = (packed and 0xFFFFL).toInt()
+        val kind = ((packed ushr 16) and 0xFL).toInt()
+        val systemType = ((packed ushr 20) and 0xFFFL).toInt()
+        val resolved = when (kind) {
+            RecompNativeBridge.CURSOR_KIND_HIDE_NULL -> nullPointerIcon
+            RecompNativeBridge.CURSOR_KIND_CUSTOM_BITMAP ->
+                resolveCustomPointerIcon(cursorId) ?: nullPointerIcon
+            else -> resolveSystemPointerIcon(
+                if (systemType > 0) systemType else PointerIcon.TYPE_ARROW,
+            )
+        }
+        activeCanvasPointerIcon = resolved
+        return resolved
+    }
+
+    private fun applySurfacePointerIcon(icon: PointerIcon?) {
+        if (appliedSurfacePointerIcon === icon) return
+        appliedSurfacePointerIcon = icon
+        hostSurfaceView?.pointerIcon = icon
+    }
+
+    private fun shouldUseCanvasPointer(
         tool: Int,
         actionMasked: Int,
         flags: Int,
@@ -1693,23 +1782,27 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         ) {
             return true
         }
-        // The pointer was already hidden while hovering over the canvas.
-        // A pen DOWN is the hot path that follows HOVER_EXIT/reset, so keep
-        // it free of a second JNI hit-test and preserve the known state.
-        if (stylusPointerHidden && actionMasked == MotionEvent.ACTION_DOWN) {
+        // Keep pen DOWN free of a second JNI hit-test when the stylus was
+        // already resolved over the canvas during hover/HOVER_EXIT.
+        if (stylusOverCanvas && actionMasked == MotionEvent.ACTION_DOWN) {
             return true
         }
         // Android fires ACTION_HOVER_EXIT right before ACTION_DOWN when a
-        // hovering stylus touches down (and on pen lift inside the canvas).
-        // Keeping the pointer hidden while the exit coordinate is still over
-        // the canvas prevents the system arrow from flashing on pen down/up;
-        // moving out to UI panels or using a mouse restores it immediately.
+        // hovering drawing-tablet pen touches down. Keeping the canvas pointer
+        // active while the exit coordinate is inside the canvas prevents the
+        // system arrow from flashing on pen down/up, while moving onto UI
+        // panels or toolbars immediately restores Android's native pointer.
         return RecompNativeBridge.loaded && RecompNativeBridge.nativeIsCanvasPoint(x, y)
     }
 
-    private fun updateStylusPointerVisibility(hide: Boolean) {
-        if (stylusPointerHidden == hide) return
-        stylusPointerHidden = hide
+    private fun updateStylusCanvasPointerState(overCanvas: Boolean) {
+        stylusOverCanvas = overCanvas
+        if (overCanvas) {
+            val desired = syncActiveCanvasPointerIcon()
+            applySurfacePointerIcon(desired)
+        } else {
+            applySurfacePointerIcon(null)
+        }
     }
 
     private fun handleCanvasMotionEvent(ev: MotionEvent): Boolean {
@@ -1718,14 +1811,14 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         val ptrId = ev.getPointerId(idx)
         val tool = mapToolType(ev.getToolType(idx))
         if (tool != 0) {
-            val hide = shouldHideStylusPointer(tool, ev.actionMasked, ev.flags, ev.getX(idx), ev.getY(idx))
-            updateStylusPointerVisibility(hide)
+            val overCanvas = shouldUseCanvasPointer(tool, ev.actionMasked, ev.flags, ev.getX(idx), ev.getY(idx))
+            updateStylusCanvasPointerState(overCanvas)
             if (tool == 1 || tool == 2) {
                 val canceled = (ev.flags and MotionEvent.FLAG_CANCELED) != 0
                 when {
                     canceled || ev.actionMasked == MotionEvent.ACTION_CANCEL ||
                         ev.actionMasked == MotionEvent.ACTION_UP -> stylusStrokeOnCanvas = false
-                    ev.actionMasked == MotionEvent.ACTION_DOWN -> stylusStrokeOnCanvas = hide
+                    ev.actionMasked == MotionEvent.ACTION_DOWN -> stylusStrokeOnCanvas = overCanvas
                 }
             } else {
                 stylusStrokeOnCanvas = false
@@ -2044,7 +2137,7 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
                 MotionEvent.ACTION_HOVER_MOVE,
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     if (!inside) {
-                        updateStylusPointerVisibility(false)
+                        updateStylusCanvasPointerState(false)
                         return super.dispatchGenericMotionEvent(ev)
                     }
                     val local = MotionEvent.obtain(ev)
@@ -2083,6 +2176,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         lifecycleStopping = true
+        mainUiHandler.removeCallbacks(refreshCanvasPointerIconRunnable)
+        mainUiHandler.removeCallbacks(delayedCanvasPointerRefreshRunnable)
+        canvasPointerRefreshPending.set(false)
         deferredPointerKickHandler.removeCallbacks(deferredPointerKick)
         deferredPointerKickPending = false
         synchronized(renderSurfaceLock) {
@@ -2100,6 +2196,9 @@ open class RecompGameActivity : Activity(), SurfaceHolder.Callback {
         RecompNativeBridge.hostDeleteConfirmHandler = null
         RecompNativeBridge.safFlushHandler = null
         RecompNativeBridge.hostMenuActionHandler = null
+        RecompNativeBridge.hostCursorChangedHandler = null
+        customPointerIconCache.clear()
+        systemPointerIconCache.clear()
         restoreToolbarDialog?.dismiss()
         restoreToolbarDialog = null
         deleteConfirmDialog?.dismiss()

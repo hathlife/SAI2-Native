@@ -51,6 +51,7 @@ set(RECOMP_RUNTIME_CORE_SRCS
     runtime/src/os/private_profile_ini.cpp
     runtime/src/os/ucrt_printf.cpp
     runtime/src/gui/user32_wm.cpp
+    runtime/src/gui/cursor_manager.cpp
     runtime/src/gui/gdi_skia.cpp
     runtime/src/gui/font_harfbuzz.cpp
     runtime/src/input/agdk_stylus_bridge.cpp

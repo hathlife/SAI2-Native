@@ -11,6 +11,7 @@
 
 #include "crash_reporter.hpp"
 #include "canvas_gesture.hpp"
+#include "cursor_manager.hpp"
 #include "d3d11_dxvk_proxy.hpp"
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
@@ -187,6 +188,7 @@ jmethodID g_host_dialog_request_mid = nullptr;
 jmethodID g_host_delete_confirm_mid = nullptr;
 jmethodID g_saf_flush_request_mid = nullptr;
 jmethodID g_host_menu_action_mid = nullptr;
+jmethodID g_host_cursor_changed_mid = nullptr;
 
 std::string jstr_to_utf8(JNIEnv* env, jstring js) {
     if (!js) return {};
@@ -221,6 +223,30 @@ void android_host_menu_action(uint32_t action_id) {
         env->ExceptionDescribe();
         env->ExceptionClear();
         LOGW("Host menu action %u: Kotlin handler threw an exception", action_id);
+    }
+    if (attached_here) g_host_java_vm->DetachCurrentThread();
+}
+
+void android_host_cursor_changed() {
+    if (!g_host_java_vm || !g_bridge_class_global || !g_host_cursor_changed_mid) {
+        return;
+    }
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>("SAI2-CursorChanged");
+        args.group = nullptr;
+        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            return;
+        }
+        attached_here = true;
+    }
+    env->CallStaticVoidMethod(g_bridge_class_global, g_host_cursor_changed_mid);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
     }
     if (attached_here) g_host_java_vm->DetachCurrentThread();
 }
@@ -736,6 +762,8 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
                 bridge_cls, "onSafFlushRequest", "(Ljava/lang/String;[B)Z");
             jmethodID menu_mid = env->GetStaticMethodID(
                 bridge_cls, "onHostMenuAction", "(I)V");
+            jmethodID cursor_mid = env->GetStaticMethodID(
+                bridge_cls, "onHostCursorChanged", "()V");
             if (global_cls && mid) {
                 g_host_java_vm = vm;
                 g_bridge_class_global = global_cls;
@@ -769,6 +797,14 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
             } else {
                 env->ExceptionClear();
                 LOGW("Host menu: Kotlin onHostMenuAction method is missing");
+            }
+            if (global_cls && cursor_mid) {
+                g_host_cursor_changed_mid = cursor_mid;
+                recomp::gui::CursorManager::instance().set_cursor_changed_callback(&android_host_cursor_changed);
+                LOGI("Host cursor: registered Kotlin onHostCursorChanged callback");
+            } else {
+                env->ExceptionClear();
+                LOGW("Host cursor: Kotlin onHostCursorChanged method is missing");
             }
         }
     }
@@ -1232,6 +1268,38 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsCanva
                gx, gy, /*allow_stale_nc_cache=*/true)
                ? JNI_TRUE
                : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_com_recomp_host_RecompNativeBridge_nativeGetCanvasCursorState(
+    JNIEnv* /*env*/, jclass /*cls*/) {
+    // Lock-free tear-free snapshot of active Win32 cursor presentation state.
+    const auto st = recomp::gui::CursorManager::instance().query_canvas_pointer_state();
+    const uint64_t packed =
+        static_cast<uint64_t>(st.cursor_id & 0xFFFFu) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(st.kind) & 0xFu) << 16) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(st.android_system_type) & 0xFFFu) << 20) |
+        (static_cast<uint64_t>(st.generation) << 32);
+    return static_cast<jlong>(packed);
+}
+
+JNIEXPORT jintArray JNICALL Java_com_recomp_host_RecompNativeBridge_nativeExportCursorBitmap(
+    JNIEnv* env, jclass /*cls*/, jint cursor_id, jint target_px, jintArray j_out_meta) {
+    if (!j_out_meta || env->GetArrayLength(j_out_meta) < 4) {
+        return nullptr;
+    }
+    recomp::gui::PointerIconBitmap icon{};
+    if (!recomp::gui::CursorManager::instance().export_pointer_icon_argb(
+            static_cast<uint32_t>(cursor_id & 0xFFFF), static_cast<int32_t>(target_px), icon) ||
+        icon.width <= 0 || icon.height <= 0 || icon.argb_pixels.empty()) {
+        return nullptr;
+    }
+    const jint meta[4] = {icon.width, icon.height, icon.hot_x, icon.hot_y};
+    env->SetIntArrayRegion(j_out_meta, 0, 4, meta);
+    jintArray pixels = env->NewIntArray(static_cast<jsize>(icon.argb_pixels.size()));
+    if (!pixels) return nullptr;
+    env->SetIntArrayRegion(pixels, 0, static_cast<jsize>(icon.argb_pixels.size()),
+                           reinterpret_cast<const jint*>(icon.argb_pixels.data()));
+    return pixels;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnPointerEvent(

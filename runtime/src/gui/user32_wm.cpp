@@ -1,3 +1,4 @@
+#include "cursor_manager.hpp"
 #include "guest_heap.hpp"
 #include "gdi_cpu.hpp"
 #include "ime_bridge.hpp"
@@ -2070,6 +2071,52 @@ int64_t WindowManager::def_window_proc_w(uint64_t hwnd, uint32_t msg, uint64_t w
     case kWmCancelMode:
         if (capture_hwnd_.load(std::memory_order_acquire) == hwnd) release_capture();
         return 0;
+    case kWmSetCursor: {
+        // Win32 DefWindowProcW bubbles WM_SETCURSOR up to the parent window
+        // first for child controls, then selects the resize or default arrow
+        // cursor based on the hit-test code in LOWORD(lParam).
+        uint64_t parent_hwnd = 0;
+        uint32_t style = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = windows_.find(hwnd);
+            if (it != windows_.end() && it->second) {
+                parent_hwnd = it->second->parent_hwnd;
+                style = it->second->style;
+            }
+        }
+        if ((style & kWsChild) != 0 && parent_hwnd != 0 && parent_hwnd != hwnd) {
+            if (send_message(parent_hwnd, kWmSetCursor, wp, lp) != 0) {
+                return 1;
+            }
+        }
+        const uint16_t hit_code = static_cast<uint16_t>(lp & 0xFFFFLL);
+        uint32_t cursor_id = CursorManager::kIdcArrow;
+        switch (hit_code) {
+        case 10u: // HTLEFT
+        case 11u: // HTRIGHT
+            cursor_id = CursorManager::kIdcSizeWe;
+            break;
+        case 12u: // HTTOP
+        case 15u: // HTBOTTOM
+            cursor_id = CursorManager::kIdcSizeNs;
+            break;
+        case 13u: // HTTOPLEFT
+        case 17u: // HTBOTTOMRIGHT
+            cursor_id = CursorManager::kIdcSizeNwSe;
+            break;
+        case 14u: // HTTOPRIGHT
+        case 16u: // HTBOTTOMLEFT
+            cursor_id = CursorManager::kIdcSizeNeSw;
+            break;
+        default:
+            cursor_id = CursorManager::kIdcArrow;
+            break;
+        }
+        CursorManager::instance().set_active_cursor(cursor_id);
+        recomp::input::ImeBridge::instance().on_set_cursor(cursor_id);
+        return 1;
+    }
     case kWmSysCommand: {
         const uint32_t sc = static_cast<uint32_t>(wp) & kScCommandMask;
         if (sc == kScClose) return send_message(hwnd, kWmClose, 0ULL, 0LL);
@@ -2213,6 +2260,60 @@ int64_t WindowManager::dispatch_to_wndproc_unlocked(uint64_t hwnd, uint32_t msg,
     }
     const int64_t result = call_window_proc_w(proc_rip, hwnd, msg, wp, lp);
     return result;
+}
+
+void WindowManager::maybe_dispatch_set_cursor(const WinMsg64& msg) {
+    // Win32 sends WM_SETCURSOR synchronously on the owning thread right before
+    // mouse/hover input is dispatched whenever no window holds mouse capture.
+    if (msg.hwnd == 0 || get_capture() != 0) return;
+
+    uint16_t hit_code = 0;
+    uint16_t mouse_msg = 0;
+    switch (msg.message) {
+    case kWmMouseMove:
+    case kWmLButtonDown:
+    case kWmRButtonDown:
+    case kWmMButtonDown:
+    case kWmLButtonDblClk:
+    case kWmRButtonDblClk:
+    case kWmMButtonDblClk:
+        hit_code = 1u; // HTCLIENT
+        mouse_msg = static_cast<uint16_t>(msg.message & 0xFFFFu);
+        break;
+    case kWmNcMouseMove:
+    case kWmNcLButtonDown:
+    case kWmNcRButtonDown:
+    case kWmNcMButtonDown:
+        hit_code = static_cast<uint16_t>(msg.wParam & 0xFFFFu);
+        mouse_msg = static_cast<uint16_t>(msg.message & 0xFFFFu);
+        break;
+    case kWmPointerEnter:
+        hit_code = 1u; // HTCLIENT
+        mouse_msg = static_cast<uint16_t>(kWmMouseMove);
+        break;
+    case kWmPointerDown:
+        hit_code = 1u; // HTCLIENT
+        mouse_msg = static_cast<uint16_t>(kWmLButtonDown);
+        break;
+    case kWmPointerUpdate: {
+        // Only emit WM_SETCURSOR for hover updates; mid-stroke contact samples
+        // should not trigger redundant cursor negotiation on every pen packet.
+        recomp::input::PointerPenInfoData pen{};
+        const uint32_t pointer_id = static_cast<uint32_t>(msg.wParam & 0xFFFFu);
+        if (recomp::input::PointerInputManager::instance().peek_pen_info(pointer_id, pen) &&
+            (pen.pointerInfo.pointerFlags & recomp::input::kPointerFlagInContact) != 0u) {
+            return;
+        }
+        hit_code = 1u; // HTCLIENT
+        mouse_msg = static_cast<uint16_t>(kWmMouseMove);
+        break;
+    }
+    default:
+        return;
+    }
+    const int64_t lp = static_cast<int64_t>(
+        (static_cast<uint32_t>(mouse_msg) << 16) | static_cast<uint32_t>(hit_code));
+    dispatch_to_wndproc_unlocked(msg.hwnd, kWmSetCursor, msg.hwnd, lp);
 }
 
 void WindowManager::sync_pointer_button_key_state(uint32_t msg) noexcept {
@@ -2727,6 +2828,7 @@ void WindowManager::reset_for_tests() {
     t_present_batch_dirty = false;
     t_last_key_meta = LastDequeuedKeyMeta{};
     recomp::input::ImeBridge::instance().on_focus_changed(0ULL);
+    CursorManager::instance().reset_for_tests();
 }
 
 } // namespace recomp::gui

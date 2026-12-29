@@ -49,6 +49,7 @@ inline constexpr uint32_t kWmQuit = 0x0012u;
 inline constexpr uint32_t kWmEraseBkgnd = 0x0014u;
 inline constexpr uint32_t kWmShowWindow = 0x0018u;
 inline constexpr uint32_t kWmCancelMode = 0x001Fu;
+inline constexpr uint32_t kWmSetCursor = 0x0020u;
 inline constexpr uint32_t kWmWindowPosChanging = 0x0046u;
 inline constexpr uint32_t kWmWindowPosChanged = 0x0047u;
 inline constexpr uint32_t kWmNcCreate = 0x0081u;
@@ -110,7 +111,7 @@ inline constexpr uint32_t kWmPointerWheel = 0x024Eu;
 inline constexpr uint32_t kWmPointerHWheel = 0x024Fu;
 inline constexpr uint32_t kWmDpiChanged = 0x02E0u;
 
-static_assert(kWmEnable == 0x000Au && kWmShowWindow == 0x0018u);
+static_assert(kWmEnable == 0x000Au && kWmShowWindow == 0x0018u && kWmSetCursor == 0x0020u);
 static_assert(kWmSysKeyDown == 0x0104u && kWmSysKeyUp == 0x0105u && kWmSysChar == 0x0106u &&
               kWmImeChar == 0x0286u);
 static_assert(kWmWindowPosChanging == 0x0046u && kWmWindowPosChanged == 0x0047u);
@@ -855,6 +856,7 @@ public:
         // next message is dispatched to that window. InvalidateRect only marks
         // dirty: Android input must never synchronously call Guest WndProc.
         if (!nonclient_hit_cache_ready(msg.hwnd)) rebuild_nonclient_hit_cache(msg.hwnd);
+        maybe_dispatch_set_cursor(msg);
         sync_pointer_button_key_state(msg.message);
         return dispatch_to_wndproc_unlocked(msg.hwnd, msg.message, msg.wParam, msg.lParam);
     }
@@ -864,6 +866,7 @@ public:
     void reset_for_tests();
 
 private:
+    void maybe_dispatch_set_cursor(const WinMsg64& msg);
     static bool is_fair_paint_yield_msg(uint32_t msg) noexcept {
         return msg == kWmMouseMove || msg == kWmNcMouseMove || msg == kWmMove;
     }

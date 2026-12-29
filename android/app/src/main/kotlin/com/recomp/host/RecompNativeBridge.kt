@@ -12,6 +12,10 @@ object RecompNativeBridge {
     const val HOST_PRESENTATION_ANDROID_FULLSCREEN_HUD = 0
     const val HOST_PRESENTATION_NATIVE_WINDOWED = 1
 
+    const val CURSOR_KIND_SYSTEM_DEFAULT = 0
+    const val CURSOR_KIND_HIDE_NULL = 1
+    const val CURSOR_KIND_CUSTOM_BITMAP = 2
+
     @Volatile
     var loaded: Boolean = false
         private set
@@ -35,11 +39,26 @@ object RecompNativeBridge {
     @Volatile
     var hostMenuActionHandler: ((Int) -> Unit)? = null
 
+    // Called from the Guest UI thread when Win32 SetCursor changes the active cursor ID.
+    // Implementations must post UI work asynchronously and never block the Guest thread.
+    @Volatile
+    var hostCursorChangedHandler: (() -> Unit)? = null
+
     @JvmStatic
     fun onHostMenuAction(actionId: Int) {
         val handler = hostMenuActionHandler ?: return
         try {
             handler(actionId)
+        } catch (_: Throwable) {
+            // Never propagate Kotlin exceptions back across JNI into Guest WndProc.
+        }
+    }
+
+    @JvmStatic
+    fun onHostCursorChanged() {
+        val handler = hostCursorChangedHandler ?: return
+        try {
+            handler()
         } catch (_: Throwable) {
             // Never propagate Kotlin exceptions back across JNI into Guest WndProc.
         }
@@ -127,6 +146,20 @@ object RecompNativeBridge {
 
     @JvmStatic
     external fun nativeIsCanvasPoint(x: Float, y: Float): Boolean
+
+    /**
+     * Lock-free packed active canvas cursor state:
+     * bits 0..15 = cursorId, 16..19 = CURSOR_KIND_*, 20..31 = Android PointerIcon.TYPE_*, 32..63 = generation.
+     */
+    @JvmStatic
+    external fun nativeGetCanvasCursorState(): Long
+
+    /**
+     * Exports a decoded PE cursor variant as ARGB_8888 pixels (`Color.argb`) and writes
+     * `[width, height, hotX, hotY]` into `outMeta` (length >= 4). Returns null on miss.
+     */
+    @JvmStatic
+    external fun nativeExportCursorBitmap(cursorId: Int, targetPx: Int, outMeta: IntArray): IntArray?
 
     @JvmStatic
     external fun nativeOnPointerEvent(

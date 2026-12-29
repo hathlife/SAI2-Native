@@ -7,6 +7,7 @@
 #include "sai2_win32_iat_hle.hpp"
 
 #include "saf_lease_table.hpp"
+#include "cursor_manager.hpp"
 #include "draw_text_prefix.hpp"
 #include "font_registry.hpp"
 #include "gdi_cpu.hpp"
@@ -3869,9 +3870,37 @@ void u32_MessageBoxW(CPUContext* c) {
     c->gpr[0] = 1ULL; // IDOK
 }
 void u32_LoadCursorOrIcon(CPUContext* c) { note_api(1, "user32!LoadCursor/IconW"); c->gpr[0] = 0x36000001ULL; }
+bool is_sai2_brush_hide_cursor(uint32_t cursor_id) noexcept {
+    // Dedicated brush-circle cursors whose outline is rendered directly into
+    // the canvas DIB (sub_1401f3000..80, cb48 == 0x140200700):
+    //   0x194 = small arrow + eraser, 0x195 = small arrow + S (selection pen),
+    //   0x196 = small arrow + eraser + S (selection eraser),
+    //   0x1b8 = 1x1 center dot ("brush circle without arrow").
+    if ((cursor_id >= 0x194u && cursor_id <= 0x196u) || cursor_id == 0x1b8u) {
+        return true;
+    }
+    // 0x190 (11x8 small precision arrow) is shared between brush-circle tools
+    // (default g_14048a5ce == 0) and non-brush tools (lasso outside selection,
+    // text tool on blank canvas, lasso fill, paint bucket, gradient, linework
+    // curve/line, path plot/line). Hide it only while a brush-circle tool is
+    // active. 0x191..0x193 (+ / - / intersect) are selection-only and must
+    // never be hidden.
+    if (cursor_id == 0x190u) {
+        return recomp::apps::is_sai2_brush_circle_tool_active();
+    }
+    return false;
+}
+
 void u32_LoadCursorW(CPUContext* c) {
     note_api(1, "user32!LoadCursorW");
-    const uint32_t id = static_cast<uint32_t>(a2(c)) & 0xFFFFu;
+    const uint64_t hinstance = a1(c);
+    const uint64_t name_or_id = a2(c);
+    const uint32_t id = (name_or_id >> 16) == 0ULL
+        ? static_cast<uint32_t>(name_or_id & 0xFFFFu)
+        : recomp::gui::CursorManager::kIdcArrow;
+    if ((name_or_id >> 16) == 0ULL) {
+        recomp::gui::CursorManager::instance().load_cursor(hinstance, id);
+    }
     recomp::input::ImeBridge::instance().on_load_cursor(id);
     c->gpr[0] = 0x36000000ULL | id;
 }
@@ -3880,8 +3909,9 @@ void u32_SetCursor(CPUContext* c) {
     const uint64_t handle = a1(c);
     const uint32_t id = (handle & 0xFFFF0000ULL) == 0x36000000ULL
         ? static_cast<uint32_t>(handle & 0xFFFFu) : 0u;
+    const uint32_t prev_id = recomp::gui::CursorManager::instance().set_active_cursor(id);
     recomp::input::ImeBridge::instance().on_set_cursor(id);
-    c->gpr[0] = handle;
+    c->gpr[0] = prev_id != 0u ? (0x36000000ULL | prev_id) : 0ULL;
 }
 void u32_GetWindowTextW(CPUContext* c) {
     note_api(1, "user32!GetWindowTextW");
@@ -5772,6 +5802,7 @@ std::once_flag g_sai2_iat_once;
 
 void register_sai2_win32_iat_hle() {
     register_core_hle_modules_and_exports();
+    recomp::gui::CursorManager::instance().set_canvas_hide_cursor_predicate(&is_sai2_brush_hide_cursor);
     std::call_once(g_sai2_iat_once, []() {
         auto& mm = recomp::ldr::ModuleManager::instance();
         auto reg = [&](const char* dll, const char* sym, recomp::ldr::HleThunkFn fn, uint16_t ord = 0) {

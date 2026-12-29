@@ -14,6 +14,7 @@
 //            scaling, 256B keyboard state, mouse wheel/dblclick, and dual-mode touch routing.
 
 #include "application_runtime.hpp"
+#include "cursor_manager.hpp"
 #include "font_registry.hpp"
 #include "draw_text_prefix.hpp"
 #include "gdi_cpu.hpp"
@@ -3892,6 +3893,324 @@ bool test_fullscreen_stage2_enter_generation_and_profile_fallback() {
     return ok;
 }
 
+bool test_cursor_manager_and_wm_setcursor_contracts() {
+    if (!recomp::mem::init_guest_heap()) return false;
+    auto& wm = WindowManager::instance();
+    auto& cm = CursorManager::instance();
+    auto& mm = recomp::ldr::ModuleManager::instance();
+    auto& vma = recomp::mem::GuestVmaManager::instance();
+    wm.reset_for_tests();
+    cm.reset_for_tests();
+    recomp::os::register_application_hle();
+
+    bool ok = true;
+    uint32_t sub_fail = 0;
+    auto check = [&](int bit, bool cond) {
+        if (!cond) {
+            sub_fail |= (1u << bit);
+            ok = false;
+        }
+    };
+
+    // 1. Decode a synthetic 4x4 1bpp RT_CURSOR blob (bottom-up XOR + AND masks)
+    // Top row (y=0, stored as bottom-up row 3): [Transparent, Black, White, Invert]
+    //   AND bits = 1, 0, 0, 1 => 0x90
+    //   XOR bits = 0, 0, 1, 1 => 0x30
+    // Remaining rows (y=1..3): all Transparent (AND=0xF0, XOR=0x00)
+    std::vector<uint8_t> blob(4u + 40u + 8u + 16u + 16u, 0u);
+    auto wr_u16 = [&](size_t off, uint16_t v) { std::memcpy(blob.data() + off, &v, 2); };
+    auto wr_u32 = [&](size_t off, uint32_t v) { std::memcpy(blob.data() + off, &v, 4); };
+    wr_u16(0, 1u);  // hot_x
+    wr_u16(2, 2u);  // hot_y
+    wr_u32(4, 40u); // biSize
+    wr_u32(8, 4u);  // biWidth
+    wr_u32(12, 8u); // biHeight (2 * 4 = XOR + AND)
+    wr_u16(16, 1u); // biPlanes
+    wr_u16(18, 1u); // biBitCount
+    wr_u32(4 + 40 + 4, 0x00FFFFFFu);
+    const size_t xor_base = 4u + 40u + 8u;
+    const size_t and_base = xor_base + 16u;
+    blob[xor_base + 3u * 4u] = 0x30u;
+    blob[and_base + 3u * 4u] = 0x90u;
+    for (size_t r = 0; r < 3u; ++r) {
+        blob[xor_base + r * 4u] = 0x00u;
+        blob[and_base + r * 4u] = 0xF0u;
+    }
+
+    CursorVariant decoded{};
+    check(0, CursorManager::decode_rt_cursor_blob(blob.data(), blob.size(), decoded) &&
+                 decoded.width == 4 && decoded.height == 4 &&
+                 decoded.hot_x == 1 && decoded.hot_y == 2 && !decoded.is_argb &&
+                 decoded.mono_pixels.size() == 16u);
+    if (decoded.mono_pixels.size() == 16u) {
+        check(1, decoded.mono_pixels[0] == static_cast<uint8_t>(CursorPixel::Transparent) &&
+                     decoded.mono_pixels[1] == static_cast<uint8_t>(CursorPixel::Black) &&
+                     decoded.mono_pixels[2] == static_cast<uint8_t>(CursorPixel::White) &&
+                     decoded.mono_pixels[3] == static_cast<uint8_t>(CursorPixel::Invert));
+    }
+
+    // 2. Route A ARGB icon export for XOR cursor: 1px padding + crisp white outline around Invert
+    PointerIconBitmap icon_xor{};
+    check(2, CursorManager::render_variant_to_argb_icon(decoded, icon_xor) &&
+                 icon_xor.width == 6 && icon_xor.height == 6 &&
+                 icon_xor.hot_x == 2 && icon_xor.hot_y == 3 &&
+                 icon_xor.argb_pixels.size() == 36u);
+    constexpr int32_t kBlack = static_cast<int32_t>(0xFF000000u);
+    constexpr int32_t kWhite = static_cast<int32_t>(0xFFFFFFFFu);
+    if (icon_xor.argb_pixels.size() == 36u) {
+        // Original row y=0 maps to y=1, x=0..3 map to x=1..4:
+        // (1,1)=Transparent(0), (2,1)=Black, (3,1)=White, (4,1)=Invert->Black, (5,1)=halo White, (4,0)=halo White
+        check(3, icon_xor.argb_pixels[1 * 6 + 1] == 0 &&
+                     icon_xor.argb_pixels[1 * 6 + 2] == kBlack &&
+                     icon_xor.argb_pixels[1 * 6 + 3] == kWhite &&
+                     icon_xor.argb_pixels[1 * 6 + 4] == kBlack &&
+                     icon_xor.argb_pixels[1 * 6 + 5] == kWhite &&
+                     icon_xor.argb_pixels[0 * 6 + 4] == kWhite);
+    }
+
+    // 3. Crosshair with Black+Invert and zero native White (like SAI2 0x12d) outlines Black too
+    CursorVariant cross{};
+    cross.width = 3;
+    cross.height = 3;
+    cross.nominal_size = 32;
+    cross.hot_x = 1;
+    cross.hot_y = 1;
+    cross.mono_pixels = {
+        0, static_cast<uint8_t>(CursorPixel::Black), 0,
+        static_cast<uint8_t>(CursorPixel::Invert), static_cast<uint8_t>(CursorPixel::Black),
+        static_cast<uint8_t>(CursorPixel::Invert),
+        0, static_cast<uint8_t>(CursorPixel::Black), 0,
+    };
+    PointerIconBitmap icon_cross{};
+    check(4, CursorManager::render_variant_to_argb_icon(cross, icon_cross) &&
+                 icon_cross.width == 5 && icon_cross.height == 5 &&
+                 icon_cross.hot_x == 2 && icon_cross.hot_y == 2 &&
+                 icon_cross.argb_pixels[0 * 5 + 2] == kWhite && // white halo above top Black pixel
+                 icon_cross.argb_pixels[1 * 5 + 2] == kBlack &&
+                 icon_cross.argb_pixels[2 * 5 + 1] == kBlack);
+
+    // 4. Non-XOR opaque cursor (Black+White only, like 0x138 Move) keeps exact size without padding
+    CursorVariant move_v1{};
+    move_v1.width = 32;
+    move_v1.height = 32;
+    move_v1.nominal_size = 32;
+    move_v1.hot_x = 0;
+    move_v1.hot_y = 0;
+    move_v1.mono_pixels.assign(32u * 32u, static_cast<uint8_t>(CursorPixel::Transparent));
+    move_v1.mono_pixels[0] = static_cast<uint8_t>(CursorPixel::Black);
+    move_v1.mono_pixels[1] = static_cast<uint8_t>(CursorPixel::White);
+    CursorVariant move_v2{};
+    move_v2.width = 64;
+    move_v2.height = 64;
+    move_v2.nominal_size = 64;
+    move_v2.hot_x = 0;
+    move_v2.hot_y = 0;
+    move_v2.mono_pixels.assign(64u * 64u, static_cast<uint8_t>(CursorPixel::Transparent));
+    move_v2.mono_pixels[0] = static_cast<uint8_t>(CursorPixel::Black);
+
+    cm.register_decoded_variant_for_tests(0x138u, move_v1);
+    cm.register_decoded_variant_for_tests(0x138u, move_v2);
+    cm.register_decoded_variant_for_tests(0x12Du, cross);
+    PointerIconBitmap exported_1x{};
+    PointerIconBitmap exported_2x{};
+    check(5, cm.export_pointer_icon_argb(0x138u, 32, exported_1x) &&
+                 exported_1x.width == 32 && exported_1x.height == 32 &&
+                 exported_1x.argb_pixels[0] == kBlack && exported_1x.argb_pixels[1] == kWhite &&
+                 cm.export_pointer_icon_argb(0x138u, 64, exported_2x) &&
+                 exported_2x.width == 64 && exported_2x.height == 64);
+
+    // 5. SAI2 brush-hide policy:
+    //    - 0x194..0x196 & 0x1b8 -> always HideNull
+    //    - 0x191..0x193 (lasso/wand + / - / intersect) -> never hidden (CustomBitmap)
+    //    - 0x190 (shared small arrow) -> dynamically HideNull for brush-circle tools
+    //      and CustomBitmap for non-brush tools without requiring a new SetCursor ID
+    //    - CustomBitmap for other PE tool cursors & SystemDefault mapping for IDC_*
+    static std::atomic<int> s_cursor_changed_calls{0};
+    s_cursor_changed_calls.store(0);
+    cm.set_cursor_changed_callback([]() { s_cursor_changed_calls.fetch_add(1); });
+
+    cm.register_decoded_variant_for_tests(0x190u, move_v1);
+    cm.register_decoded_variant_for_tests(0x191u, move_v1);
+    cm.register_decoded_variant_for_tests(0x192u, move_v1);
+    cm.register_decoded_variant_for_tests(0x193u, move_v1);
+
+    cm.set_active_cursor(0x195u); // brush/selection-pen family -> HideNull
+    auto st = cm.query_canvas_pointer_state();
+    check(6, st.kind == PointerIconKind::HideNull && st.cursor_id == 0x195u &&
+                 s_cursor_changed_calls.load() == 1);
+
+    cm.set_active_cursor(0x1b8u); // brush circle dot -> HideNull
+    st = cm.query_canvas_pointer_state();
+    check(7, st.kind == PointerIconKind::HideNull && st.cursor_id == 0x1b8u);
+
+    cm.set_active_cursor(0u); // SetCursor(NULL) -> HideNull
+    st = cm.query_canvas_pointer_state();
+    check(8, st.kind == PointerIconKind::HideNull && st.cursor_id == 0u);
+
+    cm.set_active_cursor(0x138u); // Move tool -> CustomBitmap
+    st = cm.query_canvas_pointer_state();
+    check(9, st.kind == PointerIconKind::CustomBitmap && st.cursor_id == 0x138u);
+
+    cm.set_active_cursor(CursorManager::kIdcSizeWe);
+    st = cm.query_canvas_pointer_state();
+    check(10, st.kind == PointerIconKind::SystemDefault &&
+                  st.android_system_type == 1014 /*TYPE_HORIZONTAL_DOUBLE_ARROW*/);
+
+    // 6. WM_SETCURSOR dispatch in WindowManager::dispatch_message, child-to-parent bubbling,
+    // NC resize defaults, capture suppression, and u32_LoadCursorW / u32_SetCursor HLE
+    const uint64_t scratch_va = vma.virtual_alloc(
+        0, 65536u, recomp::mem::kMemReserve | recomp::mem::kMemCommit, recomp::mem::kPageReadWrite);
+    if (!scratch_va) return false;
+
+    // 5b. Tool-aware 0x190 dynamic toggle + 0x191..0x193 selection-only visibility
+    const uint64_t active_ptr_va = scratch_va + 0x100ULL;
+    const uint64_t tool_inner_va = scratch_va + 0x200ULL;
+    recomp::mem_w<uint64_t>(active_ptr_va, tool_inner_va);
+    recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, 13u /*pencil*/);
+    recomp::apps::set_sai2_active_tool_type_layout_for_tests({0ULL, 0u});
+
+    // Unprofiled fallback: 0x190 must remain visible (CustomBitmap) rather than breaking tools
+    cm.set_active_cursor(0x190u);
+    st = cm.query_canvas_pointer_state();
+    check(17, st.kind == PointerIconKind::CustomBitmap && st.cursor_id == 0x190u);
+
+    // Enable validated profile probe with active_tool = Pencil (13) -> 0x190 flips to HideNull
+    // dynamically WITHOUT re-calling set_active_cursor(0x190u).
+    recomp::apps::set_sai2_active_tool_type_layout_for_tests({active_ptr_va, 0x1Cu});
+    st = cm.query_canvas_pointer_state();
+    check(18, st.kind == PointerIconKind::HideNull && st.cursor_id == 0x190u);
+
+    // Switch active tool in-place across non-brush tools (Lasso=2, Wand=3, Text=5, Bucket=31,
+    // InkCurv=38) and brush tools (InkPen=35, Eraser=15) while cursor_id stays 0x190.
+    bool dynamic_0x190_ok = true;
+    for (uint32_t non_brush_tid : {2u, 3u, 5u, 30u, 31u, 32u, 38u, 48u}) {
+        recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, non_brush_tid);
+        if (cm.query_canvas_pointer_state().kind != PointerIconKind::CustomBitmap) {
+            dynamic_0x190_ok = false;
+        }
+    }
+    for (uint32_t brush_tid : {11u, 13u, 15u, 16u, 27u, 35u, 36u, 40u, 41u}) {
+        recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, brush_tid);
+        if (cm.query_canvas_pointer_state().kind != PointerIconKind::HideNull) {
+            dynamic_0x190_ok = false;
+        }
+    }
+    check(19, dynamic_0x190_ok);
+
+    // 0x191/0x192/0x193 (lasso/wand + / - / intersect) are NEVER hidden even while brush active;
+    // 0x194/0x196 remain HideNull even while Lasso (tid=2) is active.
+    recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, 13u /*pencil*/);
+    bool sel_cursors_ok = true;
+    for (uint32_t sel_cid : {0x191u, 0x192u, 0x193u}) {
+        cm.set_active_cursor(sel_cid);
+        if (cm.query_canvas_pointer_state().kind != PointerIconKind::CustomBitmap) {
+            sel_cursors_ok = false;
+        }
+    }
+    recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, 2u /*lasso*/);
+    for (uint32_t brush_cid : {0x194u, 0x196u}) {
+        cm.set_active_cursor(brush_cid);
+        if (cm.query_canvas_pointer_state().kind != PointerIconKind::HideNull) {
+            sel_cursors_ok = false;
+        }
+    }
+    check(20, sel_cursors_ok);
+    recomp::apps::set_sai2_active_tool_type_layout_for_tests({0ULL, 0u});
+    const uint64_t stack_va = scratch_va + 0x4000ULL;
+    auto call_u32 = [&](const char* sym, uint64_t p1 = 0, uint64_t p2 = 0) -> uint64_t {
+        const uint64_t stub = mm.lookup_hle_stub_va("user32.dll", sym);
+        if (!stub) return 0;
+        recomp::CPUContext ctx{};
+        ctx.gpr[4] = stack_va;
+        recomp::mem_w<uint64_t>(stack_va, 0x000000007F00BEE8ULL);
+        ctx.gpr[1] = p1;
+        ctx.gpr[2] = p2;
+        mm.try_dispatch_hle(&ctx, stub);
+        return ctx.gpr[0];
+    };
+
+    static int s_parent_setcursor_calls = 0;
+    static int s_child_setcursor_calls = 0;
+    static uint64_t s_parent_setcursor_target = 0;
+    s_parent_setcursor_calls = 0;
+    s_child_setcursor_calls = 0;
+    s_parent_setcursor_target = 0;
+    const uint64_t marquee_handle = call_u32("LoadCursorW", 0ULL, 0x12Du);
+    check(11, marquee_handle == 0x3600012DULL);
+
+    const uint64_t parent_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmSetCursor) {
+                ++s_parent_setcursor_calls;
+                s_parent_setcursor_target = wp;
+                if ((lp & 0xFFFFLL) == 1LL /*HTCLIENT*/) {
+                    CursorManager::instance().set_active_cursor(0x12Du);
+                    return 1;
+                }
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    const uint64_t child_proc = wm.register_native_wndproc(
+        [](uint64_t hwnd, uint32_t msg, uint64_t wp, int64_t lp) -> int64_t {
+            if (msg == kWmSetCursor) {
+                ++s_child_setcursor_calls;
+            }
+            return WindowManager::instance().def_window_proc_w(hwnd, msg, wp, lp);
+        });
+    wm.register_class_w(u"CursorParentTest", parent_proc);
+    wm.register_class_w(u"CursorChildTest", child_proc);
+    const uint64_t parent_hwnd = wm.create_window_ex_w(
+        0, u"CursorParentTest", u"Parent", kWsOverlappedWindow | kWsVisible, 0, 0, 800, 600, 0);
+    const uint64_t child_hwnd = wm.create_window_ex_w(
+        0, u"CursorChildTest", u"Child", kWsChild | kWsVisible, 10, 10, 400, 400, parent_hwnd);
+
+    // Dispatch WM_MOUSEMOVE on child: WM_SETCURSOR fires on child -> bubbles to parent -> sets 0x12D
+    WinMsg64 mv{};
+    mv.hwnd = child_hwnd;
+    mv.message = kWmMouseMove;
+    mv.lParam = (50LL << 16) | 50LL;
+    wm.dispatch_message(mv);
+    st = cm.query_canvas_pointer_state();
+    check(12, s_child_setcursor_calls == 1 && s_parent_setcursor_calls == 1 &&
+                  s_parent_setcursor_target == child_hwnd &&
+                  st.cursor_id == 0x12Du && st.kind == PointerIconKind::CustomBitmap);
+
+    // Dispatch WM_NCMOUSEMOVE with HTLEFT (10) -> DefWindowProcW selects IDC_SIZEWE (0x7F84)
+    WinMsg64 ncmv{};
+    ncmv.hwnd = parent_hwnd;
+    ncmv.message = kWmNcMouseMove;
+    ncmv.wParam = 10ULL; // HTLEFT
+    wm.dispatch_message(ncmv);
+    check(13, cm.active_cursor_id() == CursorManager::kIdcSizeWe);
+
+    // Dispatch WM_NCMOUSEMOVE with HTTOP (12) -> DefWindowProcW selects IDC_SIZENS (0x7F85)
+    ncmv.wParam = 12ULL; // HTTOP
+    wm.dispatch_message(ncmv);
+    check(14, cm.active_cursor_id() == CursorManager::kIdcSizeNs);
+
+    // SetCapture suppresses WM_SETCURSOR during active drags
+    const int before_cap_calls = s_child_setcursor_calls;
+    wm.set_capture(child_hwnd);
+    wm.dispatch_message(mv);
+    check(15, s_child_setcursor_calls == before_cap_calls &&
+                  cm.active_cursor_id() == CursorManager::kIdcSizeNs);
+    wm.release_capture();
+
+    // u32_SetCursor returns previous HCURSOR and fires cursor-changed callback on transition
+    const int cbs_before = s_cursor_changed_calls.load();
+    const uint64_t prev_hcur = call_u32("SetCursor", marquee_handle);
+    check(16, prev_hcur == (0x36000000ULL | CursorManager::kIdcSizeNs) &&
+                  cm.active_cursor_id() == 0x12Du &&
+                  s_cursor_changed_calls.load() == cbs_before + 1);
+
+    wm.destroy_window(child_hwnd);
+    wm.destroy_window(parent_hwnd);
+    wm.reset_for_tests();
+    vma.virtual_free(scratch_va, 0, recomp::mem::kMemRelease);
+    std::printf("[CURSOR-MGR-SETCURSOR] ok=%s sub_fail=0x%x\n", ok ? "true" : "false", sub_fail);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3917,6 +4236,7 @@ int main() {
     if (!test_shell_folder_rename_and_shfileop()) fail_mask |= (1u << 18);
     if (!test_hardware_keyboard_ime_bridge_contracts()) fail_mask |= (1u << 19);
     if (!test_fullscreen_stage2_enter_generation_and_profile_fallback()) fail_mask |= (1u << 20);
+    if (!test_cursor_manager_and_wm_setcursor_contracts()) fail_mask |= (1u << 21);
     std::printf("[P2A-GUI-SUITE] fail_mask=0x%x\n", fail_mask);
     return fail_mask ? 1 : 0;
 }

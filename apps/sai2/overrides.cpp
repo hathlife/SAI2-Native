@@ -12,6 +12,7 @@
 #include "win32_window_styles.hpp"
 
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -70,6 +71,8 @@ static TextToolSemanticLayout g_text_tool_semantic{};
 static StylusSlotLayout g_stylus_slot_profile{};
 static SflWindowInfoLayout g_sfl_window_info_layout{};
 static SflMenuLayout g_sfl_menu_layout{};
+static std::atomic<uint64_t> g_active_tool_ptr_va{0};
+static std::atomic<uint32_t> g_active_tool_type_offset{0};
 
 namespace {
 
@@ -522,6 +525,8 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
     g_stylus_slot_profile = StylusSlotLayout{};
     g_sfl_window_info_layout = SflWindowInfoLayout{};
     g_sfl_menu_layout = SflMenuLayout{};
+    g_active_tool_ptr_va.store(0, std::memory_order_release);
+    g_active_tool_type_offset.store(0, std::memory_order_relaxed);
 
     uint32_t pe_ts = 0;
     uint32_t pe_soi = 0;
@@ -651,6 +656,13 @@ void load_sai2_profile_for_pe(const recomp::ldr::LoadedModule& mod,
         if (text_semantic.supported) g_text_tool_semantic = text_semantic;
         if (sfl_layout.supported) g_sfl_window_info_layout = sfl_layout;
         if (sfl_menu.supported) g_sfl_menu_layout = sfl_menu;
+        if (text_semantic.supported && mod.base != 0 &&
+            rva <= UINT64_MAX - static_cast<uint64_t>(mod.base)) {
+            g_active_tool_type_offset.store(static_cast<uint32_t>(text_semantic.tool_type_offset),
+                                            std::memory_order_relaxed);
+            g_active_tool_ptr_va.store(static_cast<uint64_t>(mod.base) + rva,
+                                       std::memory_order_release);
+        }
 
         g_active_profile.enabled = true;
         g_active_profile.pe_timestamp = static_cast<uint32_t>(ts);
@@ -755,6 +767,29 @@ SflMenuLayout get_sai2_sfl_menu_layout() noexcept {
 
 void set_sai2_sfl_menu_layout_for_tests(const SflMenuLayout& layout) noexcept {
     g_sfl_menu_layout = layout;
+}
+
+bool is_sai2_brush_circle_tool_active() noexcept {
+    const uint64_t active_ptr_va = g_active_tool_ptr_va.load(std::memory_order_acquire);
+    if (!is_valid_guest_va(active_ptr_va, sizeof(uint64_t))) {
+        return false;
+    }
+    const uint32_t type_offset = g_active_tool_type_offset.load(std::memory_order_relaxed);
+    if (type_offset == 0u || type_offset >= 0x10000u) {
+        return false;
+    }
+    const uint64_t active_tool = recomp::mem_r<uint64_t>(active_ptr_va);
+    if (!is_valid_guest_field(active_tool, type_offset, sizeof(uint32_t))) {
+        return false;
+    }
+    const uint32_t tool_type_id = recomp::mem_r<uint32_t>(active_tool + type_offset);
+    return is_sai2_brush_circle_tool_type_id(tool_type_id);
+}
+
+void set_sai2_active_tool_type_layout_for_tests(const Sai2ActiveToolTypeLayout& layout) noexcept {
+    g_active_tool_ptr_va.store(0, std::memory_order_release);
+    g_active_tool_type_offset.store(layout.tool_type_offset, std::memory_order_relaxed);
+    g_active_tool_ptr_va.store(layout.active_tool_ptr_va, std::memory_order_release);
 }
 
 void register_app_overrides() noexcept {

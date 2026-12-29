@@ -95,4 +95,28 @@ inline uint32_t apply_sai2_sfl_virtual_style_policy(
     return (current & ~keep_bits) | (placement_bits & keep_bits);
 }
 
+// Validated, image-base-resolved read-only probe for SAI2's active inner tool
+// type ID (+0x1c). Used on the lock-free canvas cursor hot path to distinguish
+// brush-circle tools (which self-render their outline into the canvas DIB) from
+// non-brush tools that share cursor resource 0x190 (small precision arrow).
+struct Sai2ActiveToolTypeLayout {
+    uint64_t active_tool_ptr_va = 0;
+    uint32_t tool_type_offset = 0;
+};
+
+// Returns true iff SAI2 tool type_id (+0x1c, 1..50 in sub_1401e41d0 / mode
+// table 0x1403dc490) enters a brush-circle drawing mode (cb48 == 0x140200700):
+//   11..27: raster brush/eraser/selection-pen/binary-pen family
+//   35, 36, 40, 41: linework inkpen / inkers / binkpen / binkers
+// Non-brush tools (marquee, lasso, wand, text, bucket, lassofill, gradation,
+// linework edit/curve/line, path tools) return false.
+inline constexpr bool is_sai2_brush_circle_tool_type_id(uint32_t type_id) noexcept {
+    return (type_id >= 11u && type_id <= 27u) ||
+           type_id == 35u || type_id == 36u ||
+           type_id == 40u || type_id == 41u;
+}
+
+bool is_sai2_brush_circle_tool_active() noexcept;
+void set_sai2_active_tool_type_layout_for_tests(const Sai2ActiveToolTypeLayout& layout) noexcept;
+
 } // namespace recomp::apps
