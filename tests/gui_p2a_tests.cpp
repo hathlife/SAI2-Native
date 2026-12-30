@@ -4175,6 +4175,18 @@ bool test_cursor_manager_and_wm_setcursor_contracts() {
                   s_parent_setcursor_target == child_hwnd &&
                   st.cursor_id == 0x12Du && st.kind == PointerIconKind::CustomBitmap);
 
+    // Consecutive same-HWND same-HTCLIENT WM_MOUSEMOVE coalesces WM_SETCURSOR,
+    // while WM_LBUTTONDOWN on the same HWND still re-dispatches WM_SETCURSOR.
+    mv.lParam = (60LL << 16) | 60LL;
+    wm.dispatch_message(mv);
+    const int calls_after_coalesced_move = s_child_setcursor_calls;
+    WinMsg64 ldown{};
+    ldown.hwnd = child_hwnd;
+    ldown.message = kWmLButtonDown;
+    ldown.lParam = (60LL << 16) | 60LL;
+    wm.dispatch_message(ldown);
+    const int calls_after_ldown = s_child_setcursor_calls;
+
     // Dispatch WM_NCMOUSEMOVE with HTLEFT (10) -> DefWindowProcW selects IDC_SIZEWE (0x7F84)
     WinMsg64 ncmv{};
     ncmv.hwnd = parent_hwnd;
@@ -4188,20 +4200,58 @@ bool test_cursor_manager_and_wm_setcursor_contracts() {
     wm.dispatch_message(ncmv);
     check(14, cm.active_cursor_id() == CursorManager::kIdcSizeNs);
 
-    // SetCapture suppresses WM_SETCURSOR during active drags
+    // SetCapture suppresses WM_SETCURSOR during active drags; release_capture()
+    // clears coalescing state so the next WM_MOUSEMOVE re-dispatches WM_SETCURSOR.
     const int before_cap_calls = s_child_setcursor_calls;
     wm.set_capture(child_hwnd);
     wm.dispatch_message(mv);
     check(15, s_child_setcursor_calls == before_cap_calls &&
                   cm.active_cursor_id() == CursorManager::kIdcSizeNs);
     wm.release_capture();
+    wm.dispatch_message(mv);
+    check(21, calls_after_coalesced_move == 1 &&
+                  calls_after_ldown == 2 &&
+                  s_child_setcursor_calls == before_cap_calls + 1 &&
+                  cm.active_cursor_id() == 0x12Du);
+
+    // Stale toolbar IDC_ARROW (0x7F00) over canvas must never flash TYPE_ARROW:
+    // - with a brush-circle tool active -> HideNull
+    // - with a non-brush tool active -> holds last visible PE custom cursor (0x12D)
+    // - non-arrow system cursors (IDC_SIZEWE) still resolve as SystemDefault
+    recomp::apps::set_sai2_active_tool_type_layout_for_tests({active_ptr_va, 0x1Cu});
+    recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, 13u /*pencil*/);
+    cm.set_active_cursor(CursorManager::kIdcArrow);
+    const auto stale_arrow_brush = cm.query_canvas_pointer_state();
+    recomp::mem_w<uint32_t>(tool_inner_va + 0x1Cu, 2u /*lasso*/);
+    const auto stale_arrow_non_brush = cm.query_canvas_pointer_state();
+    cm.set_active_cursor(CursorManager::kIdcSizeWe);
+    const auto nc_resize_state = cm.query_canvas_pointer_state();
+    check(22, stale_arrow_brush.kind == PointerIconKind::HideNull &&
+                  stale_arrow_non_brush.kind == PointerIconKind::CustomBitmap &&
+                  stale_arrow_non_brush.cursor_id == 0x12Du &&
+                  nc_resize_state.kind == PointerIconKind::SystemDefault &&
+                  nc_resize_state.android_system_type == 1014);
+    recomp::apps::set_sai2_active_tool_type_layout_for_tests({0ULL, 0u});
 
     // u32_SetCursor returns previous HCURSOR and fires cursor-changed callback on transition
+    cm.set_active_cursor(CursorManager::kIdcSizeNs);
     const int cbs_before = s_cursor_changed_calls.load();
     const uint64_t prev_hcur = call_u32("SetCursor", marquee_handle);
     check(16, prev_hcur == (0x36000000ULL | CursorManager::kIdcSizeNs) &&
                   cm.active_cursor_id() == 0x12Du &&
                   s_cursor_changed_calls.load() == cbs_before + 1);
+
+    // Cold-start IDC_ARROW before any custom PE cursor was displayed:
+    // - with canvas hide predicate installed -> HideNull (no OS arrow flash)
+    // - without canvas hide predicate (generic Win32 app) -> SystemDefault (TYPE_ARROW)
+    cm.reset_for_tests();
+    recomp::os::register_application_hle();
+    const auto cold_with_pred = cm.query_canvas_pointer_state();
+    cm.set_canvas_hide_cursor_predicate(nullptr);
+    const auto cold_generic = cm.query_canvas_pointer_state();
+    check(23, cold_with_pred.kind == PointerIconKind::HideNull &&
+                  cold_generic.kind == PointerIconKind::SystemDefault &&
+                  cold_generic.android_system_type == 1000);
 
     wm.destroy_window(child_hwnd);
     wm.destroy_window(parent_hwnd);

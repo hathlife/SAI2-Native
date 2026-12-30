@@ -143,6 +143,18 @@ struct InteractiveRuntimeState {
     bool sai2_boot_started = false;
     std::string sai2_boot_status = "IDLE";
     std::string sai2_crash_log_path;
+
+    // Lock-free mirror for high-frequency Android UI-thread canvas hit tests
+    // (nativeIsCanvasPoint), eliminating contention with recomp-stylus-input
+    // and recomp-render-present on InteractiveRuntimeState::mu.
+    std::atomic<bool> canvas_hit_ready{false};
+    std::atomic<int32_t> atomic_guest_scale{1};
+
+    void sync_atomic_canvas_hit_state_locked() noexcept {
+        atomic_guest_scale.store(std::max<int32_t>(1, guest_scale), std::memory_order_release);
+        canvas_hit_ready.store(initialized && dib_va != 0 && sai2_boot_started,
+                               std::memory_order_release);
+    }
 };
 
 InteractiveRuntimeState& rt() {
@@ -227,28 +239,57 @@ void android_host_menu_action(uint32_t action_id) {
     if (attached_here) g_host_java_vm->DetachCurrentThread();
 }
 
+// Keeps native Guest threads attached to the JVM across repeated low-latency
+// callbacks (such as cursor changes) and detaches cleanly only when the thread
+// exits, avoiding per-call ART AttachCurrentThread/DetachCurrentThread stalls.
+class PersistentThreadJvmEnv {
+public:
+    JNIEnv* get(JavaVM* vm, const char* thread_name) noexcept {
+        if (!vm) return nullptr;
+        JNIEnv* env = nullptr;
+        const jint status = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (status == JNI_OK && env != nullptr) {
+            return env;
+        }
+        if (status != JNI_EDETACHED) {
+            return nullptr;
+        }
+        JavaVMAttachArgs args{};
+        args.version = JNI_VERSION_1_6;
+        args.name = const_cast<char*>(thread_name);
+        args.group = nullptr;
+        if (vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
+            return nullptr;
+        }
+        attached_vm_ = vm;
+        return env;
+    }
+
+    ~PersistentThreadJvmEnv() {
+        if (attached_vm_) {
+            attached_vm_->DetachCurrentThread();
+            attached_vm_ = nullptr;
+        }
+    }
+
+private:
+    JavaVM* attached_vm_ = nullptr;
+};
+
 void android_host_cursor_changed() {
     if (!g_host_java_vm || !g_bridge_class_global || !g_host_cursor_changed_mid) {
         return;
     }
-    JNIEnv* env = nullptr;
-    bool attached_here = false;
-    if (g_host_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) {
-        JavaVMAttachArgs args{};
-        args.version = JNI_VERSION_1_6;
-        args.name = const_cast<char*>("SAI2-CursorChanged");
-        args.group = nullptr;
-        if (g_host_java_vm->AttachCurrentThread(&env, &args) != JNI_OK || !env) {
-            return;
-        }
-        attached_here = true;
+    thread_local PersistentThreadJvmEnv tls_jvm_env;
+    JNIEnv* env = tls_jvm_env.get(g_host_java_vm, "Recomp-CursorNotify");
+    if (!env) {
+        return;
     }
     env->CallStaticVoidMethod(g_bridge_class_global, g_host_cursor_changed_mid);
     if (env->ExceptionCheck()) {
         env->ExceptionDescribe();
         env->ExceptionClear();
     }
-    if (attached_here) g_host_java_vm->DetachCurrentThread();
 }
 
 bool android_saf_flush(const recomp::dialog::SafLeaseEntry& entry, const std::vector<uint8_t>& bytes) {
@@ -749,6 +790,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeInitRunt
         // SAI2 entry immediately; until its first frame is composited,
         // nativePresentToSurface presents only a neutral backdrop.
         s.initialized = true;
+        s.sync_atomic_canvas_hit_state_locked();
     }
     if (!g_host_java_vm) {
         JavaVM* vm = nullptr;
@@ -860,7 +902,12 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
 
     auto& gdi = recomp::gui::GdiManager::instance();
     if (s.hdc) { gdi.delete_dc(s.hdc); s.hdc = 0; }
-    if (s.hbmp) { gdi.delete_object(s.hbmp); s.hbmp = 0; s.dib_va = 0; }
+    if (s.hbmp) {
+        gdi.delete_object(s.hbmp);
+        s.hbmp = 0;
+        s.dib_va = 0;
+        s.sync_atomic_canvas_hit_state_locked();
+    }
 
     recomp::gui::BitmapInfoHeader bmi{};
     bmi.biSize = sizeof(bmi);
@@ -884,6 +931,7 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeResizeC
     // the physical pixel grid instead of 2x nearest-neighbor doubling.
     s.guest_scale = 1;
     s.dpi_scale = (dpi_scale > 0.1f) ? dpi_scale : 1.0f;
+    s.sync_atomic_canvas_hit_state_locked();
 
     const int32_t logical_w = std::max<int32_t>(640, width / s.guest_scale);
     // Native SFL owns the full desktop; there is no host menu reservation.
@@ -1257,11 +1305,10 @@ JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeOnTouch
 JNIEXPORT jboolean JNICALL Java_com_recomp_host_RecompNativeBridge_nativeIsCanvasPoint(
     JNIEnv* /*env*/, jclass /*cls*/, jfloat phys_x, jfloat phys_y) {
     auto& s = rt();
-    std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.initialized || !s.dib_va || !s.sai2_boot_started) {
+    if (!s.canvas_hit_ready.load(std::memory_order_acquire)) {
         return JNI_FALSE;
     }
-    const int32_t sc = std::max<int32_t>(1, s.guest_scale);
+    const int32_t sc = std::max<int32_t>(1, s.atomic_guest_scale.load(std::memory_order_acquire));
     const int32_t gx = static_cast<int32_t>(std::lround(phys_x / static_cast<float>(sc)));
     const int32_t gy = static_cast<int32_t>(std::lround(phys_y / static_cast<float>(sc)));
     return recomp::input::CanvasGestureRecognizer::instance().is_canvas_point(
@@ -2392,6 +2439,7 @@ JNIEXPORT jstring JNICALL Java_com_recomp_host_RecompNativeBridge_nativeLaunchRe
         }
         s.sai2_boot_started = true;
         s.sai2_boot_status = "RUNNING";
+        s.sync_atomic_canvas_hit_state_locked();
         s.sai2_crash_log_path = crash_log;
         demo_hwnd_to_destroy = s.hwnd;
         s.hwnd = 0;

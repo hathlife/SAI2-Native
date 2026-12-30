@@ -81,6 +81,12 @@ void CursorManager::publish_state_locked(bool bump_generation) noexcept {
     }
     const bool has_pe_group =
         active_cursor_id_ != 0u && groups_.find(active_cursor_id_) != groups_.end();
+    if (has_pe_group) {
+        const auto pred = canvas_hide_pred_.load(std::memory_order_acquire);
+        if (pred == nullptr || !pred(active_cursor_id_)) {
+            last_custom_cursor_id_.store(active_cursor_id_, std::memory_order_release);
+        }
+    }
     const int32_t android_type = standard_cursor_to_android_type(active_cursor_id_);
     packed_state_.store(pack_state(generation_, active_cursor_id_, has_pe_group, android_type),
                         std::memory_order_release);
@@ -407,6 +413,21 @@ PointerIconState CursorManager::query_canvas_pointer_state() const noexcept {
     } else if (has_pe_group) {
         st.kind = PointerIconKind::CustomBitmap;
         st.android_system_type = std_android_type;
+    } else if (st.cursor_id == kIdcArrow && pred != nullptr) {
+        // When moving rapidly from a toolbar/panel (IDC_ARROW) onto the canvas,
+        // the async deferred-pointer -> Guest WM_SETCURSOR roundtrip may not
+        // have published the canvas tool cursor yet. Hold the last visible PE
+        // tool cursor (or HideNull if none has been shown yet) instead of
+        // flashing the OS default arrow over the canvas.
+        const uint32_t last_custom = last_custom_cursor_id_.load(std::memory_order_acquire);
+        if (last_custom != 0u && !pred(last_custom)) {
+            st.cursor_id = last_custom;
+            st.kind = PointerIconKind::CustomBitmap;
+            st.android_system_type = std_android_type;
+        } else {
+            st.kind = PointerIconKind::HideNull;
+            st.android_system_type = 0;
+        }
     } else {
         st.kind = PointerIconKind::SystemDefault;
         st.android_system_type = std_android_type;
@@ -471,6 +492,7 @@ void CursorManager::reset_for_tests() {
     cursor_changed_cb_ = nullptr;
     active_cursor_id_ = kIdcArrow;
     generation_ = 0;
+    last_custom_cursor_id_.store(0u, std::memory_order_release);
     packed_state_.store(pack_state(0u, kIdcArrow, false, kAndroidTypeArrow),
                         std::memory_order_release);
 }

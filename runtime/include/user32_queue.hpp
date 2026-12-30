@@ -453,6 +453,8 @@ public:
     // queue WM_CAPTURECHANGED instead of synchronously re-entering Guest code.
     bool release_capture_async() {
         const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
+        last_setcursor_hwnd_.store(0ULL, std::memory_order_release);
+        last_setcursor_hit_code_.store(0u, std::memory_order_release);
         if (previous != 0) post_message_hwnd(previous, kWmCaptureChanged, 0ULL, 0LL);
         return true;
     }
@@ -901,6 +903,8 @@ private:
     std::atomic<float> dpi_scale_{1.0f};
     std::atomic<uint64_t> focus_hwnd_{0};
     std::atomic<uint64_t> capture_hwnd_{0};
+    std::atomic<uint64_t> last_setcursor_hwnd_{0};
+    std::atomic<uint16_t> last_setcursor_hit_code_{0};
     std::atomic<int32_t> cursor_x_{400};
     std::atomic<int32_t> cursor_y_{300};
     std::unordered_map<std::u16string, WindowClassEntry> classes_;

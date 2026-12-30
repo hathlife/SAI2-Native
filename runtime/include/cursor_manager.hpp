@@ -142,6 +142,10 @@ private:
 
     uint32_t active_cursor_id_ = kIdcArrow;
     uint32_t generation_ = 0;
+    // Last non-hidden PE custom cursor active on the canvas; used to bridge
+    // transient toolbar IDC_ARROW -> canvas transitions without flashing the
+    // OS default arrow before async WM_SETCURSOR arrives.
+    std::atomic<uint32_t> last_custom_cursor_id_{0};
     // Packed atomic snapshot: [0..15]=cursor_id, [16]=has_pe_group, [20..31]=android_type, [32..63]=generation
     std::atomic<uint64_t> packed_state_{
         (static_cast<uint64_t>(1000u) << 20) | static_cast<uint64_t>(kIdcArrow)};

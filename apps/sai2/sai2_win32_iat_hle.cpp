@@ -3882,10 +3882,11 @@ bool is_sai2_brush_hide_cursor(uint32_t cursor_id) noexcept {
     // 0x190 (11x8 small precision arrow) is shared between brush-circle tools
     // (default g_14048a5ce == 0) and non-brush tools (lasso outside selection,
     // text tool on blank canvas, lasso fill, paint bucket, gradient, linework
-    // curve/line, path plot/line). Hide it only while a brush-circle tool is
-    // active. 0x191..0x193 (+ / - / intersect) are selection-only and must
-    // never be hidden.
-    if (cursor_id == 0x190u) {
+    // curve/line, path plot/line). Hide it (and any stale toolbar IDC_ARROW
+    // before async canvas WM_SETCURSOR catches up) only while a brush-circle
+    // tool is active. 0x191..0x193 (+ / - / intersect) are selection-only and
+    // must never be hidden.
+    if (cursor_id == 0x190u || cursor_id == recomp::gui::CursorManager::kIdcArrow) {
         return recomp::apps::is_sai2_brush_circle_tool_active();
     }
     return false;

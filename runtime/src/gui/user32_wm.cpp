@@ -346,6 +346,10 @@ bool WindowManager::destroy_window(uint64_t hwnd) {
         cleared_focus = focus_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
         expected = hwnd;
         capture_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+        expected = hwnd;
+        if (last_setcursor_hwnd_.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel)) {
+            last_setcursor_hit_code_.store(0u, std::memory_order_release);
+        }
     }
     if (cleared_focus) {
         recomp::input::ImeBridge::instance().on_focus_changed(0ULL);
@@ -2269,8 +2273,13 @@ void WindowManager::maybe_dispatch_set_cursor(const WinMsg64& msg) {
 
     uint16_t hit_code = 0;
     uint16_t mouse_msg = 0;
+    bool is_continuous_motion = false;
     switch (msg.message) {
     case kWmMouseMove:
+        hit_code = 1u; // HTCLIENT
+        mouse_msg = static_cast<uint16_t>(msg.message & 0xFFFFu);
+        is_continuous_motion = true;
+        break;
     case kWmLButtonDown:
     case kWmRButtonDown:
     case kWmMButtonDown:
@@ -2281,6 +2290,10 @@ void WindowManager::maybe_dispatch_set_cursor(const WinMsg64& msg) {
         mouse_msg = static_cast<uint16_t>(msg.message & 0xFFFFu);
         break;
     case kWmNcMouseMove:
+        hit_code = static_cast<uint16_t>(msg.wParam & 0xFFFFu);
+        mouse_msg = static_cast<uint16_t>(msg.message & 0xFFFFu);
+        is_continuous_motion = true;
+        break;
     case kWmNcLButtonDown:
     case kWmNcRButtonDown:
     case kWmNcMButtonDown:
@@ -2306,11 +2319,23 @@ void WindowManager::maybe_dispatch_set_cursor(const WinMsg64& msg) {
         }
         hit_code = 1u; // HTCLIENT
         mouse_msg = static_cast<uint16_t>(kWmMouseMove);
+        is_continuous_motion = true;
         break;
     }
     default:
         return;
     }
+    // Coalesce high-rate (133-200 Hz) hover motion within the same window and
+    // hit-test region; guest apps that update their cursor on hover already
+    // call SetCursor/WM_SETCURSOR explicitly, while HWND/hit-code transitions,
+    // pointer entry, button-down, and capture release always re-negotiate.
+    if (is_continuous_motion &&
+        last_setcursor_hwnd_.load(std::memory_order_acquire) == msg.hwnd &&
+        last_setcursor_hit_code_.load(std::memory_order_acquire) == hit_code) {
+        return;
+    }
+    last_setcursor_hwnd_.store(msg.hwnd, std::memory_order_release);
+    last_setcursor_hit_code_.store(hit_code, std::memory_order_release);
     const int64_t lp = static_cast<int64_t>(
         (static_cast<uint32_t>(mouse_msg) << 16) | static_cast<uint32_t>(hit_code));
     dispatch_to_wndproc_unlocked(msg.hwnd, kWmSetCursor, msg.hwnd, lp);
@@ -2595,6 +2620,8 @@ uint64_t WindowManager::set_capture(uint64_t hwnd) {
 
 bool WindowManager::release_capture() {
     const uint64_t previous = capture_hwnd_.exchange(0ULL, std::memory_order_acq_rel);
+    last_setcursor_hwnd_.store(0ULL, std::memory_order_release);
+    last_setcursor_hit_code_.store(0u, std::memory_order_release);
     if (previous != 0) {
         send_message(previous, kWmCaptureChanged, 0ULL, 0LL);
     }
@@ -2820,6 +2847,8 @@ void WindowManager::reset_for_tests() {
     queues_.clear();
     focus_hwnd_.store(0ULL, std::memory_order_release);
     capture_hwnd_.store(0ULL, std::memory_order_release);
+    last_setcursor_hwnd_.store(0ULL, std::memory_order_release);
+    last_setcursor_hit_code_.store(0u, std::memory_order_release);
     dpi_scale_.store(1.0f, std::memory_order_relaxed);
     set_host_dpi(96u);
     present_wakeup_cb_ = nullptr;

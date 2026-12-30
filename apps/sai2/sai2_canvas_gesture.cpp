@@ -10,6 +10,7 @@
 #include "win32_window_styles.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace recomp::apps {
@@ -74,10 +75,12 @@ public:
         return false;
     }
 
-    uint64_t surface_hwnd() const noexcept override { return canvas_hwnd_; }
+    uint64_t surface_hwnd() const noexcept override {
+        return canvas_hwnd_.load(std::memory_order_acquire);
+    }
 
     void on_gesture_begin(uint64_t target_hwnd, int32_t anchor_x, int32_t anchor_y) override {
-        pan_hwnd_ = target_hwnd != 0 ? target_hwnd : canvas_hwnd_;
+        pan_hwnd_ = target_hwnd != 0 ? target_hwnd : canvas_hwnd_.load(std::memory_order_acquire);
         pan_x_ = anchor_x;
         pan_y_ = anchor_y;
         pan_down_ = false;
@@ -143,7 +146,7 @@ public:
     }
 
     void reset_for_tests() noexcept override {
-        canvas_hwnd_ = 0;
+        canvas_hwnd_.store(0ULL, std::memory_order_release);
         pan_hwnd_ = 0;
         pan_x_ = 0;
         pan_y_ = 0;
@@ -153,10 +156,11 @@ public:
 private:
     uint64_t resolve_canvas_hwnd() {
         auto& wm = recomp::gui::WindowManager::instance();
-        if (canvas_hwnd_ != 0) {
+        const uint64_t cached = canvas_hwnd_.load(std::memory_order_acquire);
+        if (cached != 0) {
             recomp::gui::WinRect existing{};
-            if (wm.get_window_rect(canvas_hwnd_, &existing)) return canvas_hwnd_;
-            canvas_hwnd_ = 0;
+            if (wm.get_window_rect(cached, &existing)) return cached;
+            canvas_hwnd_.store(0ULL, std::memory_order_release);
         }
         const auto visible = wm.get_visible_windows_in_z_order();
         uint64_t main_hwnd = 0;
@@ -185,8 +189,8 @@ private:
                 if (wm.get_window_rect(children[0], &leaf) &&
                     pane.left == leaf.left && pane.top == leaf.top &&
                     pane.right == leaf.right && pane.bottom == leaf.bottom) {
-                    canvas_hwnd_ = children[0];
-                    return canvas_hwnd_;
+                    canvas_hwnd_.store(children[0], std::memory_order_release);
+                    return children[0];
                 }
             }
             // Pass 2 candidate: largest leaf child covering most of the pane
@@ -205,8 +209,8 @@ private:
             }
         }
         if (fallback_leaf != 0) {
-            canvas_hwnd_ = fallback_leaf;
-            return canvas_hwnd_;
+            canvas_hwnd_.store(fallback_leaf, std::memory_order_release);
+            return fallback_leaf;
         }
         return 0;
     }
@@ -219,7 +223,7 @@ private:
         return wm.post_message_hwnd(pan_hwnd_, message, wparam, pack_xy_lparam(lx, ly), 0ULL);
     }
 
-    uint64_t canvas_hwnd_ = 0;
+    std::atomic<uint64_t> canvas_hwnd_{0};
     uint64_t pan_hwnd_ = 0;
     int32_t pan_x_ = 0;
     int32_t pan_y_ = 0;
