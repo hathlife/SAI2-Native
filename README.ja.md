@@ -67,7 +67,7 @@ Profile は対象 manifest に記録した PE の `TimeDateStamp`、`SizeOfImage
 | x64 lifter と ARM64 ビルド | `tools/lifter_x64.py` が C++ チャンク、dispatch テーブル、manifest、unwind メタデータを生成し、CMake/NDK が `librecomp_sai2.so` と `librecomp_runtime_core.so` をビルド。現在の Alpha では 10,662 関数、78 チャンク、未対応命令 0。 |
 | Android アプリ | 独自 Kotlin/JNI Activity（`jp.systemax.painttool.sai2`）が SurfaceView 上で SAI ウィンドウをホスト。debug APK は開発端末にインストールして起動確認済み。単一端末の開発ベースラインであり互換性マトリックスではありません。 |
 | Win32/プラットフォーム runtime | clean-room C++ runtime が Win32/GDI/User32/IME/WinTab/SAF/Shell HLE（FileViewer 改名／削除とネイティブ削除確認、PE `RT_CURSOR` デコードを含む）、持続的 low-39-bit guest memory、profile バインド SAI2 ポリシーを提供。継承 RA3 runtime と GPU コードは残っていますが SAI2 の主経路ではありません。 |
-| 入力と UI シェル | ターゲット中立の Kotlin/JNI シェル（`RecompTargetHostAdapter`）と `apps/sai2/android/kotlin/` へ分離された SAI2 アダプタ。ペン／タッチ経路、WinTab 筆圧経路、物理キーボード Pre-IME ショートカット通過＋画面上 IME bridge、外付け USB ペンタブ向けキャンバス専用 `PointerIcon` ツールカーソル、スタイラスボタン設定、実験的代替工具スロット POC を実機検証中です。 |
+| 入力と UI シェル | ターゲット中立の Kotlin/JNI シェル（`RecompTargetHostAdapter`）と `apps/sai2/android/kotlin/` へ分離された SAI2 アダプタ。ペン／タッチ経路、WinTab 筆圧経路、物理キーボード Pre-IME ショートカット通過＋画面上 IME bridge、外付け USB ペンタブ向けキャンバス専用ツールカーソル（`PointerIcon.TYPE_NULL`＋GPU ハードウェアレイヤー重畳）、スタイラスボタン設定、実験的代替工具スロット POC を実機検証中です。 |
 | ビルド時アセット | PE フィンガープリント、SFL タイトルバー機能、profile、LPK 再バインド、ICO→Android launcher icon 生成はビルド入力です。LPK/ICO 素材はプライベートでコミットしません。 |
 | CI | Android workflow はベンダーバイナリ不要の ARM64 runtime/tests を先にコンパイルし、固定された公式 SYSTEMAX Alpha ZIP（ZIP と PE の SHA-256 照合）を取得して lifter を実行し debug APK artifact を作成します。LPK とアイコンは任意のプライベート入力です。 |
 
@@ -116,7 +116,7 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 現在のシェルは SAI2 とスタイラス・タッチ入力を使う Android タブレット/スマートフォン向けです：
 
 - **スタイラスと筆圧：** guest WinTab/WM_POINTER bridge 経由。実際の筆圧とペン動作は端末依存で、まだ実機検証中です。
-- **外付け USB ペンタブ向け専用ツールカーソル：** キャンバス上では Android ハードウェア `PointerIcon` を通じて SAI2 の PE `.rsrc` ツールカーソル（選択枠・投げ縄・自動選択・移動・文字・ズーム・手のひら・スポイト・バケツ・グラデーション等）を表示し、ブラシ円ツールは非表示（`TYPE_NULL`、SAI2 自前のブラシ円描画を維持）にします。ツールバー／パネルは Android 標準ポインタ、内蔵アクティブペンは従来挙動を維持します。
+- **外付け USB ペンタブ向け専用ツールカーソル：** キャンバス上の OS ポインタは `PointerIcon.TYPE_NULL` に固定し（接地時に既定矢印がちらつく Android `TYPE_CUSTOM` の Binder ビットマップ転送を回避）、SAI2 の PE `.rsrc` からデコードした専用ツールカーソル（選択枠・投げ縄・自動選択・移動・文字・ズーム・手のひら・スポイト・バケツ・グラデーション等）を SurfaceView 上の GPU ハードウェアレイヤーオーバーレイで描画します。ブラシ円ツールは SAI2 自前のブラシ円描画のみを維持し、ツールバー／パネルは Android 標準ポインタ、内蔵アクティブペンは従来挙動を維持します。
 - **タッチジェスチャー：** HUD/runtime にキャンバスジェスチャー認識とタッチ経路があります。端末固有の結果は issue に明記してください。
 - **画面上 IME と物理キーボードショートカット：** ウィンドウ単位の IMM32 追跡とセマンティック PE ツール表による文字ツール判定でテキスト入力を橋渡しし、外付け Bluetooth/USB キーボードのショートカットは `dispatchKeyEventPreIme` で IME を通過させます（キュー同期キー状態および物理キーボード接続時のソフトキーボード自動抑止に対応）。HUD の入力方式ボタンからも手動切替できます。
 - **スタイラスボタン設定：** HUD で主ボタン、副ボタン、物理消しゴム端の動作を設定できます。

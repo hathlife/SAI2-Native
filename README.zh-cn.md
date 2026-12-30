@@ -67,7 +67,7 @@ Profile 依据目标 manifest 中的 PE `TimeDateStamp`、`SizeOfImage` 和 SHA-
 | x64 lifter 与 ARM64 构建 | `tools/lifter_x64.py` 生成 C++ 分块、dispatch 表、manifest 与 unwind 元数据；CMake/NDK 编译 `librecomp_sai2.so` 和 `librecomp_runtime_core.so`。当前 Alpha 的 lifter 运行报告 10,662 个函数、78 个 chunk、0 条不支持的指令。 |
 | Android 应用 | 自定义 Kotlin/JNI Activity（`jp.systemax.painttool.sai2`）在 SurfaceView 上承载 SAI 窗口。debug APK 已在开发设备上安装和启动。这是单设备开发基线，不是兼容性矩阵。 |
 | Win32/平台 runtime | clean-room C++ runtime 提供 Win32/GDI/User32/IME/WinTab/SAF/Shell HLE（含 FileViewer 重命名/删除与原生删除确认弹窗、PE `RT_CURSOR` 解码）、持久化的 low-39-bit guest memory，以及绑定 profile 的 SAI2 应用策略。继承的旧 RA3 runtime 和 GPU 代码仍留在树中，但不是 SAI2 主路径。 |
-| 输入与 UI 壳 | 目标中立的 Kotlin/JNI 宿主壳（`RecompTargetHostAdapter`），SAI2 专属适配隔离在 `apps/sai2/android/kotlin/`；包含手写笔/触控路由、WinTab 压力路径、外接物理键盘 Pre-IME 热键放行与屏幕 IME bridge、外接 USB 数位板画布硬件 `PointerIcon` 专有工具光标、手写笔按键映射及实验性备用工具槽 POC，持续在设备上验证。 |
+| 输入与 UI 壳 | 目标中立的 Kotlin/JNI 宿主壳（`RecompTargetHostAdapter`），SAI2 专属适配隔离在 `apps/sai2/android/kotlin/`；包含手写笔/触控路由、WinTab 压力路径、外接物理键盘 Pre-IME 热键放行与屏幕 IME bridge、外接 USB 数位板画布专有工具光标（`PointerIcon.TYPE_NULL` + GPU 硬件层叠加视图）、手写笔按键映射及实验性备用工具槽 POC，持续在设备上验证。 |
 | 构建期资产 | PE 指纹、SFL 标题栏能力、profile、LPK 本地化重绑定和 ICO→Android launcher icon 生成都是构建输入。LPK/ICO 素材属于私有输入，刻意不提交。 |
 | CI | Android workflow 先做不依赖厂商二进制的 ARM64 runtime/tests 编译，再下载固定版本的官方 Alpha ZIP（校验 ZIP 与 PE 的 SHA-256），执行 lifter 并组装 debug APK artifact。LPK 和图标是可选私有输入。 |
 
@@ -116,7 +116,7 @@ powershell -ExecutionPolicy Bypass -File scripts\p0-workflow.ps1 -Action build-d
 当前壳围绕 SAI2 以及带手写笔、触控输入的 Android 平板/手机设计：
 
 - **手写笔与压力：** 通过 guest WinTab/WM_POINTER bridge 路由；实际压力与笔行为取决于设备，仍在设备级验证中。
-- **外接 USB 数位板专有工具光标：** 在画布区通过 Android 硬件 `PointerIcon` 还原 SAI2 的 PE `.rsrc` 专有工具光标（框选/套索/魔棒/移动/文字/缩放/抓手/吸管/油漆桶/渐变等），笔刷圆工具保持隐藏（`TYPE_NULL`，沿用 SAI2 画布自绘笔刷圆）；工具栏与面板维持 Android 系统指针，内置主动手写笔维持原状。
+- **外接 USB 数位板专有工具光标：** 画布区系统指针保持 `PointerIcon.TYPE_NULL`（规避 Android `TYPE_CUSTOM` Binder 位图上传导致落笔闪现系统默认箭头），同时通过 SurfaceView 上方的 GPU 硬件层叠加视图还原 SAI2 解码后的 PE `.rsrc` 专有工具光标（框选/套索/魔棒/移动/文字/缩放/抓手/吸管/油漆桶/渐变等），笔刷圆工具继续沿用 SAI2 画布自绘笔刷圆；工具栏与面板维持 Android 系统指针，内置主动手写笔维持原状。
 - **触控手势：** HUD/runtime 包含画布手势识别与触控路由；设备相关的发现应在 issue 中明确说明。
 - **屏幕 IME 与外接物理键盘热键：** 文本输入基于按窗口 IMM32 状态与语义化 PE 工具表文字工具检测桥接；外接蓝牙/USB 物理键盘快捷键在 `dispatchKeyEventPreIme` 放行并配合队列同步键态，且在连接物理键盘时自动抑制软键盘误弹；宿主 HUD 同时保留手动显示/隐藏 Android 键盘的输入法按钮。
 - **手写笔按键映射：** HUD 提供主侧键、副侧键和物理橡皮擦端的映射选择。
